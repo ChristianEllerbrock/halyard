@@ -1,1 +1,384 @@
 //! PTY sessions and terminal emulation for interactive agents.
+//!
+//! A [`TerminalSession`] runs a program in a pseudo-terminal, feeds its output through
+//! alacritty's VT parser and exposes a renderable [`Snapshot`]. No GUI dependency: the app
+//! crate draws snapshots; tests read [`TerminalSession::text`].
+
+mod palette;
+
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{Config, Term};
+use alacritty_terminal::tty;
+use anyhow::{Context, Result};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+pub use palette::Rgb;
+
+/// Terminal size in character cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Size {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Dimensions for Size {
+    fn total_lines(&self) -> usize {
+        self.rows as usize
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows as usize
+    }
+    fn columns(&self) -> usize {
+        self.cols as usize
+    }
+}
+
+/// What to run.
+#[derive(Debug, Clone, Default)]
+pub struct SpawnOptions {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub env: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PtyEvent {
+    /// New output; redraw.
+    Output,
+    Title(String),
+    /// The child exited, with its exit code if it had one.
+    Exited(Option<i32>),
+}
+
+/// One run of styled cells (consecutive cells with identical style).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Span {
+    pub text: String,
+    pub fg: Rgb,
+    pub bg: Rgb,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub size: Size,
+    /// One entry per visible row.
+    pub rows: Vec<Vec<Span>>,
+    /// Cursor (row, col) in the viewport, if visible.
+    pub cursor: Option<(usize, usize)>,
+    pub background: Rgb,
+}
+
+struct Listener {
+    events: Sender<PtyEvent>,
+    last_output_ms: Arc<AtomicU64>,
+    started: Instant,
+    exit: Arc<Mutex<Option<Option<i32>>>>,
+    writer: Arc<OnceLock<EventLoopSender>>,
+}
+
+impl EventListener for Listener {
+    fn send_event(&self, event: Event) {
+        match event {
+            Event::Wakeup => {
+                self.last_output_ms
+                    .store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                let _ = self.events.send(PtyEvent::Output);
+            }
+            Event::Title(t) => {
+                let _ = self.events.send(PtyEvent::Title(t));
+            }
+            Event::ChildExit(status) => {
+                let code = status.code();
+                *self.exit.lock().expect("exit lock") = Some(code);
+                let _ = self.events.send(PtyEvent::Exited(code));
+            }
+            Event::PtyWrite(text) => {
+                if let Some(w) = self.writer.get() {
+                    let _ = w.send(Msg::Input(Cow::Owned(text.into_bytes())));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub struct TerminalSession {
+    term: Arc<FairMutex<Term<Listener>>>,
+    writer: EventLoopSender,
+    events: Mutex<Receiver<PtyEvent>>,
+    size: Mutex<Size>,
+    started: Instant,
+    last_output_ms: Arc<AtomicU64>,
+    last_input: Mutex<Instant>,
+    exit: Arc<Mutex<Option<Option<i32>>>>,
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+impl TerminalSession {
+    pub fn spawn(opts: &SpawnOptions, size: Size) -> Result<Self> {
+        let mut env: HashMap<String, String> = opts.env.iter().cloned().collect();
+        env.entry("TERM".into())
+            .or_insert_with(|| "xterm-256color".into());
+        env.entry("COLORTERM".into())
+            .or_insert_with(|| "truecolor".into());
+        let options = tty::Options {
+            shell: Some(tty::Shell::new(opts.program.clone(), opts.args.clone())),
+            working_directory: opts.cwd.clone(),
+            drain_on_exit: true,
+            env,
+            #[cfg(target_os = "windows")]
+            escape_args: true,
+        };
+        let window = window_size(size);
+        let pty = tty::new(&options, window, NEXT_ID.fetch_add(1, Ordering::Relaxed))
+            .with_context(|| format!("could not start '{}' in a terminal", opts.program))?;
+
+        let (tx, rx) = channel();
+        let started = Instant::now();
+        let last_output_ms = Arc::new(AtomicU64::new(0));
+        let exit = Arc::new(Mutex::new(None));
+        let writer_cell = Arc::new(OnceLock::new());
+        let listener = Listener {
+            events: tx,
+            last_output_ms: last_output_ms.clone(),
+            started,
+            exit: exit.clone(),
+            writer: writer_cell.clone(),
+        };
+        let config = Config {
+            scrolling_history: 10_000,
+            ..Config::default()
+        };
+        let term = Arc::new(FairMutex::new(Term::new(
+            config,
+            &size,
+            ListenerProxy::wrap(&listener),
+        )));
+        let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
+        let writer = event_loop.channel();
+        let _ = writer_cell.set(writer.clone());
+        event_loop.spawn();
+
+        Ok(Self {
+            term,
+            writer,
+            events: Mutex::new(rx),
+            size: Mutex::new(size),
+            started,
+            last_output_ms,
+            last_input: Mutex::new(Instant::now()),
+            exit,
+        })
+    }
+
+    /// Send raw bytes (keystrokes, pasted text) to the program.
+    pub fn write(&self, bytes: impl Into<Vec<u8>>) {
+        *self.last_input.lock().expect("input lock") = Instant::now();
+        let _ = self.writer.send(Msg::Input(Cow::Owned(bytes.into())));
+    }
+
+    pub fn resize(&self, size: Size) {
+        let mut current = self.size.lock().expect("size lock");
+        if *current == size || size.cols == 0 || size.rows == 0 {
+            return;
+        }
+        *current = size;
+        self.term.lock().resize(size);
+        let _ = self.writer.send(Msg::Resize(window_size(size)));
+    }
+
+    pub fn size(&self) -> Size {
+        *self.size.lock().expect("size lock")
+    }
+
+    /// Events since the last call (non-blocking).
+    pub fn drain_events(&self) -> Vec<PtyEvent> {
+        self.events
+            .lock()
+            .expect("events lock")
+            .try_iter()
+            .collect()
+    }
+
+    /// `Some(code)` once the program exited.
+    pub fn exit_status(&self) -> Option<Option<i32>> {
+        *self.exit.lock().expect("exit lock")
+    }
+
+    /// Time since the program last produced output.
+    pub fn idle_for(&self) -> Duration {
+        let last = Duration::from_millis(self.last_output_ms.load(Ordering::Relaxed));
+        self.started.elapsed().saturating_sub(last)
+    }
+
+    /// True if the program produced output after the most recent input.
+    pub fn output_since_input(&self) -> bool {
+        let input_at = self
+            .last_input
+            .lock()
+            .expect("input lock")
+            .duration_since(self.started);
+        Duration::from_millis(self.last_output_ms.load(Ordering::Relaxed)) > input_at
+    }
+
+    /// The visible screen as plain text, trailing spaces trimmed per line.
+    pub fn text(&self) -> String {
+        self.snapshot()
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|s| s.text.as_str())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim_end()
+            .to_string()
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let term = self.term.lock();
+        let content = term.renderable_content();
+        let size = *self.size.lock().expect("size lock");
+        let colors = content.colors;
+        let offset = content.display_offset as i32;
+        let mut rows: Vec<Vec<Span>> = vec![Vec::new(); size.rows as usize];
+        for indexed in content.display_iter {
+            let row = (indexed.point.line.0 + offset) as usize;
+            let Some(spans) = rows.get_mut(row) else {
+                continue;
+            };
+            let cell = indexed.cell;
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let mut fg = palette::resolve(cell.fg, colors, true);
+            let mut bg = palette::resolve(cell.bg, colors, false);
+            if cell.flags.contains(Flags::INVERSE) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            let bold = cell.flags.contains(Flags::BOLD);
+            let italic = cell.flags.contains(Flags::ITALIC);
+            let underline = cell.flags.intersects(Flags::ALL_UNDERLINES);
+            let ch = if cell.flags.contains(Flags::HIDDEN) {
+                ' '
+            } else {
+                cell.c
+            };
+            match spans.last_mut() {
+                Some(s)
+                    if s.fg == fg
+                        && s.bg == bg
+                        && s.bold == bold
+                        && s.italic == italic
+                        && s.underline == underline =>
+                {
+                    s.text.push(ch)
+                }
+                _ => spans.push(Span {
+                    text: ch.to_string(),
+                    fg,
+                    bg,
+                    bold,
+                    italic,
+                    underline,
+                }),
+            }
+        }
+        let cursor_visible = content
+            .mode
+            .contains(alacritty_terminal::term::TermMode::SHOW_CURSOR);
+        let cp = content.cursor.point;
+        let cursor_row = cp.line.0 + offset;
+        let cursor =
+            (cursor_visible && cursor_row >= 0 && (cursor_row as usize) < size.rows as usize)
+                .then(|| (cursor_row as usize, cp.column.0));
+        Snapshot {
+            size,
+            rows,
+            cursor,
+            background: palette::resolve_named_bg(colors),
+        }
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        let _ = self.writer.send(Msg::Shutdown);
+    }
+}
+
+fn window_size(size: Size) -> WindowSize {
+    WindowSize {
+        num_lines: size.rows,
+        num_cols: size.cols,
+        cell_width: 8,
+        cell_height: 16,
+    }
+}
+
+/// `Term` needs its own listener value; forward to the same channel.
+struct ListenerProxy;
+impl ListenerProxy {
+    fn wrap(l: &Listener) -> Listener {
+        Listener {
+            events: l.events.clone(),
+            last_output_ms: l.last_output_ms.clone(),
+            started: l.started,
+            exit: l.exit.clone(),
+            writer: l.writer.clone(),
+        }
+    }
+}
+
+/// Decides when an interactive agent has finished its turn.
+#[derive(Debug, Clone)]
+pub struct CompletionDetector {
+    /// Consider the turn done after this much silence following output.
+    pub idle: Duration,
+    /// Text that, when visible on screen, means the turn is done.
+    pub sentinel: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Completion {
+    Running,
+    Exited(Option<i32>),
+    Sentinel,
+    Idle,
+}
+
+impl CompletionDetector {
+    pub fn check(&self, s: &TerminalSession) -> Completion {
+        if let Some(code) = s.exit_status() {
+            return Completion::Exited(code);
+        }
+        if let Some(sentinel) = &self.sentinel
+            && s.text().contains(sentinel.as_str())
+        {
+            return Completion::Sentinel;
+        }
+        if s.output_since_input() && s.idle_for() >= self.idle {
+            return Completion::Idle;
+        }
+        Completion::Running
+    }
+}
