@@ -1,1 +1,249 @@
-//! Git worktree, diff and merge operations.
+//! Git worktree, diff and merge operations via the `git` CLI.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, thiserror::Error)]
+pub enum GitError {
+    #[error("not a git repository: {0}")]
+    NotARepo(PathBuf),
+    #[error("git {args} failed: {stderr}")]
+    Command { args: String, stderr: String },
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("unexpected git output: {0}")]
+    Parse(String),
+}
+
+pub type Result<T> = std::result::Result<T, GitError>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worktree {
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    pub head: String,
+}
+
+/// Porcelain v1 XY status codes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileStatus {
+    pub path: String,
+    pub index: char,
+    pub worktree: char,
+}
+
+/// `None` counts mean a binary file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffStat {
+    pub path: String,
+    pub added: Option<u32>,
+    pub removed: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeOutcome {
+    Merged { commit: String },
+    UpToDate,
+    Conflict { files: Vec<String> },
+}
+
+#[derive(Debug, Clone)]
+pub struct Repo {
+    root: PathBuf,
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .output()?;
+    if !out.status.success() {
+        return Err(GitError::Command {
+            args: args.join(" "),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+impl Repo {
+    pub fn open(path: &Path) -> Result<Self> {
+        let top = git(path, &["rev-parse", "--show-toplevel"])
+            .map_err(|_| GitError::NotARepo(path.to_path_buf()))?;
+        let root = std::fs::canonicalize(top.trim())?;
+        Ok(Self { root })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn current_branch(&self) -> Result<String> {
+        Ok(git(&self.root, &["rev-parse", "--abbrev-ref", "HEAD"])?
+            .trim()
+            .to_string())
+    }
+
+    pub fn head_commit(&self) -> Result<String> {
+        head_of(&self.root)
+    }
+
+    pub fn create_worktree(&self, branch: &str, path: &Path, base: &str) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let p = path.to_string_lossy();
+        git(&self.root, &["worktree", "add", "-b", branch, &p, base])?;
+        Ok(())
+    }
+
+    pub fn remove_worktree(&self, path: &Path, force: bool) -> Result<()> {
+        let p = path.to_string_lossy();
+        let mut args = vec!["worktree", "remove"];
+        if force {
+            args.push("--force");
+        }
+        args.push(&p);
+        git(&self.root, &args)?;
+        git(&self.root, &["worktree", "prune"])?;
+        Ok(())
+    }
+
+    pub fn list_worktrees(&self) -> Result<Vec<Worktree>> {
+        let out = git(&self.root, &["worktree", "list", "--porcelain"])?;
+        let mut list = Vec::new();
+        for block in out.split("\n\n") {
+            let mut path = None;
+            let mut head = String::new();
+            let mut branch = None;
+            for line in block.lines() {
+                if let Some(v) = line.strip_prefix("worktree ") {
+                    path = Some(PathBuf::from(v));
+                } else if let Some(v) = line.strip_prefix("HEAD ") {
+                    head = v.to_string();
+                } else if let Some(v) = line.strip_prefix("branch ") {
+                    branch = Some(v.strip_prefix("refs/heads/").unwrap_or(v).to_string());
+                }
+            }
+            match path {
+                Some(path) => list.push(Worktree { path, branch, head }),
+                None if block.trim().is_empty() => {}
+                None => return Err(GitError::Parse(block.to_string())),
+            }
+        }
+        Ok(list)
+    }
+
+    pub fn delete_branch(&self, branch: &str, force: bool) -> Result<()> {
+        let flag = if force { "-D" } else { "-d" };
+        git(&self.root, &["branch", flag, branch])?;
+        Ok(())
+    }
+
+    pub fn status(&self, dir: &Path) -> Result<Vec<FileStatus>> {
+        let out = git(dir, &["status", "--porcelain=v1", "-z"])?;
+        let mut res = Vec::new();
+        let mut parts = out.split('\0');
+        while let Some(entry) = parts.next() {
+            if entry.is_empty() {
+                continue;
+            }
+            let mut chars = entry.chars();
+            let (Some(index), Some(worktree), Some(' ')) =
+                (chars.next(), chars.next(), chars.next())
+            else {
+                return Err(GitError::Parse(entry.to_string()));
+            };
+            let path = chars.as_str().to_string();
+            if index == 'R' || index == 'C' || worktree == 'R' || worktree == 'C' {
+                parts.next(); // original path
+            }
+            res.push(FileStatus {
+                path,
+                index,
+                worktree,
+            });
+        }
+        Ok(res)
+    }
+
+    pub fn commit_all(&self, dir: &Path, message: &str) -> Result<Option<String>> {
+        git(dir, &["add", "-A"])?;
+        match git(dir, &["diff", "--cached", "--quiet"]) {
+            Ok(_) => Ok(None),
+            Err(GitError::Command { .. }) => {
+                git(dir, &["commit", "-m", message])?;
+                Ok(Some(head_of(dir)?))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn diff(&self, base: &str, branch: &str) -> Result<String> {
+        let range = format!("{base}...{branch}");
+        git(&self.root, &["diff", &range])
+    }
+
+    pub fn diff_stat(&self, base: &str, branch: &str) -> Result<Vec<DiffStat>> {
+        let range = format!("{base}...{branch}");
+        let out = git(&self.root, &["diff", "--numstat", &range])?;
+        let mut res = Vec::new();
+        for line in out.lines().filter(|l| !l.is_empty()) {
+            let mut it = line.splitn(3, '\t');
+            let (Some(a), Some(r), Some(path)) = (it.next(), it.next(), it.next()) else {
+                return Err(GitError::Parse(line.to_string()));
+            };
+            let num = |s: &str| -> Result<Option<u32>> {
+                if s == "-" {
+                    Ok(None)
+                } else {
+                    s.parse()
+                        .map(Some)
+                        .map_err(|_| GitError::Parse(line.to_string()))
+                }
+            };
+            res.push(DiffStat {
+                path: path.to_string(),
+                added: num(a)?,
+                removed: num(r)?,
+            });
+        }
+        Ok(res)
+    }
+
+    pub fn merge(&self, branch: &str, message: &str) -> Result<MergeOutcome> {
+        match git(&self.root, &["merge", "--no-ff", "-m", message, branch]) {
+            Ok(out) => {
+                if out.contains("Already up to date") {
+                    Ok(MergeOutcome::UpToDate)
+                } else {
+                    Ok(MergeOutcome::Merged {
+                        commit: self.head_commit()?,
+                    })
+                }
+            }
+            Err(err) => {
+                let files: Vec<String> =
+                    git(&self.root, &["diff", "--name-only", "--diff-filter=U"])
+                        .unwrap_or_default()
+                        .lines()
+                        .filter(|l| !l.is_empty())
+                        .map(String::from)
+                        .collect();
+                let _ = git(&self.root, &["merge", "--abort"]);
+                if files.is_empty() {
+                    Err(err)
+                } else {
+                    Ok(MergeOutcome::Conflict { files })
+                }
+            }
+        }
+    }
+}
+
+fn head_of(dir: &Path) -> Result<String> {
+    Ok(git(dir, &["rev-parse", "HEAD"])?.trim().to_string())
+}
