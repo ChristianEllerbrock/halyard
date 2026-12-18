@@ -8,8 +8,8 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{DockSkin, panel_handle};
 use gpui_kit::gpui::{
-    AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render, Styled as _,
-    Window, div, prelude::FluentBuilder as _, px,
+    AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render,
+    Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use orch_core::model::{ProjectId, TaskId};
 use std::collections::HashMap;
@@ -34,7 +34,11 @@ impl Workspace {
         let shell = cx.new(|cx| TerminalPanel::shell("Shell", std::env::current_dir().ok(), cx));
 
         dock.update(cx, |area, cx| {
-            area.set_center(DockLayout::tabs().panel_view(panel_handle(board), cx), window, cx);
+            area.set_center(
+                DockLayout::tabs().panel_view(panel_handle(board), cx),
+                window,
+                cx,
+            );
             area.set_dock(
                 DockPlacement::Left,
                 DockLayout::tabs().panel_view(panel_handle(projects), cx),
@@ -58,21 +62,31 @@ impl Workspace {
             area.set_dock_size(DockPlacement::Bottom, px(300.), window, cx);
         });
 
-        cx.subscribe_in(&model, window, |this, model, event: &ModelEvent, window, cx| {
-            match event {
-                ModelEvent::SelectionChanged => {
-                    if let Some(task) = model.read(cx).selected_task() {
-                        this.open_thread(task, window, cx);
+        cx.subscribe_in(
+            &model,
+            window,
+            |this, model, event: &ModelEvent, window, cx| {
+                match event {
+                    ModelEvent::SelectionChanged => {
+                        if let Some(task) = model.read(cx).selected_task() {
+                            this.open_thread(task, window, cx);
+                        }
                     }
+                    ModelEvent::Agent(_) => return,
+                    _ => {}
                 }
-                ModelEvent::Agent(_) => return,
-                _ => {}
-            }
-            cx.notify();
-        })
+                cx.notify();
+            },
+        )
         .detach();
 
-        Self { model, dock, threads: HashMap::new(), orchestrator_terms: HashMap::new(), error: None }
+        Self {
+            model,
+            dock,
+            threads: HashMap::new(),
+            orchestrator_terms: HashMap::new(),
+            error: None,
+        }
     }
 
     /// Open (once) a thread tab for `task` in the center area.
@@ -90,17 +104,31 @@ impl Workspace {
     /// Start the selected project's orchestrator in a bottom terminal tab.
     fn start_orchestrator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
-        let Some(project) = self.model.read(cx).selected_project() else { return };
+        let Some(project) = self.model.read(cx).selected_project() else {
+            return;
+        };
         if self.orchestrator_terms.contains_key(&project) {
             return;
         }
-        let name = self.model.read(cx).project(project).map(|p| p.name.clone()).unwrap_or_default();
+        let name = self
+            .model
+            .read(cx)
+            .project(project)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
         match self.model.update(cx, |m, _| m.orchestrator_spawn(project)) {
             Ok(spawn) => {
-                let term = cx.new(|cx| TerminalPanel::new(format!("Orchestrator · {name}"), spawn, cx));
+                let term =
+                    cx.new(|cx| TerminalPanel::new(format!("Orchestrator · {name}"), spawn, cx));
                 self.orchestrator_terms.insert(project, term.clone());
                 self.dock.update(cx, |area, cx| {
-                    area.add_panel_view(panel_handle(term.clone()), DockPlacement::Bottom, None, window, cx);
+                    area.add_panel_view(
+                        panel_handle(term.clone()),
+                        DockPlacement::Bottom,
+                        None,
+                        window,
+                        cx,
+                    );
                 });
                 term.read(cx).focus_handle_clone().focus(window, cx);
             }
@@ -112,7 +140,10 @@ impl Workspace {
     fn toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.model.read(cx);
         let theme = cx.theme();
-        let project = model.selected_project().and_then(|id| model.project(id)).cloned();
+        let project = model
+            .selected_project()
+            .and_then(|id| model.project(id))
+            .cloned();
         let (mut working, mut needs_you, mut cost) = (0, 0, 0.0);
         if let Some(p) = &project {
             for t in model.tasks_of(p.id) {
@@ -124,7 +155,9 @@ impl Workspace {
                 cost += t.cost_usd.unwrap_or(0.0);
             }
         }
-        let started = project.as_ref().is_some_and(|p| self.orchestrator_terms.contains_key(&p.id));
+        let started = project
+            .as_ref()
+            .is_some_and(|p| self.orchestrator_terms.contains_key(&p.id));
 
         div()
             .flex()
@@ -138,7 +171,11 @@ impl Workspace {
             .bg(theme.title_bar)
             .child(div().font_weight(FontWeight::BOLD).child("Orchestrator"))
             .when_some(project.clone(), |el, p| {
-                el.child(div().text_color(theme.muted_foreground).child(format!("/ {}", p.name)))
+                el.child(
+                    div()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("/ {}", p.name)),
+                )
             })
             .child(div().flex_1())
             .when(project.is_some(), |el| {
@@ -146,16 +183,22 @@ impl Workspace {
                     div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child(format!("{working} working · {needs_you} need you · ${cost:.2}")),
+                        .child(format!(
+                            "{working} working · {needs_you} need you · ${cost:.2}"
+                        )),
                 )
             })
-            .when_some(self.error.clone(), |el, e| el.child(div().text_sm().text_color(theme.danger).child(e)))
+            .when_some(self.error.clone(), |el, e| {
+                el.child(div().text_sm().text_color(theme.danger).child(e))
+            })
             .when(project.is_some() && !started, |el| {
                 el.child(
                     Button::new("start-orchestrator")
                         .primary()
                         .label("Start orchestrator")
-                        .on_click(cx.listener(|this, _, window, cx| this.start_orchestrator(window, cx))),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.start_orchestrator(window, cx)),
+                        ),
                 )
             })
     }

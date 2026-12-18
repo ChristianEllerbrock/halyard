@@ -1,5 +1,4 @@
 //! Left dock panel: projects with their tasks underneath.
-#![allow(dead_code)]
 
 use crate::state::{AppModel, ModelEvent};
 use gpui_kit::base::dock::PanelEvent;

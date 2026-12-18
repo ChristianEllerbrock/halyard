@@ -1,5 +1,4 @@
 //! Right dock panel: details and actions for the selected task.
-#![allow(dead_code)]
 
 use crate::state::{AppModel, ModelEvent};
 use chrono::{DateTime, Utc};
