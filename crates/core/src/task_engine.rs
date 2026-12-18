@@ -30,13 +30,48 @@ pub struct TransitionError {
 }
 
 impl TaskAction {
-    pub fn name(&self) -> &'static str { todo!() }
+    pub fn name(&self) -> &'static str {
+        match self {
+            TaskAction::Start => "start",
+            TaskAction::Complete { .. } => "complete",
+            TaskAction::Fail { .. } => "fail",
+            TaskAction::Cancel => "cancel",
+            TaskAction::Merge => "merge",
+            TaskAction::Retry => "retry",
+        }
+    }
 }
 
 /// The state `action` leads to from `from`, or an error if illegal.
-pub fn next_state(from: TaskState, action: &TaskAction) -> Result<TaskState, TransitionError> { todo!() }
+pub fn next_state(from: TaskState, action: &TaskAction) -> Result<TaskState, TransitionError> {
+    use TaskState::*;
+    match (from, action) {
+        (Backlog, TaskAction::Start) | (Review, TaskAction::Start) => Ok(Running),
+        (Running, TaskAction::Complete { .. }) => Ok(Review),
+        (Running, TaskAction::Fail { .. }) => Ok(Failed),
+        (Backlog | Running | Review, TaskAction::Cancel) => Ok(Cancelled),
+        (Review, TaskAction::Merge) => Ok(Done),
+        (Failed | Cancelled, TaskAction::Retry) => Ok(Backlog),
+        _ => Err(TransitionError { from, action: action.name() }),
+    }
+}
 
 /// Apply `action` to `task`: sets state and updated_at = now. Complete sets result/cost_usd
 /// and clears error; Fail sets error; Start and Retry clear error; others leave fields.
 /// On error, `task` is unchanged.
-pub fn apply(task: &mut Task, action: TaskAction, now: DateTime<Utc>) -> Result<(), TransitionError> { todo!() }
+pub fn apply(task: &mut Task, action: TaskAction, now: DateTime<Utc>) -> Result<(), TransitionError> {
+    let next = next_state(task.state, &action)?;
+    task.state = next;
+    task.updated_at = now;
+    match action {
+        TaskAction::Complete { result, cost_usd } => {
+            task.result = result;
+            task.cost_usd = cost_usd;
+            task.error = None;
+        }
+        TaskAction::Fail { error } => task.error = Some(error),
+        TaskAction::Start | TaskAction::Retry => task.error = None,
+        TaskAction::Cancel | TaskAction::Merge => {}
+    }
+    Ok(())
+}
