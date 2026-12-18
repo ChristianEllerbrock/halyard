@@ -255,6 +255,10 @@ impl gpui_kit::base::dock::Panel for ThreadPanel {
 }
 
 impl Panel for ThreadPanel {
+    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.tab_name(cx).unwrap_or_default()
+    }
+
     fn tab_name(&self, cx: &App) -> Option<SharedString> {
         let model = AppModel::global(cx);
         let name = match model.read(cx).task(self.task) {

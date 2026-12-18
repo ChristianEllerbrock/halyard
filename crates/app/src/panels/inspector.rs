@@ -146,6 +146,10 @@ impl gpui_kit::base::dock::Panel for InspectorPanel {
 }
 
 impl Panel for InspectorPanel {
+    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.tab_name(cx).unwrap_or_default()
+    }
+
     fn tab_name(&self, _: &App) -> Option<SharedString> {
         Some("Inspector".into())
     }

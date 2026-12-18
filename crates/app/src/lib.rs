@@ -9,14 +9,23 @@ use gpui_kit::gpui::{
 };
 pub use workspace::Workspace;
 
-/// Open the main window and run the app until it quits.
-pub fn run() {
+/// Open the main window and run the app until it quits. `open` is a
+/// repository to add (if new) and select, as in `orchestrator .`.
+pub fn run(open: Option<std::path::PathBuf>) {
     gpui_kit::application().run(|cx: &mut App| {
         gpui_kit::init(cx);
-        if let Err(e) = state::AppModel::init(cx) {
-            eprintln!("orchestrator: could not start: {e:#}");
-            cx.quit();
-            return;
+        let model = match state::AppModel::init(cx) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("orchestrator: could not start: {e:#}");
+                cx.quit();
+                return;
+            }
+        };
+        if let Some(path) = open
+            && let Err(e) = model.update(cx, |m, cx| m.add_project(&path, cx))
+        {
+            eprintln!("orchestrator: could not open {}: {e:#}", path.display());
         }
         let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
         let options = WindowOptions {

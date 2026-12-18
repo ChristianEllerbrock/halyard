@@ -4,7 +4,10 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Gui,
+    /// Open the desktop app, optionally adding and selecting a repository.
+    Gui {
+        open: Option<PathBuf>,
+    },
     Version,
     Help,
     Run {
@@ -19,13 +22,19 @@ pub enum Command {
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
     let mut args = args.into_iter();
     let Some(first) = args.next() else {
-        return Ok(Command::Gui);
+        return Ok(Command::Gui { open: None });
     };
     match first.as_str() {
         "--version" | "-V" => Ok(Command::Version),
         "--help" | "-h" | "help" => Ok(Command::Help),
         "run" => parse_run(args),
-        other => Err(format!("unknown command or flag '{other}'")),
+        other if other.starts_with('-') => Err(format!("unknown flag '{other}'")),
+        path => match args.next() {
+            None => Ok(Command::Gui {
+                open: Some(PathBuf::from(path)),
+            }),
+            Some(extra) => Err(format!("unexpected argument '{extra}'")),
+        },
     }
 }
 
@@ -68,7 +77,19 @@ mod tests {
 
     #[test]
     fn no_args_is_gui() {
-        assert_eq!(p(&[]), Ok(Command::Gui));
+        assert_eq!(p(&[]), Ok(Command::Gui { open: None }));
+    }
+
+    #[test]
+    fn path_opens_gui_with_project() {
+        assert_eq!(
+            p(&["."]),
+            Ok(Command::Gui {
+                open: Some(PathBuf::from("."))
+            })
+        );
+        assert!(p(&["a", "b"]).is_err());
+        assert!(p(&["--nope"]).is_err());
     }
 
     #[test]
@@ -114,7 +135,7 @@ mod tests {
 
     #[test]
     fn errors() {
-        assert!(p(&["bogus"]).is_err());
+        assert!(p(&["--bogus"]).is_err());
         assert!(p(&["run"]).is_err());
         assert!(p(&["run", "/r"]).is_err());
         assert!(

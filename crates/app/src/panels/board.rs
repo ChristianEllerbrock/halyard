@@ -115,6 +115,10 @@ impl gpui_kit::base::dock::Panel for BoardPanel {
 }
 
 impl Panel for BoardPanel {
+    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.tab_name(cx).unwrap_or_default()
+    }
+
     fn tab_name(&self, cx: &App) -> Option<SharedString> {
         let m = self.model.read(cx);
         let name = m
@@ -305,7 +309,14 @@ impl Render for BoardPanel {
 
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
-        let mut lanes = div().flex().flex_row().flex_1().min_h_0().w_full();
+        let mut lanes = div()
+            .id("board-lanes")
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_x_scroll();
         for lane in Lane::ALL {
             let mut items: Vec<&(Task, bool)> = tasks
                 .iter()
@@ -325,7 +336,7 @@ impl Render for BoardPanel {
                     .flex()
                     .flex_col()
                     .flex_1()
-                    .min_w(px(220.))
+                    .min_w(px(170.))
                     .h_full()
                     .border_r_1()
                     .border_color(border)

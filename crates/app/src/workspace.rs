@@ -31,7 +31,7 @@ impl Workspace {
         let projects = cx.new(ProjectsPanel::new);
         let board = cx.new(BoardPanel::new);
         let inspector = cx.new(InspectorPanel::new);
-        let shell = cx.new(|cx| TerminalPanel::shell("Shell", std::env::current_dir().ok(), cx));
+        let shell = cx.new(|cx| TerminalPanel::shell("Shell", shell_cwd(), cx));
 
         dock.update(cx, |area, cx| {
             area.set_center(
@@ -212,5 +212,15 @@ impl Render for Workspace {
             .flex_col()
             .child(self.toolbar(cx))
             .child(div().flex_1().min_h_0().child(self.dock.clone()))
+    }
+}
+
+/// Where the bottom shell starts: the launch directory, unless the app was
+/// started from Finder or a launcher (cwd `/`), then the home directory.
+fn shell_cwd() -> Option<std::path::PathBuf> {
+    let cwd = std::env::current_dir().ok();
+    match cwd {
+        Some(p) if p != std::path::Path::new("/") => Some(p),
+        _ => std::env::var_os("HOME").map(Into::into),
     }
 }

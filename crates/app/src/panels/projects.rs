@@ -93,6 +93,10 @@ impl gpui_kit::base::dock::Panel for ProjectsPanel {
 }
 
 impl Panel for ProjectsPanel {
+    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.tab_name(cx).unwrap_or_default()
+    }
+
     fn tab_name(&self, _: &App) -> Option<SharedString> {
         Some("Projects".into())
     }

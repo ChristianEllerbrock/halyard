@@ -7,6 +7,7 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 Usage:
   orchestrator                     open the GUI
+  orchestrator <repo-path>         open the GUI with that repository added and selected
   orchestrator --version           print the version
   orchestrator --help              print this help
   orchestrator run <repo-path> <goal...> [--orchestrator <agent-name>] [--auto-merge]
@@ -36,9 +37,9 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Command::Gui => {
+        Command::Gui { open } => {
             init_tracing();
-            orch_app::run();
+            orch_app::run(open);
             ExitCode::SUCCESS
         }
         Command::Run {

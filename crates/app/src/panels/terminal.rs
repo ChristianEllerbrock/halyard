@@ -8,7 +8,9 @@ use gpui_kit::gpui::{
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render,
     SharedString, Styled as _, Window, canvas, div, font, prelude::FluentBuilder as _, px, rgb,
 };
+use gpui_kit::gpui::{ElementInputHandler, EntityInputHandler, UTF16Selection};
 use orch_pty::{PtyEvent, Size, SpawnOptions, TerminalSession};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +26,8 @@ pub struct TerminalPanel {
     focus_handle: FocusHandle,
     cell_width: Option<Pixels>,
     last_bounds: Option<Bounds<Pixels>>,
+    /// Text an input method is composing (dead key, IME), not yet sent.
+    marked_text: Option<String>,
 }
 
 impl TerminalPanel {
@@ -46,6 +50,7 @@ impl TerminalPanel {
             focus_handle: cx.focus_handle(),
             cell_width: None,
             last_bounds: None,
+            marked_text: None,
         };
         this.start_polling(cx);
         this
@@ -152,7 +157,10 @@ impl TerminalPanel {
     }
 }
 
-/// Translate a keystroke to the bytes a terminal program expects.
+/// Bytes for keys that are not text: named keys, Ctrl and Meta combinations.
+/// Text (letters, digits, symbols, Option-composed and IME/dead-key input)
+/// returns `None` and reaches the terminal through its input handler instead,
+/// as macOS's text system delivers it, like Zed's terminal does.
 pub fn key_to_bytes(ev: &KeyDownEvent) -> Option<Vec<u8>> {
     let k = &ev.keystroke;
     let m = &k.modifiers;
@@ -179,26 +187,132 @@ pub fn key_to_bytes(ev: &KeyDownEvent) -> Option<Vec<u8>> {
     if let Some(b) = named {
         return Some(b.to_vec());
     }
-    if m.control && k.key.len() == 1 {
-        let c = k.key.as_bytes()[0].to_ascii_lowercase();
-        if c.is_ascii_lowercase() {
-            return Some(vec![c - b'a' + 1]);
+    if m.control {
+        if k.key == "space" {
+            return Some(vec![0]);
+        }
+        if k.key.len() == 1 {
+            let c = k.key.as_bytes()[0].to_ascii_lowercase();
+            if c.is_ascii_lowercase() {
+                return Some(vec![c - b'a' + 1]);
+            }
         }
     }
-    if k.key == "space" {
-        return Some(b" ".to_vec());
-    }
-    let text = k.key_char.clone()?;
-    if m.alt {
+    // Option composes characters on many layouts (German: ⌥L = @, ⌥5 = [);
+    // those come in as text. Option acts as Meta only when the layout
+    // produced nothing different from the bare key.
+    if m.alt && k.key_char.as_deref() == Some(k.key.as_str()) {
         let mut v = vec![0x1b];
-        v.extend(text.as_bytes());
+        v.extend(k.key.as_bytes());
         return Some(v);
     }
-    Some(text.into_bytes())
+    None
 }
 
 fn color(c: orch_pty::Rgb) -> gpui_kit::gpui::Rgba {
     rgb(((c.r as u32) << 16) | ((c.g as u32) << 8) | c.b as u32)
+}
+
+/// Text input from the platform (typing, IME, dead keys, dictation) goes
+/// straight to the PTY. The terminal has no editable buffer of its own, so
+/// ranges are empty and only composition (marked text) is tracked.
+impl EntityInputHandler for TerminalPanel {
+    fn text_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len = self
+            .marked_text
+            .as_ref()
+            .map_or(0, |t| t.encode_utf16().count());
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.marked_text
+            .as_ref()
+            .map(|t| 0..t.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        self.marked_text = None;
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_text = None;
+        if let Some(s) = &self.session
+            && !text.is_empty()
+        {
+            s.write(text.as_bytes().to_vec());
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        new_text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_text = (!new_text.is_empty()).then(|| new_text.to_string());
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        // Where the IME candidate window goes: the cursor cell.
+        let cell = self.cell_width.unwrap_or(px(8.));
+        let (row, col) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.snapshot().cursor)
+            .unwrap_or((0, 0));
+        Some(Bounds::new(
+            element_bounds.origin
+                + gpui_kit::gpui::point(
+                    px(PADDING) + cell * col as f32,
+                    px(PADDING + LINE_HEIGHT * row as f32),
+                ),
+            gpui_kit::gpui::size(cell, px(LINE_HEIGHT)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: gpui_kit::gpui::Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
 }
 
 impl gpui_kit::base::dock::Panel for TerminalPanel {
@@ -208,6 +322,10 @@ impl gpui_kit::base::dock::Panel for TerminalPanel {
 }
 
 impl Panel for TerminalPanel {
+    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.tab_name(cx).unwrap_or_default()
+    }
+
     fn tab_name(&self, _: &App) -> Option<SharedString> {
         Some(self.title.clone())
     }
@@ -232,6 +350,8 @@ impl Render for TerminalPanel {
             .unwrap_or(rgb(0x1e1e1e));
         let focused = self.focus_handle.is_focused(window);
         let entity = cx.entity().downgrade();
+        let input_entity = cx.entity();
+        let focus = self.focus_handle.clone();
 
         let mut body = div().flex().flex_col();
         if let Some(snap) = &snapshot {
@@ -293,7 +413,13 @@ impl Render for TerminalPanel {
                     move |bounds, _, cx| {
                         let _ = entity.update(cx, |this, _| this.fit(bounds, cell_width));
                     },
-                    |_, _, _, _| {},
+                    move |bounds, _, window, cx| {
+                        window.handle_input(
+                            &focus,
+                            ElementInputHandler::new(bounds, input_entity.clone()),
+                            cx,
+                        );
+                    },
                 )
                 .absolute()
                 .size_full(),
@@ -329,4 +455,55 @@ fn span_el(text: &str, span: &orch_pty::Span, inverted: bool) -> impl IntoElemen
         .when(span.italic, |d| d.italic())
         .when(span.underline, |d| d.underline())
         .child(text.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::key_to_bytes;
+    use gpui_kit::gpui::{KeyDownEvent, Keystroke, Modifiers};
+
+    fn key(key: &str, key_char: Option<&str>, modifiers: Modifiers) -> Option<Vec<u8>> {
+        key_to_bytes(&KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers,
+                key: key.into(),
+                key_char: key_char.map(Into::into),
+            },
+            is_held: false,
+            prefer_character_input: false,
+        })
+    }
+
+    #[test]
+    fn printable_named_and_control_keys() {
+        let none = Modifiers::default();
+        // Text is not a key: it arrives through the input handler.
+        assert_eq!(key("a", Some("a"), none), None);
+        assert_eq!(key("enter", None, none), Some(b"\r".to_vec()));
+        assert_eq!(key("space", Some(" "), none), None);
+        assert_eq!(key("up", None, none), Some(b"\x1b[A".to_vec()));
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert_eq!(key("c", Some("c"), ctrl), Some(vec![3]));
+        let cmd = Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        assert_eq!(key("v", Some("v"), cmd), None);
+    }
+
+    #[test]
+    fn option_composed_characters_are_text_and_option_is_meta_otherwise() {
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        // German layout: Option-L is "@", Option-5 is "[".
+        assert_eq!(key("l", Some("@"), alt), None);
+        assert_eq!(key("5", Some("["), alt), None);
+        // Nothing composed: Meta prefix.
+        assert_eq!(key("b", Some("b"), alt), Some(b"\x1bb".to_vec()));
+    }
 }
