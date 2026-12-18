@@ -366,10 +366,10 @@ impl Render for TerminalPanel {
         let cell_width = self.cell_width(window, cx);
         let mono = Self::mono_font(cx);
         let snapshot = self.session.as_ref().map(|s| s.snapshot());
-        let bg = snapshot
-            .as_ref()
-            .map(|s| color(s.background))
-            .unwrap_or(rgb(0x1e1e1e));
+        // The terminal sits on the app's own background (as in Zed); cells that
+        // use the program's default background are left unpainted.
+        let bg = cx.theme().background;
+        let default_bg = snapshot.as_ref().map(|s| s.background);
         let focused = self.focus_handle.is_focused(window);
         let entity = cx.entity().downgrade();
         let input_entity = cx.entity();
@@ -400,11 +400,11 @@ impl Render for TerminalPanel {
                         let cur: String = chars[at..=at].iter().collect();
                         let after: String = chars[at + 1..].iter().collect();
                         line = line
-                            .child(span_el(&before, span, false))
-                            .child(span_el(&cur, span, true))
-                            .child(span_el(&after, span, false));
+                            .child(span_el(&before, span, false, default_bg))
+                            .child(span_el(&cur, span, true, default_bg))
+                            .child(span_el(&after, span, false, default_bg));
                     } else {
-                        line = line.child(span_el(&span.text, span, false));
+                        line = line.child(span_el(&span.text, span, false, default_bg));
                     }
                     col += len;
                 }
@@ -468,15 +468,21 @@ impl Render for TerminalPanel {
     }
 }
 
-fn span_el(text: &str, span: &orch_pty::Span, inverted: bool) -> impl IntoElement {
+fn span_el(
+    text: &str,
+    span: &orch_pty::Span,
+    inverted: bool,
+    default_bg: Option<orch_pty::Rgb>,
+) -> impl IntoElement {
     let (fg, bg) = if inverted {
         (span.bg, span.fg)
     } else {
         (span.fg, span.bg)
     };
+    let paint_bg = inverted || Some(bg) != default_bg;
     div()
         .text_color(color(fg))
-        .bg(color(bg))
+        .when(paint_bg, |d| d.bg(color(bg)))
         .when(span.bold, |d| d.font_weight(FontWeight::BOLD))
         .when(span.italic, |d| d.italic())
         .when(span.underline, |d| d.underline())

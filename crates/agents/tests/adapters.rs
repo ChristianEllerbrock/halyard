@@ -279,3 +279,18 @@ fn no_auto_approve_omits_flags() {
         assert!(!c.args.iter().any(|a| a == flag), "{kind:?}");
     }
 }
+
+#[test]
+fn grok_drops_nameless_placeholder_tool_calls() {
+    let mut p = adapter_for(spec(AgentKind::Grok, "grok")).new_parser();
+    let started = r#"{"type":"tool_call","subtype":"started","call_id":"c2","tool_call":{"function":{"name":"","arguments":null}}}"#;
+    let done =
+        r#"{"type":"tool_call","subtype":"completed","call_id":"c2","tool_call":{"function":{}}}"#;
+    assert!(p.parse_line(started).is_empty());
+    assert!(p.parse_line(done).is_empty());
+    // A named call afterwards still comes through, start and end.
+    let s = r#"{"type":"tool_call","subtype":"started","call_id":"c3","tool_call":{"function":{"name":"glob","arguments":"{}"}}}"#;
+    let e = r#"{"type":"tool_call","subtype":"completed","call_id":"c3","tool_call":{"function":{"name":"glob","result":{"success":{}}}}}"#;
+    assert_eq!(p.parse_line(s).len(), 1);
+    assert_eq!(p.parse_line(e).len(), 1);
+}

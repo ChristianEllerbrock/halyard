@@ -136,6 +136,7 @@ impl Runtime {
             result: None,
             error: None,
             cost_usd: None,
+            merged_commit: None,
             created_at: now,
             updated_at: now,
         };
@@ -405,13 +406,21 @@ impl Runtime {
     }
 
     /// Unified diff of the task branch against the project's current branch.
+    /// The task's changes: its branch against the project branch, or once merged, what
+    /// the merge commit brought in.
     pub fn diff(&self, id: TaskId) -> Result<String> {
         let task = self.task(id)?;
         let project = self.project(task.project_id)?;
+        let repo = Repo::open(&project.root)?;
+        if let Some(commit) = &task.merged_commit {
+            return Ok(repo.diff(&format!("{commit}^1"), commit)?);
+        }
+        if task.state == TaskState::Done {
+            bail!("this task was merged before merge commits were recorded; its branch is gone");
+        }
         let branch = task
             .branch
             .ok_or_else(|| anyhow!("task has no branch yet"))?;
-        let repo = Repo::open(&project.root)?;
         Ok(repo.diff(&repo.current_branch()?, &branch)?)
     }
 
@@ -442,6 +451,11 @@ impl Runtime {
             return Ok(outcome);
         }
         self.transition(&mut task, TaskAction::Merge)?;
+        if let MergeOutcome::Merged { commit } = &outcome {
+            task.merged_commit = Some(commit.clone());
+            task.updated_at = Utc::now();
+            self.save(&task)?;
+        }
         if let Some(wt) = task.worktree.take() {
             if let Err(e) = repo.remove_worktree(&wt, true) {
                 tracing::warn!(task = %id, "removing worktree failed: {e}");

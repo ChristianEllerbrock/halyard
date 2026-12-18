@@ -166,6 +166,10 @@ async fn task_runs_commits_and_merges() {
     assert_eq!(t.state, TaskState::Done);
     assert!(t.worktree.is_none());
     assert!(!wt.exists());
+    // The branch is gone, but the merge commit keeps the changes viewable.
+    assert!(t.merged_commit.is_some());
+    let diff = rt.diff(t.id).unwrap();
+    assert!(diff.contains("+hello world"), "{diff}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

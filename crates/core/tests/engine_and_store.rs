@@ -33,6 +33,7 @@ fn task(p: &Project) -> Task {
         result: None,
         error: None,
         cost_usd: None,
+        merged_commit: None,
         created_at: now,
         updated_at: now,
     }

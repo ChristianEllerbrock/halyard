@@ -29,7 +29,8 @@ pub struct Store {
 }
 
 /// Ordered migrations; entry `i` brings the schema to `user_version = i + 1`.
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE projects (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -63,10 +64,13 @@ CREATE TABLE events (
     kind TEXT NOT NULL,
     PRIMARY KEY (task_id, seq)
 );
-"#];
+"#,
+    "ALTER TABLE tasks ADD COLUMN merged_commit TEXT;",
+];
 
 const TASK_COLUMNS: &str = "id, project_id, title, description, agent, mode, state, branch, \
-    worktree, session_id, depends_on, result, error, cost_usd, created_at, updated_at";
+    worktree, session_id, depends_on, result, error, cost_usd, created_at, updated_at, \
+    merged_commit";
 
 fn conv_err<E>(idx: usize, e: E) -> rusqlite::Error
 where
@@ -143,6 +147,7 @@ fn task_from_row(r: &Row<'_>) -> rusqlite::Result<Task> {
         cost_usd: r.get(13)?,
         created_at: parse_ts(14, &created)?,
         updated_at: parse_ts(15, &updated)?,
+        merged_commit: r.get(16)?,
     })
 }
 
@@ -257,7 +262,7 @@ impl Store {
     pub fn insert_task(&self, task: &Task) -> StoreResult<()> {
         let sql = format!(
             "INSERT INTO tasks ({TASK_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, \
-             ?11, ?12, ?13, ?14, ?15, ?16)"
+             ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
         );
         let mode = enum_to_string(&task.mode)?;
         let state = enum_to_string(&task.state)?;
@@ -281,6 +286,7 @@ impl Store {
                 task.cost_usd,
                 ts(&task.created_at),
                 ts(&task.updated_at),
+                task.merged_commit,
             ],
         )?;
         Ok(())
@@ -295,7 +301,7 @@ impl Store {
             "UPDATE tasks SET project_id = ?2, title = ?3, description = ?4, agent = ?5,
                 mode = ?6, state = ?7, branch = ?8, worktree = ?9, session_id = ?10,
                 depends_on = ?11, result = ?12, error = ?13, cost_usd = ?14,
-                created_at = ?15, updated_at = ?16
+                created_at = ?15, updated_at = ?16, merged_commit = ?17
              WHERE id = ?1",
             params![
                 task.id.to_string(),
@@ -314,6 +320,7 @@ impl Store {
                 task.cost_usd,
                 ts(&task.created_at),
                 ts(&task.updated_at),
+                task.merged_commit,
             ],
         )?;
         if n == 0 {

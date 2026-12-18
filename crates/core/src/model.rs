@@ -155,6 +155,10 @@ pub struct Task {
     pub result: Option<String>,
     pub error: Option<String>,
     pub cost_usd: Option<f64>,
+    /// The merge commit on the project branch, once the task is merged (its branch is
+    /// deleted then, so this is how its changes stay viewable).
+    #[serde(default)]
+    pub merged_commit: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

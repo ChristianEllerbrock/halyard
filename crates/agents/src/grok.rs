@@ -58,7 +58,10 @@ impl AgentAdapter for GrokAdapter {
 }
 
 #[derive(Default)]
-pub struct GrokParser {}
+pub struct GrokParser {
+    /// Calls grok announced without a tool name (placeholders); their end is dropped too.
+    nameless: std::collections::HashSet<String>,
+}
 
 fn str_of(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::to_string)
@@ -124,14 +127,22 @@ impl StreamParser for GrokParser {
                     Some(other) => other.clone(),
                     None => Value::Null,
                 };
-                out.push(AgentEventKind::ToolStart {
-                    id: str_of(&v, "call_id").unwrap_or_default(),
-                    name: func.and_then(|f| str_of(f, "name")).unwrap_or_default(),
-                    input,
-                });
+                let id = str_of(&v, "call_id").unwrap_or_default();
+                let name = func.and_then(|f| str_of(f, "name")).unwrap_or_default();
+                if name.is_empty() {
+                    self.nameless.insert(id);
+                } else {
+                    out.push(AgentEventKind::ToolStart { id, name, input });
+                }
             }
             ("tool_call", "completed") => {
                 let func = v.pointer("/tool_call/function");
+                if self
+                    .nameless
+                    .remove(&str_of(&v, "call_id").unwrap_or_default())
+                {
+                    return out;
+                }
                 let result = func.and_then(|f| f.get("result"));
                 out.push(AgentEventKind::ToolEnd {
                     id: str_of(&v, "call_id").unwrap_or_default(),
