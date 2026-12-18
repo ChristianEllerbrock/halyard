@@ -1,6 +1,69 @@
-fn main() {
+mod cli;
+mod run;
+
+use cli::Command;
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+Usage:
+  orchestrator                     open the GUI
+  orchestrator --version           print the version
+  orchestrator --help              print this help
+  orchestrator run <repo-path> <goal...> [--orchestrator <agent-name>] [--auto-merge]
+                                   run an orchestration headless from the terminal";
+
+fn main() -> ExitCode {
+    let command = match cli::parse(std::env::args().skip(1)) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match command {
+        Command::Version => {
+            println!("orchestrator {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Command::Help => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Command::Gui => {
+            init_tracing();
+            orch_app::run();
+            ExitCode::SUCCESS
+        }
+        Command::Run {
+            repo,
+            goal,
+            orchestrator,
+            auto_merge,
+        } => {
+            init_tracing();
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    eprintln!("error: could not start async runtime: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            match rt.block_on(run::run(repo, goal, orchestrator, auto_merge)) {
+                Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+                Err(e) => {
+                    eprintln!("error: {e:#}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+    }
+}
+
+fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
-    orch_app::run();
 }

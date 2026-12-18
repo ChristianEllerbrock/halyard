@@ -13,3 +13,9 @@ orch-app = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+orch-runtime = { workspace = true }
+orch-mcp = { workspace = true }
+orch-agents = { workspace = true }
+orch-core = { workspace = true }
+tokio = { workspace = true }
+chrono = { workspace = true }
