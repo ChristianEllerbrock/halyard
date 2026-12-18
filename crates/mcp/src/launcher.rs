@@ -98,7 +98,10 @@ pub fn orchestrator_spec(base: &AgentSpec) -> AgentSpec {
     if spec.kind == orch_core::model::AgentKind::Claude {
         spec.extra_args.extend([
             "--allowedTools".to_string(),
-            format!("mcp__{SERVER_NAME},Read,Grep,Glob"),
+            format!(
+                "mcp__{SERVER_NAME},Read,Grep,Glob,\
+                 Bash(git status:*),Bash(git log:*),Bash(git diff:*),Bash(git show:*)"
+            ),
             "--strict-mcp-config".to_string(),
         ]);
     }
