@@ -8,6 +8,7 @@ license.workspace = true
 orch-core = { workspace = true }
 orch-runtime = { workspace = true }
 orch-git = { workspace = true }
+orch-agents = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }

@@ -1,0 +1,170 @@
+//! Launching the orchestrator AI: its role prompt and the MCP config that connects it to us.
+
+use crate::McpServer;
+use orch_agents::RunRequest;
+use orch_core::model::{AgentSpec, Project};
+use std::path::{Path, PathBuf};
+
+/// Name the MCP server is registered under in the orchestrator CLI.
+pub const SERVER_NAME: &str = "orchestrator";
+
+/// Role instructions for the orchestrator AI.
+pub fn system_prompt(project: &Project, agents: &[AgentSpec]) -> String {
+    let roster = agents
+        .iter()
+        .map(|a| {
+            let d = if a.description.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", a.description)
+            };
+            format!("- {}{d}", a.name)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        r#"You are the orchestrator for the project "{name}" ({root}).
+You plan the work and delegate it to worker AI agents through the `{server}` MCP tools. You do not edit files yourself.
+
+Available worker agents:
+{roster}
+
+How to work:
+1. Understand the goal. Read the code (read-only) as needed to plan well.
+2. Split the work into tasks that can be done independently. Each task runs in its own git worktree and branch, so parallel tasks must not edit the same files. When one task needs another's result, use depends_on.
+3. Write every task description as a complete brief: the goal, the relevant files, constraints, how to verify, and the definition of done. Workers cannot see this conversation.
+4. Pick agents by their strengths. Spread independent work across agents.
+5. Use wait_for_tasks to wait for results instead of polling. Then read the result, read_task_output and get_diff, and check the work.
+6. If a task is incomplete or wrong, send_message the same agent with specific feedback. If it failed, inspect the output and retry_task, or create a better task.
+7. When a task is good, merge_task it. The user must approve each merge. If the merge conflicts, ask the agent to resolve it.
+8. Finish with a short summary for the user: what was done, what was merged, and anything left open.
+
+Keep the user informed with brief progress notes. Ask the user when the goal is ambiguous rather than guessing."#,
+        name = project.name,
+        root = project.root.display(),
+        server = SERVER_NAME,
+    )
+}
+
+/// Write the MCP config for `claude --mcp-config` into `dir` (mode 0600: it holds the token).
+pub fn write_claude_mcp_config(server: &McpServer, dir: &Path) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("mcp-{}.json", server.addr.port()));
+    let json = serde_json::to_vec_pretty(&server.claude_config_json(SERVER_NAME))?;
+    write_private(&path, &json)?;
+    Ok(path)
+}
+
+#[cfg(unix)]
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(bytes)
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, bytes)
+}
+
+/// The run request that starts (or resumes) the orchestrator session for `goal`.
+pub fn orchestrator_request(
+    project: &Project,
+    agents: &[AgentSpec],
+    mcp_config: PathBuf,
+    goal: String,
+    resume_session: Option<String>,
+) -> RunRequest {
+    RunRequest {
+        prompt: goal,
+        cwd: project.root.clone(),
+        resume_session,
+        mcp_config: Some(mcp_config),
+        system_prompt: Some(system_prompt(project, agents)),
+    }
+}
+
+/// The agent spec to run as orchestrator: never blanket auto-approve. For claude, allow only
+/// our MCP tools plus read-only file tools, and load no other MCP servers.
+pub fn orchestrator_spec(base: &AgentSpec) -> AgentSpec {
+    let mut spec = base.clone();
+    spec.auto_approve = false;
+    if spec.kind == orch_core::model::AgentKind::Claude {
+        spec.extra_args.extend([
+            "--allowedTools".to_string(),
+            format!("mcp__{SERVER_NAME},Read,Grep,Glob"),
+            "--strict-mcp-config".to_string(),
+        ]);
+    }
+    spec
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orch_core::model::{AgentKind, AgentMode, ProjectId};
+
+    fn agent(name: &str) -> AgentSpec {
+        AgentSpec {
+            name: name.into(),
+            kind: AgentKind::Claude,
+            command: name.into(),
+            mode: AgentMode::Headless,
+            extra_args: vec![],
+            auto_approve: true,
+            description: format!("{name} desc"),
+        }
+    }
+
+    #[test]
+    fn prompt_lists_agents_and_project() {
+        let p = Project {
+            id: ProjectId::new(),
+            name: "shop".into(),
+            root: "/src/shop".into(),
+            orchestrator_agent: "claude".into(),
+            created_at: chrono::Utc::now(),
+        };
+        let s = system_prompt(&p, &[agent("claude"), agent("grok")]);
+        assert!(s.contains("\"shop\"") && s.contains("/src/shop"));
+        assert!(s.contains("- grok: grok desc"));
+        assert!(s.contains("wait_for_tasks"));
+    }
+
+    #[test]
+    fn orchestrator_is_never_auto_approved() {
+        let s = orchestrator_spec(&agent("claude"));
+        assert!(!s.auto_approve);
+        assert!(
+            s.extra_args
+                .contains(&"mcp__orchestrator,Read,Grep,Glob".to_string())
+        );
+        assert!(s.extra_args.contains(&"--strict-mcp-config".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("orch-launch-{}", std::process::id()));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = crate::McpServer::for_test(4321, "tok".into());
+        let path = rt
+            .block_on(async { write_claude_mcp_config(&server, &dir) })
+            .unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            v["mcpServers"]["orchestrator"]["headers"]["Authorization"],
+            "Bearer tok"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

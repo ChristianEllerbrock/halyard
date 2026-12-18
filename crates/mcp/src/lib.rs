@@ -3,6 +3,7 @@
 //! One server per open project, on `127.0.0.1:<random port>/mcp`, protected by a random
 //! bearer token (any local process could otherwise start agents with auto-approve).
 
+pub mod launcher;
 mod tools;
 
 pub use tools::{AutoApprove, MergeApprover, NeverApprove, OrchestratorTools};
@@ -44,6 +45,15 @@ impl McpServer {
                 }
             }
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(port: u16, token: String) -> Self {
+        Self {
+            addr: SocketAddr::from(([127, 0, 0, 1], port)),
+            token,
+            cancel: CancellationToken::new(),
+        }
     }
 
     pub fn shutdown(&self) {
