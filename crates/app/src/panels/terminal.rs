@@ -9,7 +9,7 @@ use gpui_kit::gpui::{
     SharedString, Styled as _, Window, canvas, div, font, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_kit::gpui::{ElementInputHandler, EntityInputHandler, UTF16Selection};
-use orch_pty::{PtyEvent, Size, SpawnOptions, TerminalSession};
+use orch_pty::{PtyEvent, ScrollTo, Size, SpawnOptions, TerminalSession};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,6 +44,8 @@ pub struct TerminalPanel {
     last_bounds: Option<Bounds<Pixels>>,
     /// Text an input method is composing (dead key, IME), not yet sent.
     marked_text: Option<String>,
+    /// Wheel movement not yet worth a whole line.
+    scroll_rest: f32,
 }
 
 impl TerminalPanel {
@@ -67,6 +69,7 @@ impl TerminalPanel {
             cell_width: None,
             last_bounds: None,
             marked_text: None,
+            scroll_rest: 0.,
         };
         this.start_polling(cx);
         this
@@ -172,10 +175,61 @@ impl TerminalPanel {
 
     fn on_key(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(s) = &self.session else { return };
-        if let Some(bytes) = key_to_bytes(ev) {
+        let k = &ev.keystroke;
+        // Shift-PageUp/PageDown page through the scrollback, as in most terminals.
+        if k.modifiers.shift && !k.modifiers.control && !k.modifiers.platform {
+            let page = match k.key.as_str() {
+                "pageup" => Some(ScrollTo::PageUp),
+                "pagedown" => Some(ScrollTo::PageDown),
+                _ => None,
+            };
+            if let Some(page) = page {
+                s.scroll(page);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
+        let app_cursor = s.snapshot().app_cursor;
+        if let Some(bytes) = key_to_bytes(ev, app_cursor) {
+            s.scroll(ScrollTo::Bottom);
             s.write(bytes);
             cx.stop_propagation();
         }
+    }
+
+    /// The wheel scrolls the history; on the alternate screen (less, vim) it is sent
+    /// to the program as arrow keys if it asked for that, as terminals do.
+    fn on_scroll(
+        &mut self,
+        ev: &gpui_kit::gpui::ScrollEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(s) = &self.session else { return };
+        let dy = f32::from(ev.delta.pixel_delta(px(LINE_HEIGHT)).y) + self.scroll_rest;
+        let lines = (dy / LINE_HEIGHT).trunc();
+        self.scroll_rest = dy - lines * LINE_HEIGHT;
+        if lines == 0. {
+            return;
+        }
+        let lines = lines as i32;
+        let snap = s.snapshot();
+        if snap.alt_screen {
+            if snap.alternate_scroll {
+                let key: &[u8] = match (lines > 0, snap.app_cursor) {
+                    (true, true) => b"\x1bOA",
+                    (true, false) => b"\x1b[A",
+                    (false, true) => b"\x1bOB",
+                    (false, false) => b"\x1b[B",
+                };
+                s.write(key.repeat(lines.unsigned_abs() as usize));
+            }
+        } else {
+            s.scroll(ScrollTo::Lines(lines));
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 }
 
@@ -183,24 +237,26 @@ impl TerminalPanel {
 /// Text (letters, digits, symbols, Option-composed and IME/dead-key input)
 /// returns `None` and reaches the terminal through its input handler instead,
 /// as macOS's text system delivers it, like Zed's terminal does.
-pub fn key_to_bytes(ev: &KeyDownEvent) -> Option<Vec<u8>> {
+pub fn key_to_bytes(ev: &KeyDownEvent, app_cursor: bool) -> Option<Vec<u8>> {
     let k = &ev.keystroke;
     let m = &k.modifiers;
     if m.platform {
         return None; // cmd-shortcuts belong to the app
     }
+    // Programs that switch cursor keys to application mode (vim, less) expect SS3.
+    let arrow = |csi: &'static [u8], ss3: &'static [u8]| Some(if app_cursor { ss3 } else { csi });
     let named: Option<&[u8]> = match k.key.as_str() {
         "enter" => Some(b"\r"),
         "backspace" => Some(b"\x7f"),
         "tab" if m.shift => Some(b"\x1b[Z"),
         "tab" => Some(b"\t"),
         "escape" => Some(b"\x1b"),
-        "up" => Some(b"\x1b[A"),
-        "down" => Some(b"\x1b[B"),
-        "right" => Some(b"\x1b[C"),
-        "left" => Some(b"\x1b[D"),
-        "home" => Some(b"\x1b[H"),
-        "end" => Some(b"\x1b[F"),
+        "up" => arrow(b"\x1b[A", b"\x1bOA"),
+        "down" => arrow(b"\x1b[B", b"\x1bOB"),
+        "right" => arrow(b"\x1b[C", b"\x1bOC"),
+        "left" => arrow(b"\x1b[D", b"\x1bOD"),
+        "home" => arrow(b"\x1b[H", b"\x1bOH"),
+        "end" => arrow(b"\x1b[F", b"\x1bOF"),
         "pageup" => Some(b"\x1b[5~"),
         "pagedown" => Some(b"\x1b[6~"),
         "delete" => Some(b"\x1b[3~"),
@@ -286,6 +342,7 @@ impl EntityInputHandler for TerminalPanel {
         if let Some(s) = &self.session
             && !text.is_empty()
         {
+            s.scroll(ScrollTo::Bottom);
             s.write(text.as_bytes().to_vec());
         }
         cx.notify();
@@ -370,6 +427,10 @@ impl Render for TerminalPanel {
         // use the program's default background are left unpainted.
         let bg = cx.theme().background;
         let default_bg = snapshot.as_ref().map(|s| s.background);
+        let scrolled = snapshot
+            .as_ref()
+            .filter(|s| s.display_offset > 0)
+            .map(|s| (s.display_offset, s.history));
         let focused = self.focus_handle.is_focused(window);
         let entity = cx.entity().downgrade();
         let input_entity = cx.entity();
@@ -420,6 +481,7 @@ impl Render for TerminalPanel {
             .on_action(cx.listener(|this, _: &SendBackTab, _, _| this.send(b"\x1b[Z")))
             .on_action(cx.listener(|this, _: &SendInterrupt, _, _| this.send(&[3])))
             .on_key_down(cx.listener(Self::on_key))
+            .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(
                 gpui_kit::gpui::MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -454,6 +516,21 @@ impl Render for TerminalPanel {
                 el.child(div().text_color(rgb(0xf14c4c)).child(e))
             })
             .child(body)
+            .when_some(scrolled, |el, (offset, history)| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(6.))
+                        .right(px(10.))
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_md()
+                        .bg(cx.theme().secondary)
+                        .text_color(cx.theme().muted_foreground)
+                        .text_xs()
+                        .child(format!("↑ {offset} / {history} lines · type to return")),
+                )
+            })
             .when_some(self.exited, |el, code| {
                 el.child(
                     div()
@@ -495,15 +572,33 @@ mod tests {
     use gpui_kit::gpui::{KeyDownEvent, Keystroke, Modifiers};
 
     fn key(key: &str, key_char: Option<&str>, modifiers: Modifiers) -> Option<Vec<u8>> {
-        key_to_bytes(&KeyDownEvent {
+        key_to_bytes(
+            &KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers,
+                    key: key.into(),
+                    key_char: key_char.map(Into::into),
+                },
+                is_held: false,
+                prefer_character_input: false,
+            },
+            false,
+        )
+    }
+
+    #[test]
+    fn arrows_follow_application_cursor_mode() {
+        let ev = KeyDownEvent {
             keystroke: Keystroke {
-                modifiers,
-                key: key.into(),
-                key_char: key_char.map(Into::into),
+                modifiers: Modifiers::default(),
+                key: "up".into(),
+                key_char: None,
             },
             is_held: false,
             prefer_character_input: false,
-        })
+        };
+        assert_eq!(key_to_bytes(&ev, false), Some(b"\x1b[A".to_vec()));
+        assert_eq!(key_to_bytes(&ev, true), Some(b"\x1bOA".to_vec()));
     }
 
     #[test]

@@ -80,6 +80,26 @@ pub struct Snapshot {
     /// Cursor (row, col) in the viewport, if visible.
     pub cursor: Option<(usize, usize)>,
     pub background: Rgb,
+    /// Lines scrolled back from the bottom (0 = following the output).
+    pub display_offset: usize,
+    /// Lines of scrollback history above the screen.
+    pub history: usize,
+    /// A full-screen program (less, vim, top) is using the alternate screen.
+    pub alt_screen: bool,
+    /// The program wants the mouse wheel as arrow keys while on the alternate screen.
+    pub alternate_scroll: bool,
+    /// Cursor keys must be sent in application mode (`ESC O A` instead of `ESC [ A`).
+    pub app_cursor: bool,
+}
+
+/// How to move the view through the scrollback history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollTo {
+    /// Lines; positive goes back into history.
+    Lines(i32),
+    PageUp,
+    PageDown,
+    Bottom,
 }
 
 struct Listener {
@@ -311,12 +331,33 @@ impl TerminalSession {
         let cursor =
             (cursor_visible && cursor_row >= 0 && (cursor_row as usize) < size.rows as usize)
                 .then_some((cursor_row as usize, cp.column.0));
+        let mode = content.mode;
         Snapshot {
             size,
             rows,
             cursor,
             background: palette::resolve_named_bg(colors),
+            display_offset: content.display_offset,
+            history: {
+                use alacritty_terminal::grid::Dimensions as _;
+                term.history_size()
+            },
+            alt_screen: mode.contains(alacritty_terminal::term::TermMode::ALT_SCREEN),
+            alternate_scroll: mode.contains(alacritty_terminal::term::TermMode::ALTERNATE_SCROLL),
+            app_cursor: mode.contains(alacritty_terminal::term::TermMode::APP_CURSOR),
         }
+    }
+
+    /// Move the view through the scrollback history (the program is not told).
+    pub fn scroll(&self, to: ScrollTo) {
+        use alacritty_terminal::grid::Scroll;
+        let scroll = match to {
+            ScrollTo::Lines(n) => Scroll::Delta(n),
+            ScrollTo::PageUp => Scroll::PageUp,
+            ScrollTo::PageDown => Scroll::PageDown,
+            ScrollTo::Bottom => Scroll::Bottom,
+        };
+        self.term.lock().scroll_display(scroll);
     }
 }
 

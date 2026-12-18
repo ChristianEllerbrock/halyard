@@ -1,4 +1,6 @@
-use orch_pty::{Completion, CompletionDetector, PtyEvent, Size, SpawnOptions, TerminalSession};
+use orch_pty::{
+    Completion, CompletionDetector, PtyEvent, ScrollTo, Size, SpawnOptions, TerminalSession,
+};
 use std::time::{Duration, Instant};
 
 fn sh(script: &str) -> SpawnOptions {
@@ -125,4 +127,51 @@ fn missing_program_is_an_error_or_exits() {
         Err(_) => {}
         Ok(s) => wait_until(&s, "exit", |s| s.exit_status().is_some()),
     }
+}
+
+fn row_text(snap: &orch_pty::Snapshot, row: usize) -> String {
+    snap.rows[row]
+        .iter()
+        .map(|s| s.text.as_str())
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+#[test]
+fn scrolls_back_through_history_and_reports_modes() {
+    let s = TerminalSession::spawn(
+        &sh("i=1; while [ $i -le 100 ]; do echo line$i; i=$((i+1)); done; sleep 5"),
+        Size { cols: 40, rows: 10 },
+    )
+    .unwrap();
+    wait_until(&s, "all lines", |s| s.text().contains("line100"));
+    let snap = s.snapshot();
+    assert_eq!(snap.display_offset, 0);
+    assert!(snap.history >= 90, "history {}", snap.history);
+    assert!(!snap.alt_screen);
+
+    s.scroll(ScrollTo::Lines(20));
+    let up = s.snapshot();
+    assert_eq!(up.display_offset, 20);
+    assert!(up.cursor.is_none() || up.cursor.unwrap().0 < 10);
+    assert!(
+        (0..10).any(|r| row_text(&up, r) == "line80"),
+        "rows: {:?}",
+        (0..10).map(|r| row_text(&up, r)).collect::<Vec<_>>()
+    );
+    s.scroll(ScrollTo::Lines(100_000));
+    assert_eq!(s.snapshot().display_offset, s.snapshot().history);
+    s.scroll(ScrollTo::Bottom);
+    assert_eq!(s.snapshot().display_offset, 0);
+}
+
+#[test]
+fn alternate_screen_is_reported() {
+    let s =
+        TerminalSession::spawn(&sh("printf '\\033[?1049h\\033[?1hfull'; sleep 5"), SIZE).unwrap();
+    wait_until(&s, "alt screen", |s| s.snapshot().alt_screen);
+    let snap = s.snapshot();
+    assert!(snap.app_cursor);
+    assert_eq!(snap.history, 0, "the alternate screen has no scrollback");
 }
