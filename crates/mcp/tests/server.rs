@@ -199,3 +199,178 @@ fn claude_config_shape() {
         format!("Bearer {}", server.token)
     );
 }
+
+async fn call(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    name: &'static str,
+    a: serde_json::Value,
+) -> CallToolResult {
+    let mut params = CallToolRequestParams::new(name);
+    if let Some(obj) = a.as_object() {
+        params = params.with_arguments(obj.clone());
+    }
+    client.call_tool(params).await.unwrap()
+}
+
+async fn connect(server: &McpServer) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(server.url())
+            .auth_header(server.token.clone()),
+    );
+    ().serve(transport).await.expect("initialize")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn full_task_flow_through_tools() {
+    let (_rt, p, server) = start().await;
+    let c = connect(&server).await;
+
+    let created = call(
+        &c,
+        "create_task",
+        serde_json::json!({"title": "t", "description": "line one", "agent": "fake"}),
+    )
+    .await;
+    let id = serde_json::from_str::<serde_json::Value>(&text(&created)).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let w = call(
+        &c,
+        "wait_for_tasks",
+        serde_json::json!({"ids": [id], "timeout_seconds": 20}),
+    )
+    .await;
+    assert!(text(&w).contains("\"review\""), "{}", text(&w));
+
+    let list = call(&c, "list_tasks", serde_json::json!({})).await;
+    assert!(text(&list).contains(&id));
+    let get = call(&c, "get_task", serde_json::json!({"id": id})).await;
+    assert!(text(&get).contains("all done"));
+
+    let out = text(&call(&c, "read_task_output", serde_json::json!({"id": id})).await);
+    assert!(out.contains("> line one"), "{out}");
+    assert!(out.contains("did it"));
+    assert!(out.contains("[finished: success]"));
+    let next: u64 = out
+        .lines()
+        .last()
+        .unwrap()
+        .trim_start_matches("next_seq: ")
+        .parse()
+        .unwrap();
+    let rest = text(
+        &call(
+            &c,
+            "read_task_output",
+            serde_json::json!({"id": id, "after_seq": next - 1}),
+        )
+        .await,
+    );
+    assert!(
+        !rest.contains("did it"),
+        "after_seq filters old events: {rest}"
+    );
+    let short = text(
+        &call(
+            &c,
+            "read_task_output",
+            serde_json::json!({"id": id, "max_chars": 10}),
+        )
+        .await,
+    );
+    assert!(short.starts_with("…(earlier output truncated)"));
+
+    let diff = text(&call(&c, "get_diff", serde_json::json!({"id": id})).await);
+    assert!(diff.contains("+line one"), "{diff}");
+
+    let follow = call(
+        &c,
+        "send_message",
+        serde_json::json!({"id": id, "text": "line two"}),
+    )
+    .await;
+    assert_ne!(follow.is_error, Some(true), "{}", text(&follow));
+    call(
+        &c,
+        "wait_for_tasks",
+        serde_json::json!({"ids": [id], "timeout_seconds": 20}),
+    )
+    .await;
+    // wait until the follow-up run actually finished (wait may return on the old Review state)
+    for _ in 0..100 {
+        let o = text(&call(&c, "read_task_output", serde_json::json!({"id": id})).await);
+        if o.matches("[finished: success]").count() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let merged = call(&c, "merge_task", serde_json::json!({"id": id})).await;
+    assert_ne!(merged.is_error, Some(true), "{}", text(&merged));
+    assert!(text(&merged).starts_with("merged as "));
+    assert_eq!(
+        fs::read_to_string(p.root.join("out.txt")).unwrap(),
+        "line two\n"
+    );
+
+    let again = call(&c, "merge_task", serde_json::json!({"id": id})).await;
+    assert_eq!(again.is_error, Some(true));
+
+    // cancel a not-started task; unknown/foreign ids are tool errors
+    let t2 = call(
+        &c,
+        "create_task",
+        serde_json::json!({"title": "later", "description": "x", "agent": "fake", "start": false}),
+    )
+    .await;
+    let id2 = serde_json::from_str::<serde_json::Value>(&text(&t2)).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cancelled = text(&call(&c, "cancel_task", serde_json::json!({"id": id2})).await);
+    assert!(cancelled.contains("\"cancelled\""));
+    let bad = call(&c, "get_task", serde_json::json!({"id": "not-an-id"})).await;
+    assert_eq!(bad.is_error, Some(true));
+    let foreign = call(
+        &c,
+        "get_task",
+        serde_json::json!({"id": orch_core::model::TaskId::new().to_string()}),
+    )
+    .await;
+    assert_eq!(foreign.is_error, Some(true));
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn declined_merge_keeps_task_in_review() {
+    let (rt, p, server) = start().await;
+    server.shutdown();
+    let server = serve(rt.clone(), p.id, Arc::new(orch_mcp::NeverApprove))
+        .await
+        .unwrap();
+    let c = connect(&server).await;
+    let created = call(
+        &c,
+        "create_task",
+        serde_json::json!({"title": "t", "description": "x", "agent": "fake"}),
+    )
+    .await;
+    let id = serde_json::from_str::<serde_json::Value>(&text(&created)).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    call(
+        &c,
+        "wait_for_tasks",
+        serde_json::json!({"ids": [id], "timeout_seconds": 20}),
+    )
+    .await;
+    let m = call(&c, "merge_task", serde_json::json!({"id": id})).await;
+    assert_eq!(m.is_error, Some(true));
+    assert!(text(&m).contains("declined"));
+    assert!(
+        text(&call(&c, "get_task", serde_json::json!({"id": id})).await).contains("\"review\"")
+    );
+    server.shutdown();
+}
