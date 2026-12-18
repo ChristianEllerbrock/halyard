@@ -4968,6 +4968,7 @@ dependencies = [
  "anyhow",
  "gpui-kit",
  "orch-core",
+ "orch-pty",
 ]
 
 [[package]]

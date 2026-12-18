@@ -1,7 +1,7 @@
 //! The main window: a dock area with projects (left), board/threads (center),
 //! inspector (right) and terminals (bottom). See docs/ui-design.md.
 
-use crate::panels::PlaceholderPanel;
+use crate::panels::{PlaceholderPanel, TerminalPanel};
 use gpui_kit::base::dock::{DockArea, DockLayout, DockPlacement};
 use gpui_kit::component::dock::{DockSkin, panel_handle};
 use gpui_kit::gpui::{
@@ -21,7 +21,8 @@ impl Workspace {
         let projects = cx.new(|cx| PlaceholderPanel::new("projects", "Projects", cx));
         let board = cx.new(|cx| PlaceholderPanel::new("board", "Board", cx));
         let inspector = cx.new(|cx| PlaceholderPanel::new("inspector", "Inspector", cx));
-        let terminals = cx.new(|cx| PlaceholderPanel::new("terminals", "Terminals", cx));
+        let terminals =
+            cx.new(|cx| TerminalPanel::shell("Shell", std::env::current_dir().ok(), cx));
 
         dock.update(cx, |area, cx| {
             area.set_center(
