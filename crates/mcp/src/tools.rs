@@ -3,7 +3,7 @@
 //! Every tool returns `Result<String, String>`: Ok is JSON or text for the model, Err becomes an
 //! MCP tool error (is_error = true) with a message the model can act on.
 
-use orch_core::model::{AgentEventKind, AgentMode, ProjectId, Task, TaskId};
+use orch_core::model::{AgentEventKind, AgentMode, ProjectId, Task, TaskId, TaskState};
 use orch_runtime::{NewTask, Runtime};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
@@ -266,8 +266,177 @@ impl OrchestratorTools {
         }))
     }
 
-    // HANDLERS-BELOW: list_tasks, get_task, read_task_output, get_diff, send_message,
-    // cancel_task, retry_task, merge_task
+    #[tool(
+        description = "List every task of this project (oldest first) with its state, agent \
+        and result."
+    )]
+    async fn list_tasks(&self) -> Result<String, String> {
+        let tasks = self.rt.store().list_tasks(self.project).map_err(err)?;
+        let views: Vec<TaskView> = tasks.iter().map(TaskView::from).collect();
+        to_json(&views)
+    }
+
+    #[tool(description = "Get the current state, result and error of one task.")]
+    async fn get_task(&self, Parameters(p): Parameters<TaskIdParams>) -> Result<String, String> {
+        let task = self.own_task(&p.id)?;
+        to_json(&TaskView::from(&task))
+    }
+
+    #[tool(
+        description = "Read what a worker agent did, as a plain-text transcript (thinking is \
+        omitted). Long output is cut to the most recent max_chars. The last line, next_seq, can \
+        be passed as after_seq (minus one) to read only newer output."
+    )]
+    async fn read_task_output(
+        &self,
+        Parameters(p): Parameters<ReadOutputParams>,
+    ) -> Result<String, String> {
+        let task = self.own_task(&p.id)?;
+        let events = self.rt.events(task.id, p.after_seq).map_err(err)?;
+        let mut lines: Vec<String> = Vec::new();
+        let mut last_was_text = false;
+        for ev in &events {
+            let mut is_text = false;
+            match &ev.kind {
+                AgentEventKind::UserMessage { text } => lines.push(format!("> {text}")),
+                AgentEventKind::Text { text, delta } => {
+                    is_text = true;
+                    match lines.last_mut() {
+                        Some(last) if *delta && last_was_text => last.push_str(text),
+                        _ => lines.push(text.clone()),
+                    }
+                }
+                AgentEventKind::Thinking { .. } | AgentEventKind::SessionStarted { .. } => {
+                    continue;
+                }
+                AgentEventKind::ToolStart { name, input, .. } => {
+                    let input = input.to_string();
+                    lines.push(format!(
+                        "[tool {name}] {}",
+                        input.chars().take(200).collect::<String>()
+                    ));
+                }
+                AgentEventKind::ToolEnd {
+                    output, is_error, ..
+                } => {
+                    let Some(output) = output else { continue };
+                    let flag = if *is_error { " (error)" } else { "" };
+                    lines.push(format!(
+                        "[tool result{flag}] {}",
+                        output.chars().take(300).collect::<String>()
+                    ));
+                }
+                AgentEventKind::Result { success, text, .. } => {
+                    let status = if *success { "success" } else { "failed" };
+                    lines.push(format!(
+                        "[finished: {status}] {}",
+                        text.as_deref().unwrap_or("")
+                    ));
+                }
+                AgentEventKind::Error { message } => lines.push(format!("[error] {message}")),
+            }
+            last_was_text = is_text;
+        }
+        let max = p.max_chars.unwrap_or(8000);
+        let mut out = tail_chars(&lines.join("\n"), max);
+        let next_seq = match events.last() {
+            Some(ev) => ev.seq + 1,
+            None => p.after_seq.map_or(0, |s| s + 1),
+        };
+        out.push_str(&format!("\nnext_seq: {next_seq}"));
+        Ok(out)
+    }
+
+    #[tool(
+        description = "Get the git diff of a task's branch against its base, to review the \
+        changes before merging."
+    )]
+    async fn get_diff(&self, Parameters(p): Parameters<DiffParams>) -> Result<String, String> {
+        let task = self.own_task(&p.id)?;
+        let diff = self.rt.diff(task.id).map_err(err)?;
+        if diff.is_empty() {
+            return Ok("(no changes)".to_string());
+        }
+        let max = p.max_chars.unwrap_or(30000);
+        let total = diff.chars().count();
+        if total <= max {
+            return Ok(diff);
+        }
+        let end = diff.char_indices().nth(max).map_or(diff.len(), |(i, _)| i);
+        Ok(format!(
+            "{}\n…(diff truncated, {total} chars total)",
+            &diff[..end]
+        ))
+    }
+
+    #[tool(
+        description = "Send follow-up instructions to the agent of a task that is in review \
+        (for example requested fixes). The task resumes running. Returns the task."
+    )]
+    async fn send_message(
+        &self,
+        Parameters(p): Parameters<SendMessageParams>,
+    ) -> Result<String, String> {
+        let task = self.own_task(&p.id)?;
+        let task = self.rt.send_message(task.id, p.text).map_err(err)?;
+        to_json(&TaskView::from(&task))
+    }
+
+    #[tool(description = "Cancel a running or waiting task. Returns the task.")]
+    async fn cancel_task(&self, Parameters(p): Parameters<TaskIdParams>) -> Result<String, String> {
+        let task = self.own_task(&p.id)?;
+        let task = self.rt.cancel_task(task.id).map_err(err)?;
+        to_json(&TaskView::from(&task))
+    }
+
+    #[tool(description = "Run a failed or cancelled task again from scratch. Returns the task.")]
+    async fn retry_task(&self, Parameters(p): Parameters<TaskIdParams>) -> Result<String, String> {
+        let task = self.own_task(&p.id)?;
+        let task = self.rt.retry_task(task.id).map_err(err)?;
+        to_json(&TaskView::from(&task))
+    }
+
+    #[tool(
+        description = "Merge a reviewed task's branch into the main branch. Only works for \
+        tasks in review, and asks the user for approval first."
+    )]
+    async fn merge_task(&self, Parameters(p): Parameters<TaskIdParams>) -> Result<String, String> {
+        let task = self.own_task(&p.id)?;
+        if task.state != TaskState::Review {
+            return Err(format!(
+                "task {} is not in review (state: {}); only reviewed tasks can be merged",
+                task.id,
+                TaskView::from(&task).state
+            ));
+        }
+        if !self.approver.approve(&task).await {
+            return Err(
+                "The user declined the merge. Ask them, or leave the task in review.".to_string(),
+            );
+        }
+        match self.rt.merge_task(task.id).map_err(err)? {
+            orch_git::MergeOutcome::Merged { commit } => Ok(format!("merged as {commit}")),
+            orch_git::MergeOutcome::UpToDate => Ok("nothing to merge".to_string()),
+            orch_git::MergeOutcome::Conflict { files } => Err(format!(
+                "merge conflict in: {}. The task stays in review; send_message the agent to \
+                rebase/resolve, then try again.",
+                files.join(", ")
+            )),
+        }
+    }
+}
+
+/// Keep the last `max` chars of `s` (char-boundary safe), marking the cut.
+fn tail_chars(s: &str, max: usize) -> String {
+    let total = s.chars().count();
+    if total <= max {
+        return s.to_string();
+    }
+    let start = s
+        .char_indices()
+        .nth(total - max)
+        .map_or(s.len(), |(i, _)| i);
+    format!("…(earlier output truncated)\n{}", &s[start..])
 }
 
 #[tool_handler(
@@ -277,6 +446,3 @@ impl OrchestratorTools {
         follow-ups, and merge finished tasks (merges need the user's approval)."
 )]
 impl ServerHandler for OrchestratorTools {}
-
-#[allow(dead_code)]
-fn _transcript_kinds_used(_: AgentEventKind) {}
