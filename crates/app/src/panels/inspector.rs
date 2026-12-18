@@ -1,0 +1,408 @@
+//! Right dock panel: details and actions for the selected task.
+#![allow(dead_code)]
+
+use crate::state::{AppModel, ModelEvent};
+use chrono::{DateTime, Utc};
+use gpui_kit::base::dock::PanelEvent;
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dock::Panel;
+use gpui_kit::gpui::{
+    App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div,
+};
+use orch_core::model::{AgentMode, TaskId, TaskState};
+use orch_git::MergeOutcome;
+
+const MAX_RESULT: usize = 1000;
+const MAX_DIFF_LINES: usize = 2000;
+
+#[derive(Clone)]
+struct Msg {
+    text: String,
+    error: bool,
+}
+
+#[allow(dead_code)]
+pub struct InspectorPanel {
+    model: Entity<AppModel>,
+    shown: Option<TaskId>,
+    message: Option<Msg>,
+    show_diff: bool,
+    focus_handle: FocusHandle,
+}
+
+impl InspectorPanel {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let model = AppModel::global(cx);
+        cx.subscribe(&model, |_, _, ev: &ModelEvent, cx| {
+            if !matches!(ev, ModelEvent::Agent(_)) {
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            model,
+            shown: None,
+            message: None,
+            show_diff: false,
+            focus_handle: cx.focus_handle(),
+        }
+    }
+
+    fn set_msg(&mut self, text: impl Into<String>, error: bool, cx: &mut Context<Self>) {
+        self.message = Some(Msg {
+            text: text.into(),
+            error,
+        });
+        cx.notify();
+    }
+
+    fn cancel(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        match self.model.update(cx, |m, _| m.cancel_task(id)) {
+            Ok(()) => self.set_msg("Cancelled", false, cx),
+            Err(e) => self.set_msg(format!("{e:#}"), true, cx),
+        }
+    }
+
+    fn retry(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        match self.model.update(cx, |m, _| m.retry_task(id)) {
+            Ok(()) => self.set_msg("Retrying", false, cx),
+            Err(e) => self.set_msg(format!("{e:#}"), true, cx),
+        }
+    }
+
+    fn merge(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        match self.model.update(cx, |m, _| m.merge_task(id)) {
+            Ok(MergeOutcome::Merged { .. }) => self.set_msg("Merged ✓", false, cx),
+            Ok(MergeOutcome::UpToDate) => self.set_msg("Nothing to merge", false, cx),
+            Ok(MergeOutcome::Conflict { files }) => {
+                self.set_msg(format!("Conflict in: {}", files.join(", ")), true, cx)
+            }
+            Err(e) => self.set_msg(format!("{e:#}"), true, cx),
+        }
+    }
+}
+
+fn relative_time(t: DateTime<Utc>) -> String {
+    let secs = (Utc::now() - t).num_seconds().max(0);
+    match secs {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", secs / 60),
+        3600..=86399 => format!("{} h ago", secs / 3600),
+        _ => format!("{} d ago", secs / 86400),
+    }
+}
+
+fn state_label(s: TaskState) -> &'static str {
+    match s {
+        TaskState::Backlog => "backlog",
+        TaskState::Running => "running",
+        TaskState::Review => "review",
+        TaskState::Done => "done",
+        TaskState::Failed => "failed",
+        TaskState::Cancelled => "cancelled",
+    }
+}
+
+/// (files, added, removed) from unified diff text.
+fn diff_summary(diff: &str) -> (usize, usize, usize) {
+    let mut files = 0;
+    let mut added = 0;
+    let mut removed = 0;
+    for l in diff.lines() {
+        if l.starts_with("+++ b/") {
+            files += 1;
+        }
+        if l.starts_with('+') && !l.starts_with("+++") {
+            added += 1;
+        } else if l.starts_with('-') && !l.starts_with("---") {
+            removed += 1;
+        }
+    }
+    (files, added, removed)
+}
+
+fn field(label: &'static str, value: impl IntoElement, muted: Hsla) -> gpui_kit::gpui::Div {
+    div()
+        .flex()
+        .flex_row()
+        .gap_2()
+        .child(
+            div()
+                .w_24()
+                .flex_none()
+                .text_xs()
+                .text_color(muted)
+                .child(label),
+        )
+        .child(div().flex_1().min_w_0().text_sm().child(value))
+}
+
+impl gpui_kit::base::dock::Panel for InspectorPanel {
+    fn panel_name(&self) -> &'static str {
+        "inspector"
+    }
+}
+
+impl Panel for InspectorPanel {
+    fn tab_name(&self, _: &App) -> Option<SharedString> {
+        Some("Inspector".into())
+    }
+}
+
+impl EventEmitter<PanelEvent> for InspectorPanel {}
+
+impl Focusable for InspectorPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for InspectorPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let model = self.model.clone();
+        let (selected, task, pending) = {
+            let m = model.read(cx);
+            let sel = m.selected_task();
+            (
+                sel,
+                sel.and_then(|id| m.task(id)).cloned(),
+                sel.is_some_and(|id| m.merge_pending(id)),
+            )
+        };
+        if selected != self.shown {
+            self.shown = selected;
+            self.message = None;
+            self.show_diff = false;
+        }
+        let (Some(id), Some(task)) = (selected, task) else {
+            return div()
+                .size_full()
+                .p_3()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child("Select a task to see details.")
+                .into_any_element();
+        };
+        let muted = theme.muted_foreground;
+        let mono = theme.mono_font_family.clone();
+
+        let mode = match task.mode {
+            AgentMode::Headless => "headless",
+            AgentMode::Interactive => "interactive",
+        };
+        let mut col = div()
+            .id("inspector-body")
+            .size_full()
+            .overflow_y_scroll()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .font_weight(gpui_kit::gpui::FontWeight::SEMIBOLD)
+                    .child(task.title.clone()),
+            )
+            .child(field("State", state_label(task.state), muted))
+            .child(field("Agent", task.agent.clone(), muted))
+            .child(field("Mode", mode, muted));
+        if let Some(b) = &task.branch {
+            col = col.child(field(
+                "Branch",
+                div().font_family(mono.clone()).child(b.clone()),
+                muted,
+            ));
+        }
+        if let Some(w) = &task.worktree {
+            col = col.child(field(
+                "Worktree",
+                div()
+                    .font_family(mono.clone())
+                    .text_ellipsis_start()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(w.display().to_string()),
+                muted,
+            ));
+        }
+        if let Some(s) = &task.session_id {
+            col = col.child(field(
+                "Session",
+                s.chars().take(8).collect::<String>(),
+                muted,
+            ));
+        }
+        if let Some(c) = task.cost_usd {
+            col = col.child(field("Cost", format!("${c:.4}"), muted));
+        }
+        col = col
+            .child(field("Created", relative_time(task.created_at), muted))
+            .child(field("Updated", relative_time(task.updated_at), muted))
+            .child(field(
+                "Depends on",
+                task.depends_on.len().to_string(),
+                muted,
+            ));
+        if let Some(e) = &task.error {
+            col = col.child(field(
+                "Error",
+                div().text_color(theme.red).child(e.clone()),
+                muted,
+            ));
+        }
+        if let Some(r) = &task.result {
+            let r: String = r.chars().take(MAX_RESULT).collect();
+            col = col.child(field("Result", r, muted));
+        }
+
+        if pending {
+            col = col.child(
+                div()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.warning)
+                    .bg(theme.warning.opacity(0.15))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .child("The orchestrator wants to merge this task."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(
+                                Button::new("merge-approve")
+                                    .primary()
+                                    .label("Approve")
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.model.update(cx, |m, cx| m.answer_merge(id, true, cx));
+                                    })),
+                            )
+                            .child(Button::new("merge-decline").label("Decline").on_click(
+                                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.model.update(cx, |m, cx| m.answer_merge(id, false, cx));
+                                }),
+                            )),
+                    ),
+            );
+        }
+
+        let state = task.state;
+        let can_cancel = matches!(
+            state,
+            TaskState::Backlog | TaskState::Running | TaskState::Review
+        );
+        let can_retry = matches!(state, TaskState::Failed | TaskState::Cancelled);
+        let can_merge = state == TaskState::Review;
+        let can_diff =
+            matches!(state, TaskState::Review | TaskState::Done) && task.branch.is_some();
+
+        let mut actions = div().flex().flex_row().flex_wrap().gap_2();
+        if can_cancel {
+            actions = actions.child(
+                Button::new("act-cancel")
+                    .label("Cancel")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.cancel(id, cx))),
+            );
+        }
+        if can_retry {
+            actions = actions.child(
+                Button::new("act-retry")
+                    .label("Retry")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.retry(id, cx))),
+            );
+        }
+        if can_merge {
+            actions = actions.child(
+                Button::new("act-merge")
+                    .primary()
+                    .label("Merge")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.merge(id, cx))),
+            );
+        }
+        if can_diff {
+            actions = actions.child(Button::new("act-diff").label("Show diff").on_click(
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.show_diff = !this.show_diff;
+                    cx.notify();
+                }),
+            ));
+        }
+        if can_cancel || can_retry || can_merge || can_diff {
+            col = col.child(actions);
+        }
+        if let Some(msg) = &self.message {
+            let color = if msg.error {
+                theme.red
+            } else {
+                theme.foreground
+            };
+            col = col.child(div().text_sm().text_color(color).child(msg.text.clone()));
+        }
+
+        if can_diff && self.show_diff {
+            let diff = model.read(cx).diff(id);
+            col = col.child(match diff {
+                Err(e) => div()
+                    .text_sm()
+                    .text_color(theme.red)
+                    .child(format!("{e:#}")),
+                Ok(text) if text.trim().is_empty() => {
+                    div().text_sm().text_color(muted).child("(no changes)")
+                }
+                Ok(text) => {
+                    let (files, added, removed) = diff_summary(&text);
+                    let mut lines = div()
+                        .id("diff-lines")
+                        .max_h_96()
+                        .overflow_scroll()
+                        .p_1()
+                        .rounded_md()
+                        .bg(theme.muted.opacity(0.4))
+                        .font_family(mono)
+                        .text_xs();
+                    for (i, l) in text.lines().take(MAX_DIFF_LINES).enumerate() {
+                        let color = if l.starts_with("@@") {
+                            theme.accent_foreground.opacity(0.8)
+                        } else if l.starts_with('+') && !l.starts_with("+++") {
+                            theme.green
+                        } else if l.starts_with('-') && !l.starts_with("---") {
+                            theme.red
+                        } else {
+                            theme.foreground
+                        };
+                        lines = lines.child(
+                            div()
+                                .id(i)
+                                .whitespace_nowrap()
+                                .text_color(color)
+                                .child(l.to_string()),
+                        );
+                    }
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("{files} files, +{added} −{removed}")),
+                        )
+                        .child(lines)
+                }
+            });
+        }
+        col.into_any_element()
+    }
+}
