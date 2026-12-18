@@ -336,7 +336,7 @@ impl Render for BoardPanel {
                     .flex()
                     .flex_col()
                     .flex_1()
-                    .min_w(px(170.))
+                    .min_w(px(150.))
                     .h_full()
                     .border_r_1()
                     .border_color(border)
