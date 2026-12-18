@@ -144,10 +144,14 @@ mod tests {
     fn orchestrator_is_never_auto_approved() {
         let s = orchestrator_spec(&agent("claude"));
         assert!(!s.auto_approve);
-        assert!(
-            s.extra_args
-                .contains(&"mcp__orchestrator,Read,Grep,Glob".to_string())
-        );
+        let allowed = s
+            .extra_args
+            .iter()
+            .find(|a| a.starts_with("mcp__"))
+            .unwrap();
+        assert!(allowed.starts_with("mcp__orchestrator,Read,Grep,Glob,"));
+        assert!(allowed.contains("Bash(git log:*)"));
+        assert!(!allowed.contains("Edit") && !allowed.contains("Write"));
         assert!(s.extra_args.contains(&"--strict-mcp-config".to_string()));
     }
 
