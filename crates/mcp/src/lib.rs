@@ -1,1 +1,142 @@
 //! MCP server exposed to the orchestrator AI.
+//!
+//! One server per open project, on `127.0.0.1:<random port>/mcp`, protected by a random
+//! bearer token (any local process could otherwise start agents with auto-approve).
+
+mod tools;
+
+pub use tools::{AutoApprove, MergeApprover, NeverApprove, OrchestratorTools};
+
+use anyhow::Result;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use orch_core::model::ProjectId;
+use orch_runtime::Runtime;
+use rmcp::transport::streamable_http_server::{
+    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+};
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+
+/// A running MCP server. Dropping it does not stop it; call [`McpServer::shutdown`].
+pub struct McpServer {
+    pub addr: SocketAddr,
+    pub token: String,
+    cancel: CancellationToken,
+}
+
+impl McpServer {
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/mcp", self.addr.port())
+    }
+
+    /// JSON for `claude --mcp-config <file>`.
+    pub fn claude_config_json(&self, server_name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "mcpServers": {
+                server_name: {
+                    "type": "http",
+                    "url": self.url(),
+                    "headers": { "Authorization": format!("Bearer {}", self.token) }
+                }
+            }
+        })
+    }
+
+    pub fn shutdown(&self) {
+        self.cancel.cancel();
+    }
+}
+
+/// Start serving the tools for `project` on an ephemeral localhost port.
+pub async fn serve(
+    runtime: Arc<Runtime>,
+    project: ProjectId,
+    approver: Arc<dyn MergeApprover>,
+) -> Result<McpServer> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let addr = listener.local_addr()?;
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let cancel = CancellationToken::new();
+
+    let config = StreamableHttpServerConfig::default()
+        .with_cancellation_token(cancel.child_token())
+        .with_allowed_hosts([
+            "localhost".to_string(),
+            "127.0.0.1".to_string(),
+            format!("127.0.0.1:{}", addr.port()),
+            format!("localhost:{}", addr.port()),
+        ]);
+    let service = StreamableHttpService::new(
+        move || {
+            Ok(OrchestratorTools::new(
+                runtime.clone(),
+                project,
+                approver.clone(),
+            ))
+        },
+        Arc::new(LocalSessionManager::default()),
+        config,
+    );
+
+    let expected = format!("Bearer {token}");
+    let stop = cancel.clone();
+    tokio::spawn(async move {
+        loop {
+            let stream = tokio::select! {
+                _ = stop.cancelled() => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((s, _)) => s,
+                    Err(e) => {
+                        tracing::warn!("mcp accept failed: {e}");
+                        continue;
+                    }
+                },
+            };
+            let service = service.clone();
+            let expected = expected.clone();
+            let stop = stop.clone();
+            tokio::spawn(async move {
+                let svc =
+                    hyper::service::service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                        let mut service = service.clone();
+                        let authorized = req
+                            .headers()
+                            .get(http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            == Some(expected.as_str());
+                        async move {
+                            if !authorized {
+                                return Ok::<_, Infallible>(unauthorized());
+                            }
+                            tower_service::Service::call(&mut service, req).await
+                        }
+                    });
+                let conn = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), svc);
+                tokio::select! {
+                    r = conn => if let Err(e) = r {
+                        tracing::debug!("mcp connection ended: {e}");
+                    },
+                    _ = stop.cancelled() => {}
+                }
+            });
+        }
+    });
+
+    Ok(McpServer {
+        addr,
+        token,
+        cancel,
+    })
+}
+
+fn unauthorized() -> http::Response<BoxBody<Bytes, Infallible>> {
+    let body = Full::new(Bytes::from_static(b"unauthorized")).boxed();
+    let mut res = http::Response::new(body);
+    *res.status_mut() = http::StatusCode::UNAUTHORIZED;
+    res
+}
