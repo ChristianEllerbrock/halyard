@@ -110,8 +110,8 @@ impl Focusable for ProjectsPanel {
     }
 }
 
-impl Render for ProjectsPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl ProjectsPanel {
+    fn render_body(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
         let model = self.model.clone();
         let m = model.read(cx);
@@ -157,12 +157,14 @@ impl Render for ProjectsPanel {
             .flex_row()
             .items_center()
             .justify_between()
-            .px_3()
-            .py_2()
+            .pl_3()
+            .pr_1()
+            .py_1()
             .child(
                 div()
-                    .font_weight(gpui_kit::gpui::FontWeight::SEMIBOLD)
-                    .child("Projects"),
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("PROJECTS"),
             )
             .child(
                 Button::new("add-project")
@@ -276,5 +278,13 @@ impl Render for ProjectsPanel {
                 d.child(div().px_3().pb_1().text_xs().text_color(theme.red).child(e))
             })
             .child(list)
+    }
+}
+
+impl Render for ProjectsPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Side docks sit on the lighter panel surface, as in Zed.
+        let body = self.render_body(cx);
+        div().size_full().bg(cx.theme().sidebar).child(body)
     }
 }

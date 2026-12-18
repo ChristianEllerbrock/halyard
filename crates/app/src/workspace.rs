@@ -8,6 +8,8 @@ use crate::panels::{
 use crate::state::{AppModel, Lane, ModelEvent, OpenTarget};
 use gpui_kit::base::dock::{DockArea, DockLayout, DockPlacement, PanelId, PanelView};
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{DockSkin, panel_handle};
 use gpui_kit::gpui::{
@@ -220,17 +222,16 @@ impl Workspace {
             .as_ref()
             .is_some_and(|p| self.orchestrator_terms.contains_key(&p.id));
 
-        div()
+        // The toolbar is the window's title bar (traffic lights inside it), as in Zed.
+        let bar = div()
             .flex()
             .flex_row()
             .items_center()
             .gap_3()
-            .h(px(40.))
-            .px_3()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.title_bar)
-            .child(div().font_weight(FontWeight::BOLD).child("Orchestrator"))
+            .flex_1()
+            .h_full()
+            .pr_2()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Orchestrator"))
             .when_some(project.clone(), |el, p| {
                 el.child(
                     div()
@@ -257,11 +258,16 @@ impl Workspace {
                     Button::new("start-orchestrator")
                         .primary()
                         .label("Start orchestrator")
+                        .small()
                         .on_click(
                             cx.listener(|this, _, window, cx| this.start_orchestrator(window, cx)),
                         ),
                 )
-            })
+            });
+        TitleBar::new()
+            .bg(theme.title_bar)
+            .border_color(theme.border)
+            .child(bar)
     }
 }
 

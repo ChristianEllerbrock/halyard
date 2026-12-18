@@ -14,7 +14,7 @@ pub use workspace::Workspace;
 pub fn run(open: Option<std::path::PathBuf>) {
     gpui_kit::application().run(|cx: &mut App| {
         gpui_kit::init(cx);
-        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+        apply_theme(cx);
         panels::init_terminal(cx);
         let model = match state::AppModel::init(cx) {
             Ok(m) => m,
@@ -32,6 +32,7 @@ pub fn run(open: Option<std::path::PathBuf>) {
         let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(gpui_kit::component::TitleBar::title_bar_options()),
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, |window, cx| {
@@ -40,4 +41,18 @@ pub fn run(open: Option<std::path::PathBuf>) {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+/// The app's look: a dark theme modeled on Zed's One Dark (blue-grey surfaces, soft
+/// borders, One Dark syntax colors), loaded over the kit's default dark theme.
+fn apply_theme(cx: &mut App) {
+    use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
+    let registry = ThemeRegistry::global_mut(cx);
+    if let Err(e) = registry.load_themes_from_str(include_str!("one_dark.json")) {
+        eprintln!("orchestrator: theme not loaded: {e:#}");
+    }
+    if let Some(theme) = ThemeRegistry::global(cx).themes().get("One Dark").cloned() {
+        Theme::global_mut(cx).dark_theme = theme;
+    }
+    Theme::change(ThemeMode::Dark, None, cx);
 }

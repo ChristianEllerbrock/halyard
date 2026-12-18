@@ -167,8 +167,8 @@ impl Focusable for InspectorPanel {
     }
 }
 
-impl Render for InspectorPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl InspectorPanel {
+    fn render_body(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
         let model = self.model.clone();
         let (selected, task, pending) = {
@@ -436,5 +436,13 @@ impl Render for InspectorPanel {
             });
         }
         col.child(details).into_any_element()
+    }
+}
+
+impl Render for InspectorPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Side docks sit on the lighter panel surface, as in Zed.
+        let body = self.render_body(cx);
+        div().size_full().bg(cx.theme().sidebar).child(body)
     }
 }
