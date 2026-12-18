@@ -16,6 +16,10 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid value: {0}")]
+    Invalid(String),
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -156,15 +160,14 @@ fn event_from_row(r: &Row<'_>) -> rusqlite::Result<AgentEvent> {
 }
 
 fn seq_to_i64(seq: u64) -> StoreResult<i64> {
-    i64::try_from(seq).map_err(|_| StoreError::NotFound(format!("seq out of range: {seq}")))
+    i64::try_from(seq).map_err(|_| StoreError::Invalid(format!("seq out of range: {seq}")))
 }
 
 impl Store {
     /// Open (creating if needed) and run migrations. Enables WAL and foreign keys.
     pub fn open(path: &Path) -> StoreResult<Self> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            std::fs::create_dir_all(parent)?;
         }
         let conn = rusqlite::Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
