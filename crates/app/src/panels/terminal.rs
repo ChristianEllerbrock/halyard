@@ -70,7 +70,11 @@ impl TerminalPanel {
         )
     }
 
-    #[allow(dead_code)] // used by the orchestrator panel (1.15)
+    pub fn focus_handle_clone(&self) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+
+    #[allow(dead_code)]
     pub fn session(&self) -> Option<&Arc<TerminalSession>> {
         self.session.as_ref()
     }

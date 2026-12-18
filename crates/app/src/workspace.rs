@@ -1,35 +1,40 @@
-//! The main window: a dock area with projects (left), board/threads (center),
-//! inspector (right) and terminals (bottom). See docs/ui-design.md.
+//! The main window: toolbar on top, then a dock area with projects (left), board and task
+//! threads (center), inspector (right) and terminals (bottom). See docs/ui-design.md.
 
-use crate::panels::{PlaceholderPanel, TerminalPanel};
+use crate::panels::{BoardPanel, InspectorPanel, ProjectsPanel, TerminalPanel, ThreadPanel};
+use crate::state::{AppModel, Lane, ModelEvent};
 use gpui_kit::base::dock::{DockArea, DockLayout, DockPlacement};
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{DockSkin, panel_handle};
 use gpui_kit::gpui::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, Window,
-    div, px,
+    AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render, Styled as _,
+    Window, div, prelude::FluentBuilder as _, px,
 };
+use orch_core::model::{ProjectId, TaskId};
+use std::collections::HashMap;
 
 pub struct Workspace {
+    model: Entity<AppModel>,
     dock: Entity<DockArea>,
+    threads: HashMap<TaskId, Entity<ThreadPanel>>,
+    orchestrator_terms: HashMap<ProjectId, Entity<TerminalPanel>>,
+    error: Option<String>,
 }
 
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let model = AppModel::global(cx);
         let dock = cx.new(|cx| {
             DockArea::new("orchestrator", Some(1), window, cx).with_renderer(DockSkin::new(cx))
         });
-        let projects = cx.new(|cx| PlaceholderPanel::new("projects", "Projects", cx));
-        let board = cx.new(|cx| PlaceholderPanel::new("board", "Board", cx));
-        let inspector = cx.new(|cx| PlaceholderPanel::new("inspector", "Inspector", cx));
-        let terminals =
-            cx.new(|cx| TerminalPanel::shell("Shell", std::env::current_dir().ok(), cx));
+        let projects = cx.new(ProjectsPanel::new);
+        let board = cx.new(BoardPanel::new);
+        let inspector = cx.new(InspectorPanel::new);
+        let shell = cx.new(|cx| TerminalPanel::shell("Shell", std::env::current_dir().ok(), cx));
 
         dock.update(cx, |area, cx| {
-            area.set_center(
-                DockLayout::tabs().panel_view(panel_handle(board), cx),
-                window,
-                cx,
-            );
+            area.set_center(DockLayout::tabs().panel_view(panel_handle(board), cx), window, cx);
             area.set_dock(
                 DockPlacement::Left,
                 DockLayout::tabs().panel_view(panel_handle(projects), cx),
@@ -44,20 +49,125 @@ impl Workspace {
             );
             area.set_dock(
                 DockPlacement::Bottom,
-                DockLayout::tabs().panel_view(panel_handle(terminals), cx),
+                DockLayout::tabs().panel_view(panel_handle(shell), cx),
                 window,
                 cx,
             );
             area.set_dock_size(DockPlacement::Left, px(260.), window, cx);
-            area.set_dock_size(DockPlacement::Right, px(320.), window, cx);
-            area.set_dock_size(DockPlacement::Bottom, px(240.), window, cx);
+            area.set_dock_size(DockPlacement::Right, px(340.), window, cx);
+            area.set_dock_size(DockPlacement::Bottom, px(300.), window, cx);
         });
-        Self { dock }
+
+        cx.subscribe_in(&model, window, |this, model, event: &ModelEvent, window, cx| {
+            match event {
+                ModelEvent::SelectionChanged => {
+                    if let Some(task) = model.read(cx).selected_task() {
+                        this.open_thread(task, window, cx);
+                    }
+                }
+                ModelEvent::Agent(_) => return,
+                _ => {}
+            }
+            cx.notify();
+        })
+        .detach();
+
+        Self { model, dock, threads: HashMap::new(), orchestrator_terms: HashMap::new(), error: None }
+    }
+
+    /// Open (once) a thread tab for `task` in the center area.
+    fn open_thread(&mut self, task: TaskId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.threads.contains_key(&task) {
+            return;
+        }
+        let panel = cx.new(|cx| ThreadPanel::new(task, window, cx));
+        self.threads.insert(task, panel.clone());
+        self.dock.update(cx, |area, cx| {
+            area.add_panel_view(panel_handle(panel), DockPlacement::Center, None, window, cx);
+        });
+    }
+
+    /// Start the selected project's orchestrator in a bottom terminal tab.
+    fn start_orchestrator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
+        let Some(project) = self.model.read(cx).selected_project() else { return };
+        if self.orchestrator_terms.contains_key(&project) {
+            return;
+        }
+        let name = self.model.read(cx).project(project).map(|p| p.name.clone()).unwrap_or_default();
+        match self.model.update(cx, |m, _| m.orchestrator_spawn(project)) {
+            Ok(spawn) => {
+                let term = cx.new(|cx| TerminalPanel::new(format!("Orchestrator · {name}"), spawn, cx));
+                self.orchestrator_terms.insert(project, term.clone());
+                self.dock.update(cx, |area, cx| {
+                    area.add_panel_view(panel_handle(term.clone()), DockPlacement::Bottom, None, window, cx);
+                });
+                term.read(cx).focus_handle_clone().focus(window, cx);
+            }
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
+        cx.notify();
+    }
+
+    fn toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let model = self.model.read(cx);
+        let theme = cx.theme();
+        let project = model.selected_project().and_then(|id| model.project(id)).cloned();
+        let (mut working, mut needs_you, mut cost) = (0, 0, 0.0);
+        if let Some(p) = &project {
+            for t in model.tasks_of(p.id) {
+                match Lane::of(t, model.merge_pending(t.id)) {
+                    Lane::Working => working += 1,
+                    Lane::NeedsYou => needs_you += 1,
+                    _ => {}
+                }
+                cost += t.cost_usd.unwrap_or(0.0);
+            }
+        }
+        let started = project.as_ref().is_some_and(|p| self.orchestrator_terms.contains_key(&p.id));
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .h(px(40.))
+            .px_3()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.title_bar)
+            .child(div().font_weight(FontWeight::BOLD).child("Orchestrator"))
+            .when_some(project.clone(), |el, p| {
+                el.child(div().text_color(theme.muted_foreground).child(format!("/ {}", p.name)))
+            })
+            .child(div().flex_1())
+            .when(project.is_some(), |el| {
+                el.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("{working} working · {needs_you} need you · ${cost:.2}")),
+                )
+            })
+            .when_some(self.error.clone(), |el, e| el.child(div().text_sm().text_color(theme.danger).child(e)))
+            .when(project.is_some() && !started, |el| {
+                el.child(
+                    Button::new("start-orchestrator")
+                        .primary()
+                        .label("Start orchestrator")
+                        .on_click(cx.listener(|this, _, window, cx| this.start_orchestrator(window, cx))),
+                )
+            })
     }
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(self.dock.clone())
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.toolbar(cx))
+            .child(div().flex_1().min_h_0().child(self.dock.clone()))
     }
 }
