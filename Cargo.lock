@@ -4990,7 +4990,13 @@ name = "orchestrator"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
+ "orch-agents",
  "orch-app",
+ "orch-core",
+ "orch-mcp",
+ "orch-runtime",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

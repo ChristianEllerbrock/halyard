@@ -1,0 +1,127 @@
+//! Hand-written argument parsing (no clap, to keep the binary small).
+
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Gui,
+    Version,
+    Help,
+    Run {
+        repo: PathBuf,
+        goal: String,
+        orchestrator: Option<String>,
+        auto_merge: bool,
+    },
+}
+
+/// Parse the arguments *without* the program name.
+pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
+    let mut args = args.into_iter();
+    let Some(first) = args.next() else {
+        return Ok(Command::Gui);
+    };
+    match first.as_str() {
+        "--version" | "-V" => Ok(Command::Version),
+        "--help" | "-h" | "help" => Ok(Command::Help),
+        "run" => parse_run(args),
+        other => Err(format!("unknown command or flag '{other}'")),
+    }
+}
+
+fn parse_run(args: impl Iterator<Item = String>) -> Result<Command, String> {
+    let mut repo: Option<PathBuf> = None;
+    let mut goal: Vec<String> = Vec::new();
+    let mut orchestrator = None;
+    let mut auto_merge = false;
+    let mut args = args;
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--auto-merge" => auto_merge = true,
+            "--orchestrator" => {
+                orchestrator = Some(args.next().ok_or("--orchestrator needs an agent name")?);
+            }
+            f if f.starts_with("--") => return Err(format!("unknown flag '{f}'")),
+            _ if repo.is_none() => repo = Some(PathBuf::from(a)),
+            _ => goal.push(a),
+        }
+    }
+    let repo = repo.ok_or("run needs a <repo-path>")?;
+    if goal.is_empty() {
+        return Err("run needs a <goal>".into());
+    }
+    Ok(Command::Run {
+        repo,
+        goal: goal.join(" "),
+        orchestrator,
+        auto_merge,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(args: &[&str]) -> Result<Command, String> {
+        parse(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn no_args_is_gui() {
+        assert_eq!(p(&[]), Ok(Command::Gui));
+    }
+
+    #[test]
+    fn version_and_help() {
+        assert_eq!(p(&["--version"]), Ok(Command::Version));
+        assert_eq!(p(&["--help"]), Ok(Command::Help));
+        assert_eq!(p(&["-h"]), Ok(Command::Help));
+    }
+
+    #[test]
+    fn run_joins_goal() {
+        assert_eq!(
+            p(&["run", "/repo", "fix", "the", "bug"]),
+            Ok(Command::Run {
+                repo: "/repo".into(),
+                goal: "fix the bug".into(),
+                orchestrator: None,
+                auto_merge: false,
+            })
+        );
+    }
+
+    #[test]
+    fn run_flags_anywhere() {
+        assert_eq!(
+            p(&[
+                "run",
+                "--auto-merge",
+                "/r",
+                "do",
+                "--orchestrator",
+                "claude2",
+                "it"
+            ]),
+            Ok(Command::Run {
+                repo: "/r".into(),
+                goal: "do it".into(),
+                orchestrator: Some("claude2".into()),
+                auto_merge: true,
+            })
+        );
+    }
+
+    #[test]
+    fn errors() {
+        assert!(p(&["bogus"]).is_err());
+        assert!(p(&["run"]).is_err());
+        assert!(p(&["run", "/r"]).is_err());
+        assert!(
+            p(&["run", "/r", "g", "--nope"])
+                .unwrap_err()
+                .contains("--nope")
+        );
+        assert!(p(&["run", "/r", "g", "--orchestrator"]).is_err());
+    }
+}
