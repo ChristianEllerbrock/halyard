@@ -8,8 +8,10 @@ use orch_runtime::{NewTask, Runtime};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::watch;
 
 /// Decides whether the orchestrator may merge a task. The UI implements this with a dialog.
 pub trait MergeApprover: Send + Sync {
@@ -43,7 +45,19 @@ pub struct OrchestratorTools {
     pub(crate) rt: Arc<Runtime>,
     pub(crate) project: ProjectId,
     pub(crate) approver: Arc<dyn MergeApprover>,
+    /// Merges waiting for the user or running, shared by all sessions of a server.
+    pub(crate) merges: PendingMerges,
+    /// Longest a single call may block (see [`MAX_CALL_SECS`]).
+    pub(crate) call_limit: Duration,
 }
+
+/// The outcome of a merge request once the user answered and git ran; `None` while waiting.
+type MergeOutcomeRx = watch::Receiver<Option<Result<String, String>>>;
+pub(crate) type PendingMerges = Arc<Mutex<HashMap<TaskId, MergeOutcomeRx>>>;
+
+/// MCP clients give up on a request after a while (Claude Code: 60 s), so no tool call may
+/// block longer than this. Long waits are split into repeated calls.
+pub const MAX_CALL_SECS: u64 = 45;
 
 impl OrchestratorTools {
     pub fn new(rt: Arc<Runtime>, project: ProjectId, approver: Arc<dyn MergeApprover>) -> Self {
@@ -51,7 +65,20 @@ impl OrchestratorTools {
             rt,
             project,
             approver,
+            merges: PendingMerges::default(),
+            call_limit: Duration::from_secs(MAX_CALL_SECS),
         }
+    }
+
+    pub(crate) fn with_call_limit(mut self, limit: Duration) -> Self {
+        self.call_limit = limit;
+        self
+    }
+
+    /// Share pending merges with the other sessions of the same server.
+    pub(crate) fn with_merges(mut self, merges: PendingMerges) -> Self {
+        self.merges = merges;
+        self
     }
 
     /// Parse an id and check the task belongs to this server's project.
@@ -132,7 +159,7 @@ pub struct CreateTaskParams {
 pub struct WaitParams {
     /// Task ids to wait for.
     pub ids: Vec<String>,
-    /// Seconds to wait at most (default 300, max 1800).
+    /// Seconds to wait at most in this call (default and max 45). Call again to keep waiting.
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
 }
@@ -171,9 +198,6 @@ pub struct DiffParams {
     #[serde(default)]
     pub max_chars: Option<usize>,
 }
-
-const DEFAULT_WAIT_SECS: u64 = 300;
-const MAX_WAIT_SECS: u64 = 1800;
 
 #[tool_router]
 impl OrchestratorTools {
@@ -238,8 +262,8 @@ impl OrchestratorTools {
 
     #[tool(
         description = "Block until all given tasks have stopped working (state review, done, \
-        failed or cancelled) or the timeout passes. Returns their current state. Prefer this over \
-        polling get_task."
+        failed or cancelled), or at most 45 seconds. Returns their current state; if all_settled \
+        is false, call it again to keep waiting. Prefer this over polling get_task."
     )]
     async fn wait_for_tasks(
         &self,
@@ -250,10 +274,8 @@ impl OrchestratorTools {
             .iter()
             .map(|id| self.own_task(id).map(|t| t.id))
             .collect::<Result<Vec<_>, _>>()?;
-        let secs = p
-            .timeout_seconds
-            .unwrap_or(DEFAULT_WAIT_SECS)
-            .clamp(1, MAX_WAIT_SECS);
+        let limit = self.call_limit.as_secs().max(1);
+        let secs = p.timeout_seconds.unwrap_or(limit).clamp(1, limit);
         let tasks = self
             .rt
             .wait_for(&ids, Duration::from_secs(secs))
@@ -402,27 +424,80 @@ impl OrchestratorTools {
     )]
     async fn merge_task(&self, Parameters(p): Parameters<TaskIdParams>) -> Result<String, String> {
         let task = self.own_task(&p.id)?;
-        if task.state != TaskState::Review {
-            return Err(format!(
-                "task {} is not in review (state: {}); only reviewed tasks can be merged",
-                task.id,
-                TaskView::from(&task).state
-            ));
-        }
-        if !self.approver.approve(&task).await {
-            return Err(
-                "The user declined the merge. Ask them, or leave the task in review.".to_string(),
-            );
-        }
-        match self.rt.merge_task(task.id).map_err(err)? {
-            orch_git::MergeOutcome::Merged { commit } => Ok(format!("merged as {commit}")),
-            orch_git::MergeOutcome::UpToDate => Ok("nothing to merge".to_string()),
-            orch_git::MergeOutcome::Conflict { files } => Err(format!(
-                "merge conflict in: {}. The task stays in review; send_message the agent to \
-                rebase/resolve, then try again.",
-                files.join(", ")
+        let existing = self
+            .merges
+            .lock()
+            .expect("merges lock")
+            .get(&task.id)
+            .cloned();
+        let mut rx = match existing {
+            // Asked before: wait on that request instead of asking the user again.
+            Some(rx) => rx,
+            None => {
+                if task.state != TaskState::Review {
+                    return Err(format!(
+                        "task {} is not in review (state: {}); only reviewed tasks can be merged",
+                        task.id,
+                        TaskView::from(&task).state
+                    ));
+                }
+                let (tx, rx) = watch::channel(None);
+                self.merges
+                    .lock()
+                    .expect("merges lock")
+                    .insert(task.id, rx.clone());
+                // Approval can take the user minutes; it runs on its own so the call can
+                // return before the client's request timeout.
+                let approval = self.approver.approve(&task);
+                let rt = self.rt.clone();
+                let id = task.id;
+                tokio::spawn(async move {
+                    let outcome = if approval.await {
+                        tokio::task::spawn_blocking(move || merge_outcome(&rt, id))
+                            .await
+                            .unwrap_or_else(|e| Err(format!("merge failed: {e}")))
+                    } else {
+                        Err(
+                            "The user declined the merge. Ask them, or leave the task in review."
+                                .to_string(),
+                        )
+                    };
+                    let _ = tx.send(Some(outcome));
+                });
+                rx
+            }
+        };
+        let done = tokio::time::timeout(self.call_limit, rx.wait_for(|o| o.is_some())).await;
+        match done {
+            Ok(Ok(outcome)) => {
+                let outcome = outcome.clone().expect("checked by wait_for");
+                self.merges.lock().expect("merges lock").remove(&task.id);
+                outcome
+            }
+            Ok(Err(_)) => {
+                self.merges.lock().expect("merges lock").remove(&task.id);
+                Err("the merge request was dropped; try merge_task again".to_string())
+            }
+            Err(_) => Ok(format!(
+                "Waiting for the user to approve the merge of task {} in the app. It merges as \
+                 soon as they approve. Call merge_task on it again later to get the outcome (the \
+                 user is not asked twice); meanwhile you can continue with other work.",
+                task.id
             )),
         }
+    }
+}
+
+/// Merge a reviewed task and describe the outcome for the model.
+fn merge_outcome(rt: &Runtime, id: TaskId) -> Result<String, String> {
+    match rt.merge_task(id).map_err(err)? {
+        orch_git::MergeOutcome::Merged { commit } => Ok(format!("merged as {commit}")),
+        orch_git::MergeOutcome::UpToDate => Ok("nothing to merge".to_string()),
+        orch_git::MergeOutcome::Conflict { files } => Err(format!(
+            "merge conflict in: {}. The task stays in review; send_message the agent to \
+            rebase/resolve, then try again.",
+            files.join(", ")
+        )),
     }
 }
 

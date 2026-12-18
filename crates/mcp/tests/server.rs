@@ -374,3 +374,82 @@ async fn declined_merge_keeps_task_in_review() {
     );
     server.shutdown();
 }
+
+/// Resolves each approval when the test says so, like a user clicking later.
+struct GatedApprove(std::sync::Mutex<Vec<tokio::sync::oneshot::Sender<bool>>>);
+impl orch_mcp::MergeApprover for GatedApprove {
+    fn approve(&self, _task: &Task) -> orch_mcp::BoxFuture<bool> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.0.lock().unwrap().push(tx);
+        Box::pin(async move { rx.await.unwrap_or(false) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_approval_returns_waiting_then_outcome_without_asking_twice() {
+    let (rt, p, server) = start().await;
+    server.shutdown();
+    let approver = Arc::new(GatedApprove(Default::default()));
+    let server = orch_mcp::serve_with_call_limit(
+        rt.clone(),
+        p.id,
+        approver.clone(),
+        std::time::Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
+    let c = connect(&server).await;
+    let created = call(
+        &c,
+        "create_task",
+        serde_json::json!({"title": "t", "description": "x", "agent": "fake"}),
+    )
+    .await;
+    let id = serde_json::from_str::<serde_json::Value>(&text(&created)).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // The wait is capped at the call limit, then reports all_settled.
+    let mut settled = false;
+    for _ in 0..20 {
+        let w = call(
+            &c,
+            "wait_for_tasks",
+            serde_json::json!({"ids": [id], "timeout_seconds": 600}),
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&text(&w)).unwrap();
+        if v["all_settled"] == serde_json::json!(true) {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled);
+
+    // Nobody has answered yet: the call returns instead of blocking.
+    let first = call(&c, "merge_task", serde_json::json!({"id": id})).await;
+    assert_ne!(first.is_error, Some(true), "{}", text(&first));
+    assert!(text(&first).contains("Waiting for the user"));
+    let again = call(&c, "merge_task", serde_json::json!({"id": id})).await;
+    assert!(text(&again).contains("Waiting for the user"));
+    assert_eq!(approver.0.lock().unwrap().len(), 1, "asked the user twice");
+
+    // The user approves later; the next call reports the merge.
+    approver
+        .0
+        .lock()
+        .unwrap()
+        .pop()
+        .unwrap()
+        .send(true)
+        .unwrap();
+    let done = call(&c, "merge_task", serde_json::json!({"id": id})).await;
+    assert_ne!(done.is_error, Some(true), "{}", text(&done));
+    assert!(text(&done).starts_with("merged as "), "{}", text(&done));
+    let t: serde_json::Value = serde_json::from_str(&text(
+        &call(&c, "get_task", serde_json::json!({"id": id})).await,
+    ))
+    .unwrap();
+    assert_eq!(t["state"], "done");
+    server.shutdown();
+}

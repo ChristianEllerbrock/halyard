@@ -6,7 +6,8 @@
 pub mod launcher;
 mod tools;
 
-pub use tools::{AutoApprove, MergeApprover, NeverApprove, OrchestratorTools};
+pub use tools::futures_shim::BoxFuture;
+pub use tools::{AutoApprove, MAX_CALL_SECS, MergeApprover, NeverApprove, OrchestratorTools};
 
 use anyhow::Result;
 use bytes::Bytes;
@@ -67,6 +68,22 @@ pub async fn serve(
     project: ProjectId,
     approver: Arc<dyn MergeApprover>,
 ) -> Result<McpServer> {
+    serve_with_call_limit(
+        runtime,
+        project,
+        approver,
+        std::time::Duration::from_secs(tools::MAX_CALL_SECS),
+    )
+    .await
+}
+
+/// Like [`serve`], with a different longest wait for one tool call (tests use a short one).
+pub async fn serve_with_call_limit(
+    runtime: Arc<Runtime>,
+    project: ProjectId,
+    approver: Arc<dyn MergeApprover>,
+    call_limit: std::time::Duration,
+) -> Result<McpServer> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let addr = listener.local_addr()?;
     let token = uuid::Uuid::new_v4().simple().to_string();
@@ -80,13 +97,14 @@ pub async fn serve(
             format!("127.0.0.1:{}", addr.port()),
             format!("localhost:{}", addr.port()),
         ]);
+    let merges = tools::PendingMerges::default();
     let service = StreamableHttpService::new(
         move || {
-            Ok(OrchestratorTools::new(
-                runtime.clone(),
-                project,
-                approver.clone(),
-            ))
+            Ok(
+                OrchestratorTools::new(runtime.clone(), project, approver.clone())
+                    .with_merges(merges.clone())
+                    .with_call_limit(call_limit),
+            )
         },
         Arc::new(LocalSessionManager::default()),
         config,

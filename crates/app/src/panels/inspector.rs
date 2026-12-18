@@ -6,6 +6,7 @@ use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
+use gpui_kit::component::text::TextView;
 use gpui_kit::gpui::{
     App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
@@ -29,6 +30,8 @@ pub struct InspectorPanel {
     shown: Option<TaskId>,
     message: Option<Msg>,
     show_diff: bool,
+    /// The shown task's diff, loaded once when "Show diff" is clicked.
+    diff: Option<Result<String, String>>,
     focus_handle: FocusHandle,
 }
 
@@ -46,6 +49,7 @@ impl InspectorPanel {
             shown: None,
             message: None,
             show_diff: false,
+            diff: None,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -180,6 +184,7 @@ impl Render for InspectorPanel {
             self.shown = selected;
             self.message = None;
             self.show_diff = false;
+            self.diff = None;
         }
         let (Some(id), Some(task)) = (selected, task) else {
             return div()
@@ -209,19 +214,23 @@ impl Render for InspectorPanel {
                 div()
                     .font_weight(gpui_kit::gpui::FontWeight::SEMIBOLD)
                     .child(task.title.clone()),
-            )
+            );
+        let mut details = div()
+            .flex()
+            .flex_col()
+            .gap_2()
             .child(field("State", state_label(task.state), muted))
             .child(field("Agent", task.agent.clone(), muted))
             .child(field("Mode", mode, muted));
         if let Some(b) = &task.branch {
-            col = col.child(field(
+            details = details.child(field(
                 "Branch",
                 div().font_family(mono.clone()).child(b.clone()),
                 muted,
             ));
         }
         if let Some(w) = &task.worktree {
-            col = col.child(field(
+            details = details.child(field(
                 "Worktree",
                 div()
                     .font_family(mono.clone())
@@ -233,7 +242,7 @@ impl Render for InspectorPanel {
             ));
         }
         if let Some(s) = &task.session_id {
-            col = col.child(field(
+            details = details.child(field(
                 "Session",
                 s.chars().take(8).collect::<String>(),
                 muted,
@@ -242,16 +251,20 @@ impl Render for InspectorPanel {
         if let Some(c) = task.cost_usd {
             col = col.child(field("Cost", format!("${c:.4}"), muted));
         }
-        col = col
+        details = details
             .child(field("Created", relative_time(task.created_at), muted))
             .child(field("Updated", relative_time(task.updated_at), muted))
             .child(field(
                 "Depends on",
-                task.depends_on.len().to_string(),
+                if task.depends_on.is_empty() {
+                    "none".to_string()
+                } else {
+                    task.depends_on.len().to_string()
+                },
                 muted,
             ));
         if let Some(e) = &task.error {
-            col = col.child(field(
+            details = details.child(field(
                 "Error",
                 div().text_color(theme.red).child(e.clone()),
                 muted,
@@ -259,7 +272,11 @@ impl Render for InspectorPanel {
         }
         if let Some(r) = &task.result {
             let r: String = r.chars().take(MAX_RESULT).collect();
-            col = col.child(field("Result", r, muted));
+            details = details.child(field(
+                "Result",
+                TextView::markdown("inspector-result", r),
+                muted,
+            ));
         }
 
         if pending {
@@ -334,12 +351,21 @@ impl Render for InspectorPanel {
             );
         }
         if can_diff {
-            actions = actions.child(Button::new("act-diff").label("Show diff").on_click(
-                cx.listener(|this, _: &ClickEvent, _, cx| {
+            let label = if self.show_diff {
+                "Hide diff"
+            } else {
+                "Show diff"
+            };
+            actions = actions.child(Button::new("act-diff").label(label).on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
                     this.show_diff = !this.show_diff;
+                    if this.show_diff && this.diff.is_none() {
+                        this.diff =
+                            Some(this.model.read(cx).diff(id).map_err(|e| format!("{e:#}")));
+                    }
                     cx.notify();
-                }),
-            ));
+                },
+            )));
         }
         if can_cancel || can_retry || can_merge || can_diff {
             col = col.child(actions);
@@ -354,12 +380,9 @@ impl Render for InspectorPanel {
         }
 
         if can_diff && self.show_diff {
-            let diff = model.read(cx).diff(id);
+            let diff = self.diff.clone().unwrap_or_else(|| Ok(String::new()));
             col = col.child(match diff {
-                Err(e) => div()
-                    .text_sm()
-                    .text_color(theme.red)
-                    .child(format!("{e:#}")),
+                Err(e) => div().text_sm().text_color(theme.red).child(e),
                 Ok(text) if text.trim().is_empty() => {
                     div().text_sm().text_color(muted).child("(no changes)")
                 }
@@ -406,6 +429,6 @@ impl Render for InspectorPanel {
                 }
             });
         }
-        col.into_any_element()
+        col.child(details).into_any_element()
     }
 }
