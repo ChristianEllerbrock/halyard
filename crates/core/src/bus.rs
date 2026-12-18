@@ -1,0 +1,39 @@
+//! In-process event bus. The UI, MCP server and runtime all subscribe to it.
+
+use crate::model::{AgentEvent, Project, Task, TaskId};
+use tokio::sync::broadcast;
+
+#[derive(Debug, Clone)]
+pub enum BusEvent {
+    ProjectChanged(Project),
+    /// A task was created or any of its fields changed. Carries the full new value.
+    TaskChanged(Task),
+    Agent(AgentEvent),
+    /// The orchestrator asked to merge a task; the UI must call `approve_merge`/`reject_merge`.
+    MergeRequested { task_id: TaskId },
+}
+
+#[derive(Clone)]
+pub struct EventBus {
+    tx: broadcast::Sender<BusEvent>,
+}
+
+impl EventBus {
+    pub fn new(capacity: usize) -> Self {
+        let (tx, _) = broadcast::channel(capacity);
+        Self { tx }
+    }
+    /// Publish to all current subscribers. No subscribers is not an error.
+    pub fn publish(&self, event: BusEvent) {
+        let _ = self.tx.send(event);
+    }
+    pub fn subscribe(&self) -> broadcast::Receiver<BusEvent> {
+        self.tx.subscribe()
+    }
+}
+
+impl Default for EventBus {
+    fn default() -> Self {
+        Self::new(4096)
+    }
+}

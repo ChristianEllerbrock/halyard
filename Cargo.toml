@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "bin/orchestrator"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+gpui-kit = "1.0.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v7", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+orch-core = { path = "crates/core" }
+orch-agents = { path = "crates/agents" }
+orch-pty = { path = "crates/pty" }
+orch-mcp = { path = "crates/mcp" }
+orch-git = { path = "crates/git" }
+orch-app = { path = "crates/app" }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev.package."*"]
+opt-level = 2

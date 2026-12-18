@@ -1,0 +1,192 @@
+//! Domain model shared by every crate. This is the contract: change it only deliberately.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use uuid::Uuid;
+
+macro_rules! id_type {
+    ($name:ident) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(pub Uuid);
+
+        impl $name {
+            pub fn new() -> Self {
+                Self(Uuid::now_v7())
+            }
+            /// First 8 hex chars, used in branch and folder names.
+            pub fn short(&self) -> String {
+                self.0.simple().to_string()[..8].to_string()
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.fmt(f)
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = uuid::Error;
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Uuid::parse_str(s).map(Self)
+            }
+        }
+    };
+}
+
+id_type!(ProjectId);
+id_type!(TaskId);
+
+/// A git repository the user works on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    pub id: ProjectId,
+    pub name: String,
+    /// Absolute path of the main checkout.
+    pub root: PathBuf,
+    /// Name of the agent (see `AgentSpec::name`) acting as this project's orchestrator.
+    pub orchestrator_agent: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// How a worker agent is driven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMode {
+    /// Non-interactive run with streamed JSON output (`-p --output-format stream-json`).
+    #[default]
+    Headless,
+    /// The CLI's own TUI inside a PTY.
+    Interactive,
+}
+
+/// Which built-in adapter parses the CLI's output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentKind {
+    Claude,
+    Grok,
+    Agy,
+}
+
+/// A configured agent, loaded from agents.toml.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentSpec {
+    /// Unique, user-facing name, e.g. "claude" or "grok-fast".
+    pub name: String,
+    pub kind: AgentKind,
+    /// Executable to run; defaults to the kind's usual binary name.
+    pub command: String,
+    #[serde(default)]
+    pub mode: AgentMode,
+    /// Extra CLI arguments appended to every invocation (e.g. `--model x`).
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    /// Let the agent edit files and run tools without asking. Safe-ish because it works in its own worktree.
+    #[serde(default = "default_true")]
+    pub auto_approve: bool,
+    /// Short description shown to the orchestrator AI to help it pick agents.
+    #[serde(default)]
+    pub description: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Lifecycle of a task. Legal transitions are defined in `task_engine`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    /// Created, not started (e.g. waiting on dependencies).
+    Backlog,
+    /// Agent process is running.
+    Running,
+    /// Agent finished successfully; changes await review/merge.
+    Review,
+    /// Merged (or accepted without changes).
+    Done,
+    /// Agent errored or exited abnormally.
+    Failed,
+    /// Cancelled by the user or orchestrator.
+    Cancelled,
+}
+
+impl TaskState {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Failed | Self::Cancelled)
+    }
+    /// True once the agent has stopped working (Review counts: the orchestrator can act on it).
+    pub fn is_settled(self) -> bool {
+        self.is_terminal() || self == Self::Review
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: TaskId,
+    pub project_id: ProjectId,
+    pub title: String,
+    /// Full instructions given to the worker agent.
+    pub description: String,
+    /// `AgentSpec::name` of the assigned agent.
+    pub agent: String,
+    pub mode: AgentMode,
+    pub state: TaskState,
+    /// Git branch, `orch/<short-id>`; set when the worktree is created.
+    pub branch: Option<String>,
+    pub worktree: Option<PathBuf>,
+    /// The CLI's own session/conversation id, used to resume for follow-up messages.
+    pub session_id: Option<String>,
+    pub depends_on: Vec<TaskId>,
+    /// Final answer text of the last run.
+    pub result: Option<String>,
+    pub error: Option<String>,
+    pub cost_usd: Option<f64>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// A normalized event emitted by any agent adapter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEventKind {
+    /// The CLI reported its session id (and model, if known).
+    SessionStarted { session_id: String, model: Option<String> },
+    /// A user prompt (echoed by the CLI, or sent by us as a follow-up).
+    UserMessage { text: String },
+    /// Assistant text. `delta == true` means append to the previous text event of the same turn.
+    Text { text: String, delta: bool },
+    /// Reasoning text; same delta semantics as `Text`.
+    Thinking { text: String, delta: bool },
+    /// A tool call started. `input` is the tool's arguments as JSON.
+    ToolStart { id: String, name: String, input: serde_json::Value },
+    /// A tool call finished. `id` matches the `ToolStart`.
+    ToolEnd { id: String, name: Option<String>, output: Option<String>, is_error: bool },
+    /// The run finished. `text` is the final answer.
+    Result {
+        success: bool,
+        text: Option<String>,
+        cost_usd: Option<f64>,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+    },
+    Error { message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentEvent {
+    pub task_id: TaskId,
+    /// Monotonic per task, starting at 0.
+    pub seq: u64,
+    pub at: DateTime<Utc>,
+    pub kind: AgentEventKind,
+}
