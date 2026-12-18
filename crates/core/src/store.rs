@@ -1,8 +1,12 @@
 //! SQLite persistence. Synchronous (rusqlite) behind a mutex; calls are short.
 
-use crate::model::{AgentEvent, Project, ProjectId, Task, TaskId};
-use std::path::Path;
-use std::sync::Mutex;
+use crate::model::{
+    AgentEvent, AgentEventKind, AgentMode, Project, ProjectId, Task, TaskId, TaskState,
+};
+use chrono::{DateTime, SecondsFormat, Utc};
+use rusqlite::{params, OptionalExtension, Row};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -20,27 +24,346 @@ pub struct Store {
     conn: Mutex<rusqlite::Connection>,
 }
 
+/// Ordered migrations; entry `i` brings the schema to `user_version = i + 1`.
+const MIGRATIONS: &[&str] = &[r#"
+CREATE TABLE projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    root TEXT NOT NULL,
+    orchestrator_agent TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE tasks (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    state TEXT NOT NULL,
+    branch TEXT,
+    worktree TEXT,
+    session_id TEXT,
+    depends_on TEXT NOT NULL,
+    result TEXT,
+    error TEXT,
+    cost_usd REAL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX idx_tasks_project_id ON tasks(project_id);
+CREATE TABLE events (
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    at TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    PRIMARY KEY (task_id, seq)
+);
+"#];
+
+const TASK_COLUMNS: &str = "id, project_id, title, description, agent, mode, state, branch, \
+    worktree, session_id, depends_on, result, error, cost_usd, created_at, updated_at";
+
+fn conv_err<E>(idx: usize, e: E) -> rusqlite::Error
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e))
+}
+
+fn ts(t: &DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(SecondsFormat::Nanos, true)
+}
+
+fn parse_ts(idx: usize, s: &str) -> rusqlite::Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|d| d.with_timezone(&Utc))
+        .map_err(|e| conv_err(idx, e))
+}
+
+fn enum_to_string<T: serde::Serialize>(v: &T) -> StoreResult<String> {
+    match serde_json::to_value(v)? {
+        serde_json::Value::String(s) => Ok(s),
+        other => Ok(other.to_string()),
+    }
+}
+
+fn enum_from_string<T: serde::de::DeserializeOwned>(idx: usize, s: String) -> rusqlite::Result<T> {
+    serde_json::from_value(serde_json::Value::String(s)).map_err(|e| conv_err(idx, e))
+}
+
+fn parse_id<T: std::str::FromStr<Err = uuid::Error>>(idx: usize, s: &str) -> rusqlite::Result<T> {
+    s.parse().map_err(|e| conv_err(idx, e))
+}
+
+fn path_str(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+fn project_from_row(r: &Row<'_>) -> rusqlite::Result<Project> {
+    let id: String = r.get(0)?;
+    let root: String = r.get(2)?;
+    let created: String = r.get(4)?;
+    Ok(Project {
+        id: parse_id(0, &id)?,
+        name: r.get(1)?,
+        root: PathBuf::from(root),
+        orchestrator_agent: r.get(3)?,
+        created_at: parse_ts(4, &created)?,
+    })
+}
+
+fn task_from_row(r: &Row<'_>) -> rusqlite::Result<Task> {
+    let id: String = r.get(0)?;
+    let project_id: String = r.get(1)?;
+    let mode: String = r.get(5)?;
+    let state: String = r.get(6)?;
+    let worktree: Option<String> = r.get(8)?;
+    let deps: String = r.get(10)?;
+    let created: String = r.get(14)?;
+    let updated: String = r.get(15)?;
+    Ok(Task {
+        id: parse_id(0, &id)?,
+        project_id: parse_id(1, &project_id)?,
+        title: r.get(2)?,
+        description: r.get(3)?,
+        agent: r.get(4)?,
+        mode: enum_from_string::<AgentMode>(5, mode)?,
+        state: enum_from_string::<TaskState>(6, state)?,
+        branch: r.get(7)?,
+        worktree: worktree.map(PathBuf::from),
+        session_id: r.get(9)?,
+        depends_on: serde_json::from_str(&deps).map_err(|e| conv_err(10, e))?,
+        result: r.get(11)?,
+        error: r.get(12)?,
+        cost_usd: r.get(13)?,
+        created_at: parse_ts(14, &created)?,
+        updated_at: parse_ts(15, &updated)?,
+    })
+}
+
+fn event_from_row(r: &Row<'_>) -> rusqlite::Result<AgentEvent> {
+    let task_id: String = r.get(0)?;
+    let seq: i64 = r.get(1)?;
+    let at: String = r.get(2)?;
+    let kind: String = r.get(3)?;
+    Ok(AgentEvent {
+        task_id: parse_id(0, &task_id)?,
+        seq: u64::try_from(seq).map_err(|e| conv_err(1, e))?,
+        at: parse_ts(2, &at)?,
+        kind: serde_json::from_str::<AgentEventKind>(&kind).map_err(|e| conv_err(3, e))?,
+    })
+}
+
+fn seq_to_i64(seq: u64) -> StoreResult<i64> {
+    i64::try_from(seq).map_err(|_| StoreError::NotFound(format!("seq out of range: {seq}")))
+}
+
 impl Store {
     /// Open (creating if needed) and run migrations. Enables WAL and foreign keys.
-    pub fn open(path: &Path) -> StoreResult<Self> { todo!() }
-    pub fn open_in_memory() -> StoreResult<Self> { todo!() }
+    pub fn open(path: &Path) -> StoreResult<Self> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        }
+        let conn = rusqlite::Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        Self::init(conn)
+    }
 
-    pub fn upsert_project(&self, project: &Project) -> StoreResult<()> { todo!() }
-    pub fn get_project(&self, id: ProjectId) -> StoreResult<Option<Project>> { todo!() }
+    pub fn open_in_memory() -> StoreResult<Self> {
+        Self::init(rusqlite::Connection::open_in_memory()?)
+    }
+
+    fn init(mut conn: rusqlite::Connection) -> StoreResult<Self> {
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        Self::migrate(&mut conn)?;
+        Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    fn migrate(conn: &mut rusqlite::Connection) -> StoreResult<()> {
+        let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let current = usize::try_from(current).unwrap_or(0);
+        for (i, sql) in MIGRATIONS.iter().enumerate().skip(current) {
+            let tx = conn.transaction()?;
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", i + 1)?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, rusqlite::Connection> {
+        self.conn.lock().expect("store mutex poisoned")
+    }
+
+    pub fn upsert_project(&self, project: &Project) -> StoreResult<()> {
+        self.lock().execute(
+            "INSERT INTO projects (id, name, root, orchestrator_agent, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                root = excluded.root,
+                orchestrator_agent = excluded.orchestrator_agent,
+                created_at = excluded.created_at",
+            params![
+                project.id.to_string(),
+                project.name,
+                path_str(&project.root),
+                project.orchestrator_agent,
+                ts(&project.created_at),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_project(&self, id: ProjectId) -> StoreResult<Option<Project>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT id, name, root, orchestrator_agent, created_at FROM projects WHERE id = ?1",
+                params![id.to_string()],
+                project_from_row,
+            )
+            .optional()?)
+    }
+
     /// Ordered by created_at ascending.
-    pub fn list_projects(&self) -> StoreResult<Vec<Project>> { todo!() }
+    pub fn list_projects(&self) -> StoreResult<Vec<Project>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, root, orchestrator_agent, created_at FROM projects
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], project_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Also deletes its tasks and their events.
-    pub fn delete_project(&self, id: ProjectId) -> StoreResult<()> { todo!() }
+    pub fn delete_project(&self, id: ProjectId) -> StoreResult<()> {
+        self.lock()
+            .execute("DELETE FROM projects WHERE id = ?1", params![id.to_string()])?;
+        Ok(())
+    }
 
-    pub fn insert_task(&self, task: &Task) -> StoreResult<()> { todo!() }
+    pub fn insert_task(&self, task: &Task) -> StoreResult<()> {
+        let sql = format!(
+            "INSERT INTO tasks ({TASK_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, \
+             ?11, ?12, ?13, ?14, ?15, ?16)"
+        );
+        let mode = enum_to_string(&task.mode)?;
+        let state = enum_to_string(&task.state)?;
+        let deps = serde_json::to_string(&task.depends_on)?;
+        self.lock().execute(
+            &sql,
+            params![
+                task.id.to_string(),
+                task.project_id.to_string(),
+                task.title,
+                task.description,
+                task.agent,
+                mode,
+                state,
+                task.branch,
+                task.worktree.as_deref().map(path_str),
+                task.session_id,
+                deps,
+                task.result,
+                task.error,
+                task.cost_usd,
+                ts(&task.created_at),
+                ts(&task.updated_at),
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Replaces every column of an existing task; NotFound if absent.
-    pub fn update_task(&self, task: &Task) -> StoreResult<()> { todo!() }
-    pub fn get_task(&self, id: TaskId) -> StoreResult<Option<Task>> { todo!() }
-    /// Ordered by created_at ascending.
-    pub fn list_tasks(&self, project: ProjectId) -> StoreResult<Vec<Task>> { todo!() }
+    pub fn update_task(&self, task: &Task) -> StoreResult<()> {
+        let mode = enum_to_string(&task.mode)?;
+        let state = enum_to_string(&task.state)?;
+        let deps = serde_json::to_string(&task.depends_on)?;
+        let n = self.lock().execute(
+            "UPDATE tasks SET project_id = ?2, title = ?3, description = ?4, agent = ?5,
+                mode = ?6, state = ?7, branch = ?8, worktree = ?9, session_id = ?10,
+                depends_on = ?11, result = ?12, error = ?13, cost_usd = ?14,
+                created_at = ?15, updated_at = ?16
+             WHERE id = ?1",
+            params![
+                task.id.to_string(),
+                task.project_id.to_string(),
+                task.title,
+                task.description,
+                task.agent,
+                mode,
+                state,
+                task.branch,
+                task.worktree.as_deref().map(path_str),
+                task.session_id,
+                deps,
+                task.result,
+                task.error,
+                task.cost_usd,
+                ts(&task.created_at),
+                ts(&task.updated_at),
+            ],
+        )?;
+        if n == 0 {
+            return Err(StoreError::NotFound(task.id.to_string()));
+        }
+        Ok(())
+    }
 
-    pub fn append_event(&self, event: &AgentEvent) -> StoreResult<()> { todo!() }
+    pub fn get_task(&self, id: TaskId) -> StoreResult<Option<Task>> {
+        let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1");
+        Ok(self
+            .lock()
+            .query_row(&sql, params![id.to_string()], task_from_row)
+            .optional()?)
+    }
+
+    /// Ordered by created_at ascending.
+    pub fn list_tasks(&self, project: ProjectId) -> StoreResult<Vec<Task>> {
+        let sql = format!(
+            "SELECT {TASK_COLUMNS} FROM tasks WHERE project_id = ?1 ORDER BY created_at ASC, id ASC"
+        );
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![project.to_string()], task_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn append_event(&self, event: &AgentEvent) -> StoreResult<()> {
+        let kind = serde_json::to_string(&event.kind)?;
+        self.lock().execute(
+            "INSERT INTO events (task_id, seq, at, kind) VALUES (?1, ?2, ?3, ?4)",
+            params![event.task_id.to_string(), seq_to_i64(event.seq)?, ts(&event.at), kind],
+        )?;
+        Ok(())
+    }
+
     /// Events with seq > after_seq (all if None), ordered by seq.
-    pub fn list_events(&self, task: TaskId, after_seq: Option<u64>) -> StoreResult<Vec<AgentEvent>> { todo!() }
-    pub fn last_seq(&self, task: TaskId) -> StoreResult<Option<u64>> { todo!() }
+    pub fn list_events(&self, task: TaskId, after_seq: Option<u64>) -> StoreResult<Vec<AgentEvent>> {
+        let after = match after_seq {
+            Some(n) => seq_to_i64(n)?,
+            None => -1,
+        };
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT task_id, seq, at, kind FROM events
+             WHERE task_id = ?1 AND seq > ?2 ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![task.to_string(), after], event_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn last_seq(&self, task: TaskId) -> StoreResult<Option<u64>> {
+        let max: Option<i64> = self.lock().query_row(
+            "SELECT MAX(seq) FROM events WHERE task_id = ?1",
+            params![task.to_string()],
+            |r| r.get(0),
+        )?;
+        Ok(max.and_then(|n| u64::try_from(n).ok()))
+    }
 }
