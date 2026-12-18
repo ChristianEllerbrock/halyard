@@ -17,9 +17,11 @@ macro_rules! id_type {
             pub fn new() -> Self {
                 Self(Uuid::now_v7())
             }
-            /// First 8 hex chars, used in branch and folder names.
+            /// Last 8 hex chars (the random part of a UUIDv7), used in branch and folder names.
+            /// Not the first chars: those are the timestamp and collide for ids made together.
             pub fn short(&self) -> String {
-                self.0.simple().to_string()[..8].to_string()
+                let s = self.0.simple().to_string();
+                s[s.len() - 8..].to_string()
             }
         }
 

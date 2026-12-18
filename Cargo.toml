@@ -27,6 +27,7 @@ orch-pty = { path = "crates/pty" }
 orch-mcp = { path = "crates/mcp" }
 orch-git = { path = "crates/git" }
 orch-app = { path = "crates/app" }
+orch-runtime = { path = "crates/runtime" }
 
 [profile.release]
 opt-level = "z"

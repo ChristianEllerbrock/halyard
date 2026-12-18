@@ -1,0 +1,573 @@
+//! Task lifecycle: creates worktrees, runs worker agents, records their events and
+//! moves tasks through the state machine. Shared by the MCP server and the UI.
+
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::Utc;
+use orch_agents::{AgentAdapter, RunRequest, adapter_for};
+use orch_core::bus::{BusEvent, EventBus};
+use orch_core::model::{
+    AgentEvent, AgentEventKind, AgentMode, AgentSpec, Project, ProjectId, Task, TaskId, TaskState,
+};
+use orch_core::store::Store;
+use orch_core::task_engine::{self, TaskAction};
+use orch_git::{MergeOutcome, Repo};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::oneshot;
+
+/// Folder inside each project repo holding task worktrees. Kept out of git via info/exclude.
+pub const WORK_DIR: &str = ".orchestrator";
+const STDERR_TAIL_LINES: usize = 20;
+
+/// Parameters for a new task.
+#[derive(Debug, Clone)]
+pub struct NewTask {
+    pub title: String,
+    pub description: String,
+    /// Agent name; must exist in the runtime's agent list.
+    pub agent: String,
+    /// Defaults to the agent's configured mode.
+    pub mode: Option<AgentMode>,
+    pub depends_on: Vec<TaskId>,
+}
+
+struct Running {
+    cancel: Option<oneshot::Sender<()>>,
+}
+
+pub struct Runtime {
+    store: Arc<Store>,
+    bus: EventBus,
+    agents: RwLock<Vec<AgentSpec>>,
+    running: Mutex<HashMap<TaskId, Running>>,
+    /// Serializes state changes per runtime (simple and sufficient for a desktop app).
+    state_lock: Mutex<()>,
+}
+
+impl Runtime {
+    pub fn new(store: Arc<Store>, bus: EventBus, agents: Vec<AgentSpec>) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            bus,
+            agents: RwLock::new(agents),
+            running: Mutex::new(HashMap::new()),
+            state_lock: Mutex::new(()),
+        })
+    }
+
+    pub fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
+    pub fn bus(&self) -> &EventBus {
+        &self.bus
+    }
+
+    pub fn agents(&self) -> Vec<AgentSpec> {
+        self.agents.read().expect("agents lock").clone()
+    }
+
+    pub fn set_agents(&self, agents: Vec<AgentSpec>) {
+        *self.agents.write().expect("agents lock") = agents;
+    }
+
+    fn agent(&self, name: &str) -> Result<AgentSpec> {
+        self.agents()
+            .into_iter()
+            .find(|a| a.name == name)
+            .ok_or_else(|| anyhow!("unknown agent '{name}'"))
+    }
+
+    fn project(&self, id: ProjectId) -> Result<Project> {
+        self.store
+            .get_project(id)?
+            .ok_or_else(|| anyhow!("unknown project {id}"))
+    }
+
+    pub fn task(&self, id: TaskId) -> Result<Task> {
+        self.store
+            .get_task(id)?
+            .ok_or_else(|| anyhow!("unknown task {id}"))
+    }
+
+    /// Register (or update) a project. Validates it is a git repo.
+    pub fn add_project(&self, project: Project) -> Result<Project> {
+        let repo = Repo::open(&project.root)?;
+        repo.ensure_excluded(&format!("{WORK_DIR}/"))?;
+        let project = Project {
+            root: repo.root().to_path_buf(),
+            ..project
+        };
+        self.store.upsert_project(&project)?;
+        self.bus.publish(BusEvent::ProjectChanged(project.clone()));
+        Ok(project)
+    }
+
+    /// Persist a new task in Backlog. Call [`Runtime::start_ready`] or [`Runtime::start_task`] to run it.
+    pub fn create_task(&self, project_id: ProjectId, new: NewTask) -> Result<Task> {
+        self.project(project_id)?;
+        let agent = self.agent(&new.agent)?;
+        for dep in &new.depends_on {
+            let d = self
+                .task(*dep)
+                .with_context(|| format!("dependency {dep}"))?;
+            if d.project_id != project_id {
+                bail!("dependency {dep} belongs to another project");
+            }
+        }
+        let now = Utc::now();
+        let task = Task {
+            id: TaskId::new(),
+            project_id,
+            title: new.title,
+            description: new.description,
+            agent: agent.name,
+            mode: new.mode.unwrap_or(agent.mode),
+            state: TaskState::Backlog,
+            branch: None,
+            worktree: None,
+            session_id: None,
+            depends_on: new.depends_on,
+            result: None,
+            error: None,
+            cost_usd: None,
+            created_at: now,
+            updated_at: now,
+        };
+        self.store.insert_task(&task)?;
+        self.bus.publish(BusEvent::TaskChanged(task.clone()));
+        Ok(task)
+    }
+
+    /// Start every Backlog task of the project whose dependencies are all Review or Done.
+    /// Returns the started tasks.
+    pub fn start_ready(self: &Arc<Self>, project_id: ProjectId) -> Result<Vec<Task>> {
+        let tasks = self.store.list_tasks(project_id)?;
+        let state_of: HashMap<TaskId, TaskState> = tasks.iter().map(|t| (t.id, t.state)).collect();
+        let mut started = Vec::new();
+        for t in tasks.iter().filter(|t| t.state == TaskState::Backlog) {
+            let ready = t
+                .depends_on
+                .iter()
+                .all(|d| matches!(state_of.get(d), Some(TaskState::Review | TaskState::Done)));
+            if ready {
+                match self.start_task(t.id) {
+                    Ok(t) => started.push(t),
+                    Err(e) => {
+                        tracing::warn!(task = %t.id, "could not start: {e:#}");
+                        // Stays in Backlog (no legal transition), but surface why.
+                        if let Ok(mut fresh) = self.task(t.id) {
+                            fresh.error = Some(format!("could not start: {e:#}"));
+                            fresh.updated_at = Utc::now();
+                            let _ = self.save(&fresh);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(started)
+    }
+
+    /// Create the worktree (first run) and launch the agent with the task description.
+    pub fn start_task(self: &Arc<Self>, id: TaskId) -> Result<Task> {
+        let task = self.task(id)?;
+        let prompt = task.description.clone();
+        self.launch(task, prompt, None)
+    }
+
+    /// Send a follow-up message to a task in Review: resumes the agent's session.
+    pub fn send_message(self: &Arc<Self>, id: TaskId, text: String) -> Result<Task> {
+        let task = self.task(id)?;
+        if task.state != TaskState::Review {
+            bail!("task is {:?}; follow-ups need a task in review", task.state);
+        }
+        let session = task.session_id.clone();
+        self.launch(task, text, session)
+    }
+
+    fn launch(
+        self: &Arc<Self>,
+        mut task: Task,
+        prompt: String,
+        resume: Option<String>,
+    ) -> Result<Task> {
+        if task.mode == AgentMode::Interactive {
+            bail!("interactive tasks run in a terminal pane (not yet supported by the runtime)");
+        }
+        let project = self.project(task.project_id)?;
+        let adapter = adapter_for(self.agent(&task.agent)?);
+        let repo = Repo::open(&project.root)?;
+
+        if task.worktree.is_none() {
+            let branch = format!("orch/{}", task.id.short());
+            let path = project
+                .root
+                .join(WORK_DIR)
+                .join("worktrees")
+                .join(task.id.short());
+            let base = repo.current_branch()?;
+            repo.create_worktree(&branch, &path, &base)?;
+            task.branch = Some(branch);
+            task.worktree = Some(path);
+        }
+        self.transition(&mut task, TaskAction::Start)?;
+
+        let cwd = task.worktree.clone().expect("worktree set above");
+        let req = RunRequest {
+            prompt: prompt.clone(),
+            cwd,
+            resume_session: resume,
+            mcp_config: None,
+            system_prompt: None,
+        };
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        self.running.lock().expect("running lock").insert(
+            task.id,
+            Running {
+                cancel: Some(cancel_tx),
+            },
+        );
+        self.emit(task.id, AgentEventKind::UserMessage { text: prompt })?;
+
+        let rt = Arc::clone(self);
+        let id = task.id;
+        tokio::spawn(async move {
+            let outcome = rt.run_headless(id, adapter.as_ref(), &req, cancel_rx).await;
+            rt.running.lock().expect("running lock").remove(&id);
+            if let Err(e) = rt.finish(id, outcome) {
+                tracing::error!(task = %id, "finishing task failed: {e:#}");
+            }
+        });
+        Ok(task)
+    }
+
+    /// Spawn the CLI, stream its events. Returns how the run ended.
+    async fn run_headless(
+        &self,
+        id: TaskId,
+        adapter: &dyn AgentAdapter,
+        req: &RunRequest,
+        mut cancel: oneshot::Receiver<()>,
+    ) -> RunOutcome {
+        let spec = adapter.headless_command(req);
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args)
+            .current_dir(&spec.cwd)
+            .envs(spec.env.iter().cloned())
+            // A worker must not think it runs nested inside another Claude Code session.
+            .env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE_ENTRYPOINT")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return RunOutcome::Failed(format!("could not start '{}': {e}", spec.program));
+            }
+        };
+
+        let stderr = child.stderr.take().expect("piped stderr");
+        let stderr_tail = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            let mut tail = VecDeque::new();
+            while let Ok(Some(l)) = lines.next_line().await {
+                if tail.len() == STDERR_TAIL_LINES {
+                    tail.pop_front();
+                }
+                tail.push_back(l);
+            }
+            Vec::from(tail).join("\n")
+        });
+
+        let mut parser = adapter.new_parser();
+        let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+        let mut result: Option<(bool, Option<String>, Option<f64>)> = None;
+        loop {
+            tokio::select! {
+                _ = &mut cancel => {
+                    let _ = child.kill().await;
+                    return RunOutcome::Cancelled;
+                }
+                line = lines.next_line() => match line {
+                    Ok(Some(line)) => {
+                        for kind in parser.parse_line(&line) {
+                            match &kind {
+                                AgentEventKind::SessionStarted { session_id, .. } => {
+                                    let _ = self.set_session(id, session_id.clone());
+                                }
+                                AgentEventKind::Result { success, text, cost_usd, .. } => {
+                                    result = Some((*success, text.clone(), *cost_usd));
+                                }
+                                _ => {}
+                            }
+                            if let Err(e) = self.emit(id, kind) {
+                                tracing::error!(task = %id, "storing event failed: {e:#}");
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = child.kill().await;
+                        return RunOutcome::Failed(format!("reading agent output failed: {e}"));
+                    }
+                },
+            }
+        }
+        let status = tokio::select! {
+            _ = &mut cancel => {
+                let _ = child.kill().await;
+                return RunOutcome::Cancelled;
+            }
+            s = child.wait() => s,
+        };
+        let tail = stderr_tail.await.unwrap_or_default();
+        match (result, status) {
+            (Some((true, text, cost)), _) => RunOutcome::Succeeded { text, cost },
+            (Some((false, text, _)), _) => {
+                RunOutcome::Failed(text.filter(|t| !t.is_empty()).unwrap_or(tail))
+            }
+            (None, Ok(s)) => RunOutcome::Failed(format!(
+                "agent exited ({s}) without a result{}",
+                if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {tail}")
+                }
+            )),
+            (None, Err(e)) => RunOutcome::Failed(format!("waiting for agent failed: {e}")),
+        }
+    }
+
+    fn finish(self: &Arc<Self>, id: TaskId, outcome: RunOutcome) -> Result<()> {
+        let mut task = self.task(id)?;
+        match outcome {
+            RunOutcome::Cancelled => {
+                // cancel_task already moved the task; nothing else to do.
+                return Ok(());
+            }
+            RunOutcome::Succeeded { text, cost } => {
+                // Commit whatever the agent changed so review and merge see a clean branch.
+                if let Some(wt) = &task.worktree {
+                    let repo = Repo::open(wt)?;
+                    let msg = format!("{} [orchestrator task {}]", task.title, task.id.short());
+                    if let Err(e) = repo.commit_all(wt, &msg) {
+                        tracing::warn!(task = %id, "auto-commit failed: {e}");
+                    }
+                }
+                let cost = sum_cost(task.cost_usd, cost);
+                self.transition(
+                    &mut task,
+                    TaskAction::Complete {
+                        result: text,
+                        cost_usd: cost,
+                    },
+                )?;
+            }
+            RunOutcome::Failed(error) => {
+                self.emit(
+                    id,
+                    AgentEventKind::Error {
+                        message: error.clone(),
+                    },
+                )?;
+                self.transition(&mut task, TaskAction::Fail { error })?;
+            }
+        }
+        self.start_ready(task.project_id)?;
+        Ok(())
+    }
+
+    /// Stop a running task (kills the process) or cancel a backlog/review task.
+    pub fn cancel_task(&self, id: TaskId) -> Result<Task> {
+        let mut task = self.task(id)?;
+        self.transition(&mut task, TaskAction::Cancel)?;
+        if let Some(mut r) = self.running.lock().expect("running lock").remove(&id)
+            && let Some(tx) = r.cancel.take()
+        {
+            let _ = tx.send(());
+        }
+        Ok(task)
+    }
+
+    /// Move a Failed/Cancelled task back to Backlog and start it if ready.
+    pub fn retry_task(self: &Arc<Self>, id: TaskId) -> Result<Task> {
+        let mut task = self.task(id)?;
+        self.transition(&mut task, TaskAction::Retry)?;
+        self.start_ready(task.project_id)?;
+        self.task(id)
+    }
+
+    /// Unified diff of the task branch against the project's current branch.
+    pub fn diff(&self, id: TaskId) -> Result<String> {
+        let task = self.task(id)?;
+        let project = self.project(task.project_id)?;
+        let branch = task
+            .branch
+            .ok_or_else(|| anyhow!("task has no branch yet"))?;
+        let repo = Repo::open(&project.root)?;
+        Ok(repo.diff(&repo.current_branch()?, &branch)?)
+    }
+
+    /// Merge a task in Review into the project's current branch, then remove its worktree
+    /// and branch. On conflict, the task stays in Review and the conflict is returned.
+    pub fn merge_task(&self, id: TaskId) -> Result<MergeOutcome> {
+        let mut task = self.task(id)?;
+        if task.state != TaskState::Review {
+            bail!(
+                "only tasks in review can be merged (task is {:?})",
+                task.state
+            );
+        }
+        let project = self.project(task.project_id)?;
+        let repo = Repo::open(&project.root)?;
+        let branch = task
+            .branch
+            .clone()
+            .ok_or_else(|| anyhow!("task has no branch"))?;
+        if let Some(wt) = &task.worktree {
+            repo.commit_all(
+                wt,
+                &format!("{} [orchestrator task {}]", task.title, task.id.short()),
+            )?;
+        }
+        let outcome = repo.merge(&branch, &format!("Merge orchestrator task: {}", task.title))?;
+        if matches!(outcome, MergeOutcome::Conflict { .. }) {
+            return Ok(outcome);
+        }
+        self.transition(&mut task, TaskAction::Merge)?;
+        if let Some(wt) = task.worktree.take() {
+            if let Err(e) = repo.remove_worktree(&wt, true) {
+                tracing::warn!(task = %id, "removing worktree failed: {e}");
+            }
+            if let Err(e) = repo.delete_branch(&branch, true) {
+                tracing::warn!(task = %id, "deleting branch failed: {e}");
+            }
+            task.updated_at = Utc::now();
+            self.save(&task)?;
+        }
+        Ok(outcome)
+    }
+
+    /// Wait until every task is settled (Review/Done/Failed/Cancelled) or the timeout passes.
+    /// Returns the tasks' current state either way.
+    pub async fn wait_for(&self, ids: &[TaskId], timeout: Duration) -> Result<Vec<Task>> {
+        let mut rx = self.bus.subscribe();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let tasks = ids
+                .iter()
+                .map(|id| self.task(*id))
+                .collect::<Result<Vec<_>>>()?;
+            if tasks.iter().all(|t| t.state.is_settled()) {
+                return Ok(tasks);
+            }
+            // Wake on any task change (or lag), then re-read from the store.
+            loop {
+                match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    Err(_) => return ids.iter().map(|id| self.task(*id)).collect(),
+                    Ok(Ok(BusEvent::TaskChanged(t))) if ids.contains(&t.id) => break,
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(_)) => break, // lagged or closed: re-check
+                }
+            }
+        }
+    }
+
+    /// Events of a task after `after_seq`.
+    pub fn events(&self, id: TaskId, after_seq: Option<u64>) -> Result<Vec<AgentEvent>> {
+        Ok(self.store.list_events(id, after_seq)?)
+    }
+
+    pub fn is_running(&self, id: TaskId) -> bool {
+        self.running.lock().expect("running lock").contains_key(&id)
+    }
+
+    // ----- internals -----
+
+    fn transition(&self, task: &mut Task, action: TaskAction) -> Result<()> {
+        let _g = self.state_lock.lock().expect("state lock");
+        // Re-read so concurrent changes (e.g. a cancel racing a finish) are not lost.
+        let mut current = self.task(task.id)?;
+        task_engine::apply(&mut current, action, Utc::now())?;
+        // Keep fields the caller set (branch/worktree) that are not part of the transition.
+        current.branch = task.branch.clone().or(current.branch);
+        current.worktree = task.worktree.clone().or(current.worktree);
+        self.store.update_task(&current)?;
+        self.bus.publish(BusEvent::TaskChanged(current.clone()));
+        *task = current;
+        Ok(())
+    }
+
+    fn save(&self, task: &Task) -> Result<()> {
+        let _g = self.state_lock.lock().expect("state lock");
+        self.store.update_task(task)?;
+        self.bus.publish(BusEvent::TaskChanged(task.clone()));
+        Ok(())
+    }
+
+    fn set_session(&self, id: TaskId, session_id: String) -> Result<()> {
+        let _g = self.state_lock.lock().expect("state lock");
+        let mut task = self.task(id)?;
+        if task.session_id.as_deref() != Some(session_id.as_str()) {
+            task.session_id = Some(session_id);
+            self.store.update_task(&task)?;
+            self.bus.publish(BusEvent::TaskChanged(task));
+        }
+        Ok(())
+    }
+
+    fn emit(&self, task_id: TaskId, kind: AgentEventKind) -> Result<()> {
+        let _g = self.state_lock.lock().expect("state lock");
+        let seq = self.store.last_seq(task_id)?.map_or(0, |s| s + 1);
+        let event = AgentEvent {
+            task_id,
+            seq,
+            at: Utc::now(),
+            kind,
+        };
+        self.store.append_event(&event)?;
+        self.bus.publish(BusEvent::Agent(event));
+        Ok(())
+    }
+}
+
+enum RunOutcome {
+    Succeeded {
+        text: Option<String>,
+        cost: Option<f64>,
+    },
+    Failed(String),
+    Cancelled,
+}
+
+fn sum_cost(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (None, None) => None,
+        (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
+    }
+}
+
+/// Default location of the app database: `<data dir>/orchestrator/orchestrator.db`.
+pub fn default_db_path() -> PathBuf {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_default();
+            if cfg!(target_os = "macos") {
+                home.join("Library/Application Support")
+            } else {
+                home.join(".local/share")
+            }
+        });
+    base.join("orchestrator").join("orchestrator.db")
+}

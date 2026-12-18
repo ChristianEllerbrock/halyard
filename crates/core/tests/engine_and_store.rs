@@ -288,3 +288,11 @@ fn store_is_send_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Store>();
 }
+
+#[test]
+fn short_ids_differ_for_ids_created_together() {
+    let ids: Vec<_> = (0..200).map(|_| TaskId::new().short()).collect();
+    let unique: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(unique.len(), ids.len());
+    assert!(ids.iter().all(|s| s.len() == 8));
+}

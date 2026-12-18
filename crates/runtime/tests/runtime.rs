@@ -1,0 +1,336 @@
+//! End-to-end runtime tests using fake agent scripts that speak claude's stream-json.
+
+use orch_core::bus::EventBus;
+use orch_core::model::*;
+use orch_core::store::Store;
+use orch_git::{MergeOutcome, Repo};
+use orch_runtime::{NewTask, Runtime};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+static N: AtomicU32 = AtomicU32::new(0);
+
+fn tmpdir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!(
+        "orch-rt-{}-{}-{tag}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+fn repo() -> PathBuf {
+    let d = tmpdir("repo");
+    git(&d, &["init", "-q", "-b", "main"]);
+    git(&d, &["config", "user.email", "t@example.com"]);
+    git(&d, &["config", "user.name", "T"]);
+    git(&d, &["config", "commit.gpgsign", "false"]);
+    fs::write(d.join("README"), "hi\n").unwrap();
+    git(&d, &["add", "."]);
+    git(&d, &["commit", "-qm", "init"]);
+    d
+}
+
+/// Write an executable fake CLI. `body` is shell run in the worktree; the script then prints
+/// a claude-style stream (init, text, result). `$PROMPT` holds the `-p` argument.
+fn fake_agent(name: &str, body: &str, success: bool) -> AgentSpec {
+    let dir = tmpdir("bin");
+    let path = dir.join(name);
+    let subtype = if success {
+        "success"
+    } else {
+        "error_during_execution"
+    };
+    let script = format!(
+        r#"#!/bin/sh
+PROMPT=""
+while [ $# -gt 0 ]; do case "$1" in -p) PROMPT="$2"; shift 2;; *) shift;; esac; done
+echo '{{"type":"system","subtype":"init","session_id":"sess-{name}","model":"fake"}}'
+{body}
+echo '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"working"}}]}}}}'
+echo '{{"type":"result","subtype":"{subtype}","is_error":false,"result":"finished","total_cost_usd":0.5,"usage":{{"input_tokens":1,"output_tokens":2}}}}'
+"#
+    );
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    AgentSpec {
+        name: name.into(),
+        kind: AgentKind::Claude,
+        command: path.to_string_lossy().into(),
+        mode: AgentMode::Headless,
+        extra_args: vec![],
+        auto_approve: true,
+        description: String::new(),
+    }
+}
+
+fn setup(agents: Vec<AgentSpec>) -> (Arc<Runtime>, Project) {
+    let rt = Runtime::new(
+        Arc::new(Store::open_in_memory().unwrap()),
+        EventBus::default(),
+        agents,
+    );
+    let p = rt
+        .add_project(Project {
+            id: ProjectId::new(),
+            name: "demo".into(),
+            root: repo(),
+            orchestrator_agent: "claude".into(),
+            created_at: chrono::Utc::now(),
+        })
+        .unwrap();
+    (rt, p)
+}
+
+fn new_task(agent: &str, desc: &str, deps: Vec<TaskId>) -> NewTask {
+    NewTask {
+        title: format!("task {desc}"),
+        description: desc.into(),
+        agent: agent.into(),
+        mode: None,
+        depends_on: deps,
+    }
+}
+
+const WAIT: Duration = Duration::from_secs(20);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn task_runs_commits_and_merges() {
+    let a = fake_agent("writer", r#"echo "$PROMPT" > out.txt"#, true);
+    let (rt, p) = setup(vec![a]);
+    let t = rt
+        .create_task(p.id, new_task("writer", "hello world", vec![]))
+        .unwrap();
+    assert_eq!(rt.start_ready(p.id).unwrap().len(), 1);
+
+    let done = rt.wait_for(&[t.id], WAIT).await.unwrap();
+    let t = &done[0];
+    assert_eq!(t.state, TaskState::Review, "error: {:?}", t.error);
+    assert_eq!(t.session_id.as_deref(), Some("sess-writer"));
+    assert_eq!(t.result.as_deref(), Some("finished"));
+    assert_eq!(t.cost_usd, Some(0.5));
+    assert!(t.branch.as_deref().unwrap().starts_with("orch/"));
+
+    // events: user prompt, session, text, result
+    let kinds: Vec<_> = rt
+        .events(t.id, None)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    assert!(matches!(&kinds[0], AgentEventKind::UserMessage { text } if text == "hello world"));
+    assert!(matches!(
+        kinds.last(),
+        Some(AgentEventKind::Result { success: true, .. })
+    ));
+
+    // agent's change was auto-committed on the task branch; main is untouched; root stays clean
+    let diff = rt.diff(t.id).unwrap();
+    assert!(diff.contains("+hello world"), "{diff}");
+    assert!(!p.root.join("out.txt").exists());
+    let repo = Repo::open(&p.root).unwrap();
+    assert!(
+        repo.status(&p.root).unwrap().is_empty(),
+        ".orchestrator must be excluded"
+    );
+
+    let wt = t.worktree.clone().unwrap();
+    assert!(matches!(
+        rt.merge_task(t.id).unwrap(),
+        MergeOutcome::Merged { .. }
+    ));
+    assert_eq!(
+        fs::read_to_string(p.root.join("out.txt")).unwrap(),
+        "hello world\n"
+    );
+    let t = rt.task(t.id).unwrap();
+    assert_eq!(t.state, TaskState::Done);
+    assert!(t.worktree.is_none());
+    assert!(!wt.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failing_agent_marks_task_failed_and_retry_works() {
+    let bad = fake_agent("bad", "echo oops >&2", false);
+    let (rt, p) = setup(vec![bad]);
+    let t = rt.create_task(p.id, new_task("bad", "x", vec![])).unwrap();
+    rt.start_task(t.id).unwrap();
+    let t = rt.wait_for(&[t.id], WAIT).await.unwrap().remove(0);
+    assert_eq!(t.state, TaskState::Failed);
+    assert!(t.error.is_some());
+    let r = rt.retry_task(t.id).unwrap();
+    assert!(matches!(r.state, TaskState::Running | TaskState::Failed));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_binary_fails_cleanly() {
+    let mut a = fake_agent("ghost", "", true);
+    a.command = "/nonexistent/agent-binary".into();
+    let (rt, p) = setup(vec![a]);
+    let t = rt
+        .create_task(p.id, new_task("ghost", "x", vec![]))
+        .unwrap();
+    rt.start_task(t.id).unwrap();
+    let t = rt.wait_for(&[t.id], WAIT).await.unwrap().remove(0);
+    assert_eq!(t.state, TaskState::Failed);
+    assert!(t.error.unwrap().contains("could not start"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exit_without_result_is_failure() {
+    let dir = tmpdir("bin");
+    let path = dir.join("silent");
+    fs::write(&path, "#!/bin/sh\necho 'boom' >&2\nexit 3\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut a = fake_agent("silent", "", true);
+    a.command = path.to_string_lossy().into();
+    let (rt, p) = setup(vec![a]);
+    let t = rt
+        .create_task(p.id, new_task("silent", "x", vec![]))
+        .unwrap();
+    rt.start_task(t.id).unwrap();
+    let t = rt.wait_for(&[t.id], WAIT).await.unwrap().remove(0);
+    assert_eq!(t.state, TaskState::Failed);
+    let err = t.error.unwrap();
+    assert!(
+        err.contains("without a result") && err.contains("boom"),
+        "{err}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dependencies_start_after_parent_settles() {
+    let a = fake_agent("w", r#"echo "$PROMPT" >> log.txt"#, true);
+    let (rt, p) = setup(vec![a]);
+    let first = rt.create_task(p.id, new_task("w", "one", vec![])).unwrap();
+    let second = rt
+        .create_task(p.id, new_task("w", "two", vec![first.id]))
+        .unwrap();
+    let started = rt.start_ready(p.id).unwrap();
+    assert_eq!(
+        started.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![first.id]
+    );
+    let all = rt.wait_for(&[first.id, second.id], WAIT).await.unwrap();
+    assert!(
+        all.iter().all(|t| t.state == TaskState::Review),
+        "{:?}",
+        all.iter().map(|t| t.state).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_kills_running_agent() {
+    let slow = fake_agent("slow", "sleep 30", true);
+    let (rt, p) = setup(vec![slow]);
+    let t = rt.create_task(p.id, new_task("slow", "x", vec![])).unwrap();
+    rt.start_task(t.id).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(rt.is_running(t.id));
+    let c = rt.cancel_task(t.id).unwrap();
+    assert_eq!(c.state, TaskState::Cancelled);
+    for _ in 0..50 {
+        if !rt.is_running(t.id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!rt.is_running(t.id));
+    assert_eq!(rt.task(t.id).unwrap().state, TaskState::Cancelled);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn follow_up_resumes_session() {
+    // The script records its args so we can check --resume was passed.
+    let a = fake_agent("echoargs", r#"echo "$@" >> /dev/null"#, true);
+    let dir = tmpdir("args");
+    let log = dir.join("args.log");
+    let path = PathBuf::from(&a.command);
+    let orig = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        orig.replacen(
+            "PROMPT=\"\"",
+            &format!("echo \"$@\" >> {}\nPROMPT=\"\"", log.display()),
+            1,
+        ),
+    )
+    .unwrap();
+    let (rt, p) = setup(vec![a]);
+    let t = rt
+        .create_task(p.id, new_task("echoargs", "first", vec![]))
+        .unwrap();
+    rt.start_task(t.id).unwrap();
+    rt.wait_for(&[t.id], WAIT).await.unwrap();
+    assert!(rt.send_message(t.id, "again".into()).is_ok());
+    let t = rt.wait_for(&[t.id], WAIT).await.unwrap().remove(0);
+    // wait_for may return before the second run starts if state was already Review; poll the log
+    for _ in 0..100 {
+        if fs::read_to_string(&log).unwrap_or_default().lines().count() >= 2
+            && rt.task(t.id).unwrap().state == TaskState::Review
+            && !rt.is_running(t.id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let calls = fs::read_to_string(&log).unwrap();
+    let second = calls.lines().nth(1).expect("second invocation");
+    assert!(second.contains("--resume sess-echoargs"), "{second}");
+    assert_eq!(
+        rt.task(t.id).unwrap().cost_usd,
+        Some(1.0),
+        "costs accumulate"
+    );
+    // follow-up on a non-review task is rejected
+    let other = rt
+        .create_task(p.id, new_task("echoargs", "z", vec![]))
+        .unwrap();
+    assert!(rt.send_message(other.id, "x".into()).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn validation_errors() {
+    let (rt, p) = setup(vec![fake_agent("a", "", true)]);
+    assert!(rt.create_task(p.id, new_task("nope", "x", vec![])).is_err());
+    assert!(
+        rt.create_task(ProjectId::new(), new_task("a", "x", vec![]))
+            .is_err()
+    );
+    assert!(
+        rt.create_task(p.id, new_task("a", "x", vec![TaskId::new()]))
+            .is_err()
+    );
+    let t = rt.create_task(p.id, new_task("a", "x", vec![])).unwrap();
+    assert!(rt.merge_task(t.id).is_err(), "backlog task cannot merge");
+    let not_repo = tmpdir("plain");
+    assert!(
+        rt.add_project(Project {
+            id: ProjectId::new(),
+            name: "x".into(),
+            root: not_repo,
+            orchestrator_agent: "a".into(),
+            created_at: chrono::Utc::now()
+        })
+        .is_err()
+    );
+}

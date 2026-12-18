@@ -4909,6 +4909,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "orch-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "orch-agents",
+ "orch-core",
+ "orch-git",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "orchestrator"
 version = "0.1.0"
 dependencies = [
