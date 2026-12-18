@@ -4966,9 +4966,16 @@ name = "orch-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "gpui-kit",
+ "orch-agents",
  "orch-core",
+ "orch-git",
+ "orch-mcp",
  "orch-pty",
+ "orch-runtime",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

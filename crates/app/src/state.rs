@@ -1,0 +1,423 @@
+//! App-wide model shared by all panels.
+//!
+//! Owns the tokio runtime that drives the core (runtime, MCP servers, agent processes) and
+//! mirrors projects/tasks into GPUI. Panels read from [`AppModel`] and subscribe to
+//! [`ModelEvent`]s; they call its methods for actions. Core events arrive over the event bus
+//! and are forwarded onto the GPUI thread.
+
+use anyhow::{Context as _, Result, anyhow};
+use gpui_kit::gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global};
+use orch_agents::adapter_for;
+use orch_core::bus::{BusEvent, EventBus};
+use orch_core::model::{AgentEvent, AgentSpec, Project, ProjectId, Task, TaskId, TaskState};
+use orch_core::store::Store;
+use orch_mcp::launcher::{orchestrator_request, orchestrator_spec, write_claude_mcp_config};
+use orch_mcp::{McpServer, MergeApprover};
+use orch_pty::SpawnOptions;
+use orch_runtime::{Runtime, default_db_path};
+use std::collections::HashMap;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
+use tokio::sync::{mpsc, oneshot};
+
+/// Something changed that panels may need to redraw for.
+#[derive(Debug, Clone)]
+pub enum ModelEvent {
+    ProjectsChanged,
+    TaskChanged(TaskId),
+    Agent(AgentEvent),
+    SelectionChanged,
+    /// The orchestrator asked to merge this task; the user must approve or decline.
+    MergeRequested(TaskId),
+}
+
+/// A request from the MCP server's approver, answered on the GPUI side.
+struct MergeRequest {
+    task: TaskId,
+    reply: oneshot::Sender<bool>,
+}
+
+/// Approver that defers to the user through the UI.
+struct UiApprover {
+    tx: mpsc::UnboundedSender<MergeRequest>,
+}
+
+impl MergeApprover for UiApprover {
+    fn approve(&self, task: &Task) -> Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
+        let (reply, rx) = oneshot::channel();
+        let sent = self
+            .tx
+            .send(MergeRequest {
+                task: task.id,
+                reply,
+            })
+            .is_ok();
+        Box::pin(async move { sent && rx.await.unwrap_or(false) })
+    }
+}
+
+/// A live orchestrator for a project: its MCP server and how to start its CLI.
+pub struct OrchestratorSession {
+    pub server: McpServer,
+    pub spawn: SpawnOptions,
+}
+
+pub struct AppModel {
+    rt: Arc<Runtime>,
+    tokio: tokio::runtime::Runtime,
+    projects: Vec<Project>,
+    tasks: HashMap<TaskId, Task>,
+    selected_project: Option<ProjectId>,
+    selected_task: Option<TaskId>,
+    pending_merges: HashMap<TaskId, oneshot::Sender<bool>>,
+    approvals: mpsc::UnboundedSender<MergeRequest>,
+    orchestrators: HashMap<ProjectId, OrchestratorSession>,
+}
+
+impl EventEmitter<ModelEvent> for AppModel {}
+
+/// Global handle so any panel can reach the model: `AppModel::global(cx)`.
+pub struct GlobalModel(pub Entity<AppModel>);
+impl Global for GlobalModel {}
+
+impl AppModel {
+    /// Build the model, load persisted projects/tasks and start the bus bridge.
+    pub fn init(cx: &mut App) -> Result<Entity<AppModel>> {
+        let tokio = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("orch-core")
+            .build()?;
+        let agents = orch_agents::config::load(&orch_agents::config::default_config_path())
+            .context("loading agents.toml")?;
+        let store = Arc::new(Store::open(&default_db_path()).context("opening database")?);
+        let rt = Runtime::new(store.clone(), EventBus::default(), agents);
+
+        let projects = store.list_projects()?;
+        let mut tasks = HashMap::new();
+        for p in &projects {
+            for t in store.list_tasks(p.id)? {
+                tasks.insert(t.id, t);
+            }
+        }
+
+        // Core → GPUI bridge. tokio mpsc receivers can be awaited on any executor.
+        let (bus_tx, mut bus_rx) = mpsc::unbounded_channel::<BusEvent>();
+        let mut sub = rt.bus().subscribe();
+        tokio.spawn(async move {
+            loop {
+                match sub.recv().await {
+                    Ok(ev) => {
+                        if bus_tx.send(ev).is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+        let (approvals, mut approval_rx) = mpsc::unbounded_channel::<MergeRequest>();
+
+        let selected_project = projects.first().map(|p| p.id);
+        let model = cx.new(|_| AppModel {
+            rt,
+            tokio,
+            projects,
+            tasks,
+            selected_project,
+            selected_task: None,
+            pending_merges: HashMap::new(),
+            approvals,
+            orchestrators: HashMap::new(),
+        });
+
+        let weak = model.downgrade();
+        cx.spawn(async move |cx| {
+            while let Some(ev) = bus_rx.recv().await {
+                if weak.update(cx, |m, cx| m.apply_bus_event(ev, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let weak = model.downgrade();
+        cx.spawn(async move |cx| {
+            while let Some(req) = approval_rx.recv().await {
+                let ok = weak.update(cx, |m, cx| {
+                    m.pending_merges.insert(req.task, req.reply);
+                    cx.emit(ModelEvent::MergeRequested(req.task));
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.set_global(GlobalModel(model.clone()));
+        Ok(model)
+    }
+
+    pub fn global(cx: &App) -> Entity<AppModel> {
+        cx.global::<GlobalModel>().0.clone()
+    }
+
+    fn apply_bus_event(&mut self, ev: BusEvent, cx: &mut Context<Self>) {
+        match ev {
+            BusEvent::ProjectChanged(p) => {
+                match self.projects.iter_mut().find(|x| x.id == p.id) {
+                    Some(x) => *x = p,
+                    None => self.projects.push(p),
+                }
+                cx.emit(ModelEvent::ProjectsChanged);
+            }
+            BusEvent::TaskChanged(t) => {
+                let id = t.id;
+                self.tasks.insert(id, t);
+                cx.emit(ModelEvent::TaskChanged(id));
+            }
+            BusEvent::Agent(e) => cx.emit(ModelEvent::Agent(e)),
+            BusEvent::MergeRequested { task_id } => cx.emit(ModelEvent::MergeRequested(task_id)),
+        }
+        cx.notify();
+    }
+
+    // ----- reads -----
+
+    pub fn runtime(&self) -> &Arc<Runtime> {
+        &self.rt
+    }
+
+    pub fn agents(&self) -> Vec<AgentSpec> {
+        self.rt.agents()
+    }
+
+    pub fn projects(&self) -> &[Project] {
+        &self.projects
+    }
+
+    pub fn project(&self, id: ProjectId) -> Option<&Project> {
+        self.projects.iter().find(|p| p.id == id)
+    }
+
+    /// Tasks of a project, oldest first.
+    pub fn tasks_of(&self, project: ProjectId) -> Vec<&Task> {
+        let mut v: Vec<&Task> = self
+            .tasks
+            .values()
+            .filter(|t| t.project_id == project)
+            .collect();
+        v.sort_by_key(|t| t.created_at);
+        v
+    }
+
+    pub fn task(&self, id: TaskId) -> Option<&Task> {
+        self.tasks.get(&id)
+    }
+
+    /// Persisted agent events of a task (for thread views; new ones arrive as ModelEvent::Agent).
+    pub fn events(&self, task: TaskId) -> Vec<AgentEvent> {
+        self.rt.events(task, None).unwrap_or_default()
+    }
+
+    pub fn selected_project(&self) -> Option<ProjectId> {
+        self.selected_project
+    }
+
+    pub fn selected_task(&self) -> Option<TaskId> {
+        self.selected_task
+    }
+
+    pub fn merge_pending(&self, task: TaskId) -> bool {
+        self.pending_merges.contains_key(&task)
+    }
+
+    pub fn has_orchestrator(&self, project: ProjectId) -> bool {
+        self.orchestrators.contains_key(&project)
+    }
+
+    // ----- selection -----
+
+    pub fn select_project(&mut self, id: ProjectId, cx: &mut Context<Self>) {
+        if self.selected_project != Some(id) {
+            self.selected_project = Some(id);
+            self.selected_task = None;
+            cx.emit(ModelEvent::SelectionChanged);
+            cx.notify();
+        }
+    }
+
+    pub fn select_task(&mut self, id: Option<TaskId>, cx: &mut Context<Self>) {
+        if self.selected_task != id {
+            if let Some(t) = id.and_then(|id| self.tasks.get(&id)) {
+                self.selected_project = Some(t.project_id);
+            }
+            self.selected_task = id;
+            cx.emit(ModelEvent::SelectionChanged);
+            cx.notify();
+        }
+    }
+
+    // ----- actions (errors are returned for the caller to show) -----
+
+    /// Register a git repository as a project and select it.
+    pub fn add_project(&mut self, root: &Path, cx: &mut Context<Self>) -> Result<ProjectId> {
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("{}", root.display()))?;
+        if let Some(p) = self.projects.iter().find(|p| p.root == root) {
+            let id = p.id;
+            self.select_project(id, cx);
+            return Ok(id);
+        }
+        let name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "project".into());
+        let project = self.rt.add_project(Project {
+            id: ProjectId::new(),
+            name,
+            root,
+            orchestrator_agent: "claude".into(),
+            created_at: chrono::Utc::now(),
+        })?;
+        let id = project.id;
+        if !self.projects.iter().any(|p| p.id == id) {
+            self.projects.push(project);
+        }
+        self.select_project(id, cx);
+        cx.emit(ModelEvent::ProjectsChanged);
+        Ok(id)
+    }
+
+    /// Start (or return) the project's orchestrator: an MCP server plus the command to run
+    /// the orchestrator CLI interactively in a terminal panel.
+    pub fn orchestrator_spawn(&mut self, project: ProjectId) -> Result<SpawnOptions> {
+        if let Some(s) = self.orchestrators.get(&project) {
+            return Ok(s.spawn.clone());
+        }
+        let p = self
+            .project(project)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown project"))?;
+        let agents = self.rt.agents();
+        let agent = agents
+            .iter()
+            .find(|a| {
+                a.name == p.orchestrator_agent && a.kind == orch_core::model::AgentKind::Claude
+            })
+            .cloned()
+            .ok_or_else(|| anyhow!("only claude can be the orchestrator for now"))?;
+        let approver: Arc<dyn MergeApprover> = Arc::new(UiApprover {
+            tx: self.approvals.clone(),
+        });
+        let rt = self.rt.clone();
+        let server = self
+            .tokio
+            .block_on(orch_mcp::serve(rt, project, approver))?;
+        let run_dir = default_db_path()
+            .parent()
+            .map(|d| d.join("run"))
+            .unwrap_or_else(|| "run".into());
+        let cfg = write_claude_mcp_config(&server, &run_dir)?;
+        let req = orchestrator_request(&p, &agents, cfg, String::new(), None);
+        let cmd = adapter_for(orchestrator_spec(&agent)).interactive_command(&req);
+        let spawn = SpawnOptions {
+            program: cmd.program,
+            args: cmd.args,
+            cwd: Some(cmd.cwd),
+            env: cmd.env,
+        };
+        self.orchestrators.insert(
+            project,
+            OrchestratorSession {
+                server,
+                spawn: spawn.clone(),
+            },
+        );
+        Ok(spawn)
+    }
+
+    pub fn cancel_task(&mut self, id: TaskId) -> Result<()> {
+        self.enter(|| self.rt.cancel_task(id)).map(|_| ())
+    }
+
+    pub fn retry_task(&mut self, id: TaskId) -> Result<()> {
+        let rt = self.rt.clone();
+        self.enter(|| rt.retry_task(id)).map(|_| ())
+    }
+
+    pub fn send_message(&mut self, id: TaskId, text: String) -> Result<()> {
+        let rt = self.rt.clone();
+        self.enter(|| rt.send_message(id, text)).map(|_| ())
+    }
+
+    /// Merge a task from the UI (user-initiated, so no approval round-trip).
+    pub fn merge_task(&mut self, id: TaskId) -> Result<orch_git::MergeOutcome> {
+        self.enter(|| self.rt.merge_task(id))
+    }
+
+    pub fn diff(&self, id: TaskId) -> Result<String> {
+        self.rt.diff(id)
+    }
+
+    /// Answer a pending merge request from the orchestrator.
+    pub fn answer_merge(&mut self, id: TaskId, approve: bool, cx: &mut Context<Self>) {
+        if let Some(reply) = self.pending_merges.remove(&id) {
+            let _ = reply.send(approve);
+            cx.emit(ModelEvent::TaskChanged(id));
+            cx.notify();
+        }
+    }
+
+    /// Run a core call inside the tokio runtime context (it may spawn tasks).
+    fn enter<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _g = self.tokio.enter();
+        f()
+    }
+}
+
+/// Board lane for a task, derived from state (see docs/ui-design.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Lane {
+    Queued,
+    Working,
+    NeedsYou,
+    InReview,
+    Done,
+}
+
+impl Lane {
+    pub const ALL: [Lane; 5] = [
+        Lane::Queued,
+        Lane::Working,
+        Lane::NeedsYou,
+        Lane::InReview,
+        Lane::Done,
+    ];
+
+    pub fn of(task: &Task, merge_pending: bool) -> Lane {
+        if merge_pending {
+            return Lane::NeedsYou;
+        }
+        match task.state {
+            TaskState::Backlog => Lane::Queued,
+            TaskState::Running => Lane::Working,
+            TaskState::Failed => Lane::NeedsYou,
+            TaskState::Review => Lane::InReview,
+            TaskState::Done | TaskState::Cancelled => Lane::Done,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Lane::Queued => "Queued",
+            Lane::Working => "Working",
+            Lane::NeedsYou => "Needs you",
+            Lane::InReview => "In review",
+            Lane::Done => "Done",
+        }
+    }
+}

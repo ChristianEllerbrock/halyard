@@ -1,6 +1,7 @@
 //! GPUI user interface.
 
 mod panels;
+pub mod state;
 mod workspace;
 
 use gpui_kit::gpui::{
@@ -12,6 +13,11 @@ pub use workspace::Workspace;
 pub fn run() {
     gpui_kit::application().run(|cx: &mut App| {
         gpui_kit::init(cx);
+        if let Err(e) = state::AppModel::init(cx) {
+            eprintln!("orchestrator: could not start: {e:#}");
+            cx.quit();
+            return;
+        }
         let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
