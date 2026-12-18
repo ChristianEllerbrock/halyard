@@ -10,7 +10,9 @@ pub enum BusEvent {
     TaskChanged(Task),
     Agent(AgentEvent),
     /// The orchestrator asked to merge a task; the UI must call `approve_merge`/`reject_merge`.
-    MergeRequested { task_id: TaskId },
+    MergeRequested {
+        task_id: TaskId,
+    },
 }
 
 #[derive(Clone)]

@@ -244,6 +244,30 @@ impl Repo {
     }
 }
 
+impl Repo {
+    /// Add `pattern` to the repository's `info/exclude` (shared by all worktrees) if absent.
+    /// Used to keep `.orchestrator/` out of `git status` without touching `.gitignore`.
+    pub fn ensure_excluded(&self, pattern: &str) -> Result<()> {
+        let rel = git(&self.root, &["rev-parse", "--git-path", "info/exclude"])?;
+        let path = self.root.join(rel.trim());
+        let current = std::fs::read_to_string(&path).unwrap_or_default();
+        if current.lines().any(|l| l.trim() == pattern) {
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut next = current;
+        if !next.is_empty() && !next.ends_with('\n') {
+            next.push('\n');
+        }
+        next.push_str(pattern);
+        next.push('\n');
+        std::fs::write(path, next)?;
+        Ok(())
+    }
+}
+
 fn head_of(dir: &Path) -> Result<String> {
     Ok(git(dir, &["rev-parse", "HEAD"])?.trim().to_string())
 }

@@ -4,7 +4,7 @@ use crate::model::{
     AgentEvent, AgentEventKind, AgentMode, Project, ProjectId, Task, TaskId, TaskState,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{OptionalExtension, Row, params};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -182,7 +182,9 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         Self::migrate(&mut conn)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
     }
 
     fn migrate(conn: &mut rusqlite::Connection) -> StoreResult<()> {
@@ -245,8 +247,10 @@ impl Store {
 
     /// Also deletes its tasks and their events.
     pub fn delete_project(&self, id: ProjectId) -> StoreResult<()> {
-        self.lock()
-            .execute("DELETE FROM projects WHERE id = ?1", params![id.to_string()])?;
+        self.lock().execute(
+            "DELETE FROM projects WHERE id = ?1",
+            params![id.to_string()],
+        )?;
         Ok(())
     }
 
@@ -341,13 +345,22 @@ impl Store {
         let kind = serde_json::to_string(&event.kind)?;
         self.lock().execute(
             "INSERT INTO events (task_id, seq, at, kind) VALUES (?1, ?2, ?3, ?4)",
-            params![event.task_id.to_string(), seq_to_i64(event.seq)?, ts(&event.at), kind],
+            params![
+                event.task_id.to_string(),
+                seq_to_i64(event.seq)?,
+                ts(&event.at),
+                kind
+            ],
         )?;
         Ok(())
     }
 
     /// Events with seq > after_seq (all if None), ordered by seq.
-    pub fn list_events(&self, task: TaskId, after_seq: Option<u64>) -> StoreResult<Vec<AgentEvent>> {
+    pub fn list_events(
+        &self,
+        task: TaskId,
+        after_seq: Option<u64>,
+    ) -> StoreResult<Vec<AgentEvent>> {
         let after = match after_seq {
             Some(n) => seq_to_i64(n)?,
             None => -1,

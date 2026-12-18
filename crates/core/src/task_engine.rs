@@ -15,8 +15,13 @@ use chrono::{DateTime, Utc};
 #[derive(Debug, Clone, PartialEq)]
 pub enum TaskAction {
     Start,
-    Complete { result: Option<String>, cost_usd: Option<f64> },
-    Fail { error: String },
+    Complete {
+        result: Option<String>,
+        cost_usd: Option<f64>,
+    },
+    Fail {
+        error: String,
+    },
     Cancel,
     Merge,
     Retry,
@@ -52,14 +57,21 @@ pub fn next_state(from: TaskState, action: &TaskAction) -> Result<TaskState, Tra
         (Backlog | Running | Review, TaskAction::Cancel) => Ok(Cancelled),
         (Review, TaskAction::Merge) => Ok(Done),
         (Failed | Cancelled, TaskAction::Retry) => Ok(Backlog),
-        _ => Err(TransitionError { from, action: action.name() }),
+        _ => Err(TransitionError {
+            from,
+            action: action.name(),
+        }),
     }
 }
 
 /// Apply `action` to `task`: sets state and updated_at = now. Complete sets result/cost_usd
 /// and clears error; Fail sets error; Start and Retry clear error; others leave fields.
 /// On error, `task` is unchanged.
-pub fn apply(task: &mut Task, action: TaskAction, now: DateTime<Utc>) -> Result<(), TransitionError> {
+pub fn apply(
+    task: &mut Task,
+    action: TaskAction,
+    now: DateTime<Utc>,
+) -> Result<(), TransitionError> {
     let next = next_state(task.state, &action)?;
     task.state = next;
     task.updated_at = now;

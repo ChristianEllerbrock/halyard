@@ -74,7 +74,11 @@ impl StreamParser for AgyParser {
         }
         let v: Value = match serde_json::from_str(line) {
             Ok(v) => v,
-            Err(e) => return vec![AgentEventKind::Error { message: format!("invalid JSON: {e}") }],
+            Err(e) => {
+                return vec![AgentEventKind::Error {
+                    message: format!("invalid JSON: {e}"),
+                }];
+            }
         };
         let name = v.get("event").and_then(Value::as_str).unwrap_or("");
         let body = v.get(name).unwrap_or(&Value::Null);
@@ -82,7 +86,10 @@ impl StreamParser for AgyParser {
         match name {
             "init" => {
                 if let Some(session_id) = str_of(&v, "conversation_id") {
-                    out.push(AgentEventKind::SessionStarted { session_id, model: None });
+                    out.push(AgentEventKind::SessionStarted {
+                        session_id,
+                        model: None,
+                    });
                 }
             }
             "step_update" => {

@@ -17,7 +17,11 @@ impl ClaudeAdapter {
         let mut args: Vec<String> = Vec::new();
         if headless {
             args.extend(["-p".into(), req.prompt.clone()]);
-            args.extend(["--output-format".into(), "stream-json".into(), "--verbose".into()]);
+            args.extend([
+                "--output-format".into(),
+                "stream-json".into(),
+                "--verbose".into(),
+            ]);
         }
         if self.spec.auto_approve {
             args.extend(["--permission-mode".into(), "bypassPermissions".into()]);
@@ -88,14 +92,21 @@ impl StreamParser for ClaudeParser {
         }
         let v: Value = match serde_json::from_str(line) {
             Ok(v) => v,
-            Err(e) => return vec![AgentEventKind::Error { message: format!("invalid JSON: {e}") }],
+            Err(e) => {
+                return vec![AgentEventKind::Error {
+                    message: format!("invalid JSON: {e}"),
+                }];
+            }
         };
         let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
         let mut out = Vec::new();
         match ty {
             "system" if v.get("subtype").and_then(Value::as_str) == Some("init") => {
                 if let Some(session_id) = str_of(&v, "session_id") {
-                    out.push(AgentEventKind::SessionStarted { session_id, model: str_of(&v, "model") });
+                    out.push(AgentEventKind::SessionStarted {
+                        session_id,
+                        model: str_of(&v, "model"),
+                    });
                 }
             }
             "assistant" => {
@@ -131,7 +142,10 @@ impl StreamParser for ClaudeParser {
                             id: str_of(item, "tool_use_id").unwrap_or_default(),
                             name: None,
                             output: content_to_string(item.get("content")),
-                            is_error: item.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+                            is_error: item
+                                .get("is_error")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
                         });
                     }
                 }
@@ -139,7 +153,8 @@ impl StreamParser for ClaudeParser {
             "result" => {
                 let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                 out.push(AgentEventKind::Result {
-                    success: v.get("subtype").and_then(Value::as_str) == Some("success") && !is_error,
+                    success: v.get("subtype").and_then(Value::as_str) == Some("success")
+                        && !is_error,
                     text: str_of(&v, "result"),
                     cost_usd: v.get("total_cost_usd").and_then(Value::as_f64),
                     input_tokens: v.pointer("/usage/input_tokens").and_then(Value::as_u64),

@@ -1,6 +1,6 @@
 //! Fixture-driven tests: recorded real CLI output must normalize to the expected events.
 
-use orch_agents::{adapter_for, AgentAdapter, RunRequest};
+use orch_agents::{AgentAdapter, RunRequest, adapter_for};
 use orch_core::model::{AgentEventKind as K, AgentKind, AgentMode, AgentSpec};
 use std::path::PathBuf;
 
@@ -17,7 +17,9 @@ fn spec(kind: AgentKind, cmd: &str) -> AgentSpec {
 }
 
 fn parse_fixture(adapter: &dyn AgentAdapter, file: &str) -> Vec<K> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(file);
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(file);
     let text = std::fs::read_to_string(path).unwrap();
     let mut p = adapter.new_parser();
     text.lines().flat_map(|l| p.parse_line(l)).collect()
@@ -47,8 +49,26 @@ fn final_result(events: &[K]) -> (bool, Option<String>) {
 }
 
 fn tool_ids_match(events: &[K]) {
-    let starts: Vec<_> = events.iter().filter_map(|e| if let K::ToolStart { id, .. } = e { Some(id) } else { None }).collect();
-    let ends: Vec<_> = events.iter().filter_map(|e| if let K::ToolEnd { id, .. } = e { Some(id) } else { None }).collect();
+    let starts: Vec<_> = events
+        .iter()
+        .filter_map(|e| {
+            if let K::ToolStart { id, .. } = e {
+                Some(id)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let ends: Vec<_> = events
+        .iter()
+        .filter_map(|e| {
+            if let K::ToolEnd { id, .. } = e {
+                Some(id)
+            } else {
+                None
+            }
+        })
+        .collect();
     assert_eq!(starts.len(), 1, "one tool call in fixture");
     assert_eq!(starts, ends, "ToolEnd ids match ToolStart ids");
 }
@@ -57,7 +77,10 @@ fn tool_ids_match(events: &[K]) {
 fn claude_fixture() {
     let a = adapter_for(spec(AgentKind::Claude, "claude"));
     let ev = parse_fixture(a.as_ref(), "claude_basic.jsonl");
-    assert_eq!(summary(&ev), ["session", "tool_start", "tool_end", "text", "result"]);
+    assert_eq!(
+        summary(&ev),
+        ["session", "tool_start", "tool_end", "text", "result"]
+    );
     match &ev[0] {
         K::SessionStarted { session_id, model } => {
             assert_eq!(session_id, "51f60976-2ebe-4d0d-8442-178cfff80752");
@@ -73,7 +96,9 @@ fn claude_fixture() {
         e => panic!("{e:?}"),
     }
     match &ev[2] {
-        K::ToolEnd { output, is_error, .. } => {
+        K::ToolEnd {
+            output, is_error, ..
+        } => {
             assert!(!is_error);
             assert!(output.as_deref().unwrap().contains("File created"));
         }
@@ -96,11 +121,22 @@ fn grok_fixture() {
     assert!(s.contains(&"thinking"));
     assert_eq!(s.iter().filter(|x| **x == "text").count(), 2);
     tool_ids_match(&ev);
-    assert!(ev.iter().all(|e| !matches!(e, K::Thinking { delta: false, .. })), "grok thinking is delta-streamed");
-    match ev.iter().find(|e| matches!(e, K::ToolStart { .. })).unwrap() {
+    assert!(
+        ev.iter()
+            .all(|e| !matches!(e, K::Thinking { delta: false, .. })),
+        "grok thinking is delta-streamed"
+    );
+    match ev
+        .iter()
+        .find(|e| matches!(e, K::ToolStart { .. }))
+        .unwrap()
+    {
         K::ToolStart { name, input, .. } => {
             assert_eq!(name, "write");
-            assert!(input.is_object(), "arguments JSON string was parsed: {input}");
+            assert!(
+                input.is_object(),
+                "arguments JSON string was parsed: {input}"
+            );
         }
         _ => unreachable!(),
     }
@@ -113,9 +149,21 @@ fn grok_fixture() {
 fn agy_fixture() {
     let a = adapter_for(spec(AgentKind::Agy, "agy"));
     let ev = parse_fixture(a.as_ref(), "agy_basic.jsonl");
-    assert_eq!(summary(&ev), ["session", "tool_start", "tool_end", "text", "text", "result"]);
+    assert_eq!(
+        summary(&ev),
+        [
+            "session",
+            "tool_start",
+            "tool_end",
+            "text",
+            "text",
+            "result"
+        ]
+    );
     match &ev[0] {
-        K::SessionStarted { session_id, .. } => assert_eq!(session_id, "ecead8c9-8767-4b5c-a8ff-431749bd6de6"),
+        K::SessionStarted { session_id, .. } => {
+            assert_eq!(session_id, "ecead8c9-8767-4b5c-a8ff-431749bd6de6")
+        }
         e => panic!("{e:?}"),
     }
     tool_ids_match(&ev);
@@ -129,7 +177,10 @@ fn parsers_never_panic_on_garbage() {
         let mut p = a.new_parser();
         assert!(p.parse_line("").is_empty());
         assert!(p.parse_line("   ").is_empty());
-        assert!(matches!(p.parse_line("{not json").as_slice(), [K::Error { .. }]));
+        assert!(matches!(
+            p.parse_line("{not json").as_slice(),
+            [K::Error { .. }]
+        ));
         assert!(p.parse_line(r#"{"type":"something_new"}"#).is_empty());
         assert!(p.parse_line(r#"{"event":"something_new"}"#).is_empty());
         // wrong shapes for known types must not panic
@@ -174,7 +225,11 @@ fn claude_commands() {
     assert!(has_pair(&c.args, "--permission-mode", "bypassPermissions"));
     assert!(has_pair(&c.args, "--resume", "S1"));
     assert!(has_pair(&c.args, "--mcp-config", "/tmp/mcp.json"));
-    assert!(has_pair(&c.args, "--append-system-prompt", "You orchestrate."));
+    assert!(has_pair(
+        &c.args,
+        "--append-system-prompt",
+        "You orchestrate."
+    ));
     assert!(has_pair(&c.args, "--model", "m1"));
     let i = a.interactive_command(&req());
     assert!(!i.args.contains(&"-p".into()) && !i.args.contains(&"--output-format".into()));
@@ -202,7 +257,10 @@ fn agy_commands() {
     let p_idx = c.args.iter().position(|x| x == "-p").unwrap();
     assert_eq!(c.args[p_idx + 1], "You orchestrate.\n\ndo X");
     let i = a.interactive_command(&req());
-    assert!(has_pair(&i.args, "-i", "You orchestrate.\n\ndo X") || i.args.iter().any(|x| x.ends_with("do X")));
+    assert!(
+        has_pair(&i.args, "-i", "You orchestrate.\n\ndo X")
+            || i.args.iter().any(|x| x.ends_with("do X"))
+    );
 }
 
 #[test]
@@ -214,7 +272,10 @@ fn no_auto_approve_omits_flags() {
     ] {
         let mut s = spec(kind, "x");
         s.auto_approve = false;
-        let c = adapter_for(s).headless_command(&RunRequest { prompt: "p".into(), ..Default::default() });
+        let c = adapter_for(s).headless_command(&RunRequest {
+            prompt: "p".into(),
+            ..Default::default()
+        });
         assert!(!c.args.iter().any(|a| a == flag), "{kind:?}");
     }
 }

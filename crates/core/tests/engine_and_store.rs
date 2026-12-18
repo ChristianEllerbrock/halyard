@@ -3,7 +3,7 @@
 use chrono::{TimeZone, Utc};
 use orch_core::model::*;
 use orch_core::store::{Store, StoreError};
-use orch_core::task_engine::{apply, next_state, TaskAction};
+use orch_core::task_engine::{TaskAction, apply, next_state};
 use std::path::PathBuf;
 
 fn project() -> Project {
@@ -47,7 +47,14 @@ fn legal_transitions() {
     let ok = [
         (Backlog, Start, Running),
         (Review, Start, Running),
-        (Running, Complete { result: None, cost_usd: None }, Review),
+        (
+            Running,
+            Complete {
+                result: None,
+                cost_usd: None,
+            },
+            Review,
+        ),
         (Running, Fail { error: "x".into() }, Failed),
         (Backlog, Cancel, Cancelled),
         (Running, Cancel, Cancelled),
@@ -68,7 +75,10 @@ fn illegal_transitions_are_rejected() {
     let all_states = [Backlog, Running, Review, Done, Failed, Cancelled];
     let actions = [
         Start,
-        Complete { result: None, cost_usd: None },
+        Complete {
+            result: None,
+            cost_usd: None,
+        },
         Fail { error: "e".into() },
         Cancel,
         Merge,
@@ -102,7 +112,14 @@ fn apply_updates_fields_and_is_atomic_on_error() {
     assert_eq!(t.state, TaskState::Running);
     assert_eq!(t.updated_at, t0);
 
-    apply(&mut t, TaskAction::Fail { error: "boom".into() }, t0).unwrap();
+    apply(
+        &mut t,
+        TaskAction::Fail {
+            error: "boom".into(),
+        },
+        t0,
+    )
+    .unwrap();
     assert_eq!(t.error.as_deref(), Some("boom"));
 
     apply(&mut t, TaskAction::Retry, t0).unwrap();
@@ -110,7 +127,10 @@ fn apply_updates_fields_and_is_atomic_on_error() {
     apply(&mut t, TaskAction::Start, t0).unwrap();
     apply(
         &mut t,
-        TaskAction::Complete { result: Some("ok".into()), cost_usd: Some(0.5) },
+        TaskAction::Complete {
+            result: Some("ok".into()),
+            cost_usd: Some(0.5),
+        },
         t0,
     )
     .unwrap();
@@ -188,16 +208,38 @@ fn events_append_list_and_seq() {
     s.insert_task(&t).unwrap();
     assert_eq!(s.last_seq(t.id).unwrap(), None);
     let kinds = [
-        AgentEventKind::Text { text: "a".into(), delta: false },
-        AgentEventKind::ToolStart { id: "1".into(), name: "Write".into(), input: serde_json::json!({"p": 1}) },
-        AgentEventKind::Result { success: true, text: Some("x".into()), cost_usd: Some(0.1), input_tokens: Some(3), output_tokens: None },
+        AgentEventKind::Text {
+            text: "a".into(),
+            delta: false,
+        },
+        AgentEventKind::ToolStart {
+            id: "1".into(),
+            name: "Write".into(),
+            input: serde_json::json!({"p": 1}),
+        },
+        AgentEventKind::Result {
+            success: true,
+            text: Some("x".into()),
+            cost_usd: Some(0.1),
+            input_tokens: Some(3),
+            output_tokens: None,
+        },
     ];
     for (i, k) in kinds.iter().enumerate() {
-        s.append_event(&AgentEvent { task_id: t.id, seq: i as u64, at: Utc::now(), kind: k.clone() }).unwrap();
+        s.append_event(&AgentEvent {
+            task_id: t.id,
+            seq: i as u64,
+            at: Utc::now(),
+            kind: k.clone(),
+        })
+        .unwrap();
     }
     assert_eq!(s.last_seq(t.id).unwrap(), Some(2));
     let all = s.list_events(t.id, None).unwrap();
-    assert_eq!(all.iter().map(|e| e.kind.clone()).collect::<Vec<_>>(), kinds.to_vec());
+    assert_eq!(
+        all.iter().map(|e| e.kind.clone()).collect::<Vec<_>>(),
+        kinds.to_vec()
+    );
     let after = s.list_events(t.id, Some(0)).unwrap();
     assert_eq!(after.len(), 2);
     assert_eq!(after[0].seq, 1);
@@ -212,7 +254,15 @@ fn delete_project_cascades() {
     s.upsert_project(&p).unwrap();
     let t = task(&p);
     s.insert_task(&t).unwrap();
-    s.append_event(&AgentEvent { task_id: t.id, seq: 0, at: Utc::now(), kind: AgentEventKind::Error { message: "e".into() } }).unwrap();
+    s.append_event(&AgentEvent {
+        task_id: t.id,
+        seq: 0,
+        at: Utc::now(),
+        kind: AgentEventKind::Error {
+            message: "e".into(),
+        },
+    })
+    .unwrap();
     s.delete_project(p.id).unwrap();
     assert_eq!(s.get_task(t.id).unwrap(), None);
     assert!(s.list_events(t.id, None).unwrap().is_empty());

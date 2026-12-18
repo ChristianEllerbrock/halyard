@@ -16,8 +16,17 @@ impl Drop for TempRepo {
 }
 
 fn sh(dir: &Path, args: &[&str]) {
-    let ok = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
-    assert!(ok.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&ok.stderr));
+    let ok = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
 }
 
 /// Fresh repo on branch `main` with one commit containing a.txt.
@@ -99,8 +108,14 @@ fn worktree_lifecycle_commit_diff_merge() {
         MergeOutcome::Merged { commit } => assert_eq!(commit, repo.head_commit().unwrap()),
         other => panic!("{other:?}"),
     }
-    assert_eq!(fs::read_to_string(repo.root().join("a.txt")).unwrap(), "one\ntwo\n");
-    assert_eq!(repo.merge("orch/t1", "again").unwrap(), MergeOutcome::UpToDate);
+    assert_eq!(
+        fs::read_to_string(repo.root().join("a.txt")).unwrap(),
+        "one\ntwo\n"
+    );
+    assert_eq!(
+        repo.merge("orch/t1", "again").unwrap(),
+        MergeOutcome::UpToDate
+    );
 
     repo.remove_worktree(&wt, false).unwrap();
     assert!(!wt.exists());
@@ -121,10 +136,18 @@ fn merge_conflict_is_reported_and_aborted() {
     repo.commit_all(repo.root(), "main change").unwrap();
 
     let out = repo.merge("orch/c", "m").unwrap();
-    assert_eq!(out, MergeOutcome::Conflict { files: vec!["a.txt".into()] });
+    assert_eq!(
+        out,
+        MergeOutcome::Conflict {
+            files: vec!["a.txt".into()]
+        }
+    );
     // merge was aborted: tree is clean and content is main's
     assert!(repo.status(repo.root()).unwrap().is_empty());
-    assert_eq!(fs::read_to_string(repo.root().join("a.txt")).unwrap(), "main\n");
+    assert_eq!(
+        fs::read_to_string(repo.root().join("a.txt")).unwrap(),
+        "main\n"
+    );
 }
 
 #[test]
@@ -152,4 +175,17 @@ fn command_errors_carry_stderr() {
         Err(GitError::Command { stderr, .. }) => assert!(stderr.contains("not found")),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn ensure_excluded_is_idempotent_and_hides_files() {
+    let (_t, repo) = temp_repo();
+    fs::create_dir_all(repo.root().join(".orchestrator/x")).unwrap();
+    fs::write(repo.root().join(".orchestrator/x/f"), "1").unwrap();
+    assert!(!repo.status(repo.root()).unwrap().is_empty());
+    repo.ensure_excluded(".orchestrator/").unwrap();
+    repo.ensure_excluded(".orchestrator/").unwrap();
+    assert!(repo.status(repo.root()).unwrap().is_empty());
+    let ex = fs::read_to_string(repo.root().join(".git/info/exclude")).unwrap();
+    assert_eq!(ex.lines().filter(|l| *l == ".orchestrator/").count(), 1);
 }

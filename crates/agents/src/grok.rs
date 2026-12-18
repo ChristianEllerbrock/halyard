@@ -82,7 +82,11 @@ impl StreamParser for GrokParser {
         }
         let v: Value = match serde_json::from_str(line) {
             Ok(v) => v,
-            Err(e) => return vec![AgentEventKind::Error { message: format!("invalid JSON: {e}") }],
+            Err(e) => {
+                return vec![AgentEventKind::Error {
+                    message: format!("invalid JSON: {e}"),
+                }];
+            }
         };
         let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
         let sub = v.get("subtype").and_then(Value::as_str).unwrap_or("");
@@ -90,11 +94,16 @@ impl StreamParser for GrokParser {
         match (ty, sub) {
             ("system", "init") => {
                 if let Some(session_id) = str_of(&v, "session_id") {
-                    out.push(AgentEventKind::SessionStarted { session_id, model: str_of(&v, "model") });
+                    out.push(AgentEventKind::SessionStarted {
+                        session_id,
+                        model: str_of(&v, "model"),
+                    });
                 }
             }
             ("user", _) => {
-                out.push(AgentEventKind::UserMessage { text: text_items(&v).join("\n") });
+                out.push(AgentEventKind::UserMessage {
+                    text: text_items(&v).join("\n"),
+                });
             }
             ("thinking", "delta") => {
                 if let Some(text) = str_of(&v, "text") {

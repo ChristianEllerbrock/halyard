@@ -7,7 +7,9 @@ use uuid::Uuid;
 
 macro_rules! id_type {
     ($name:ident) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[derive(
+            Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+        )]
         #[serde(transparent)]
         pub struct $name(pub Uuid);
 
@@ -160,17 +162,37 @@ pub struct Task {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEventKind {
     /// The CLI reported its session id (and model, if known).
-    SessionStarted { session_id: String, model: Option<String> },
+    SessionStarted {
+        session_id: String,
+        model: Option<String>,
+    },
     /// A user prompt (echoed by the CLI, or sent by us as a follow-up).
-    UserMessage { text: String },
+    UserMessage {
+        text: String,
+    },
     /// Assistant text. `delta == true` means append to the previous text event of the same turn.
-    Text { text: String, delta: bool },
+    Text {
+        text: String,
+        delta: bool,
+    },
     /// Reasoning text; same delta semantics as `Text`.
-    Thinking { text: String, delta: bool },
+    Thinking {
+        text: String,
+        delta: bool,
+    },
     /// A tool call started. `input` is the tool's arguments as JSON.
-    ToolStart { id: String, name: String, input: serde_json::Value },
+    ToolStart {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+    },
     /// A tool call finished. `id` matches the `ToolStart`.
-    ToolEnd { id: String, name: Option<String>, output: Option<String>, is_error: bool },
+    ToolEnd {
+        id: String,
+        name: Option<String>,
+        output: Option<String>,
+        is_error: bool,
+    },
     /// The run finished. `text` is the final answer.
     Result {
         success: bool,
@@ -179,7 +201,9 @@ pub enum AgentEventKind {
         input_tokens: Option<u64>,
         output_tokens: Option<u64>,
     },
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
