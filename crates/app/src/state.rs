@@ -16,7 +16,7 @@ use orch_mcp::{McpServer, MergeApprover};
 use orch_pty::SpawnOptions;
 use orch_runtime::{Runtime, default_db_path};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
@@ -30,6 +30,28 @@ pub enum ModelEvent {
     SelectionChanged,
     /// The orchestrator asked to merge this task; the user must approve or decline.
     MergeRequested(TaskId),
+    /// Show something in a center tab (the workspace opens it, or selects it if open).
+    Open(OpenTarget),
+}
+
+/// What a center tab shows. Equal targets share one tab.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum OpenTarget {
+    /// A project file, read-only with syntax highlighting. `path` is relative to the root.
+    File { project: ProjectId, path: String },
+    /// Uncommitted changes against HEAD (staged, unstaged and untracked): one file or all.
+    WorkingDiff {
+        project: ProjectId,
+        path: Option<String>,
+    },
+    /// What one commit changed. `title` is shown on the tab (e.g. short id + subject).
+    CommitDiff {
+        project: ProjectId,
+        commit: String,
+        title: String,
+    },
+    /// A task's changes: its branch while in review, the merge once merged.
+    TaskDiff { task: TaskId },
 }
 
 /// A request from the MCP server's approver, answered on the GPUI side.
@@ -249,8 +271,10 @@ impl AppModel {
         }
     }
 
+    /// Select a task (or none). Selecting the selected task again still emits
+    /// `SelectionChanged`, so a closed thread tab can be reopened by clicking it.
     pub fn select_task(&mut self, id: Option<TaskId>, cx: &mut Context<Self>) {
-        if self.selected_task != id {
+        if self.selected_task != id || id.is_some() {
             if let Some(t) = id.and_then(|id| self.tasks.get(&id)) {
                 self.selected_project = Some(t.project_id);
             }
@@ -258,6 +282,16 @@ impl AppModel {
             cx.emit(ModelEvent::SelectionChanged);
             cx.notify();
         }
+    }
+
+    /// Ask the workspace to show `target` in a center tab.
+    pub fn open(&mut self, target: OpenTarget, cx: &mut Context<Self>) {
+        cx.emit(ModelEvent::Open(target));
+    }
+
+    /// The root directory of a project.
+    pub fn project_root(&self, id: ProjectId) -> Option<PathBuf> {
+        self.project(id).map(|p| p.root.clone())
     }
 
     // ----- actions (errors are returned for the caller to show) -----

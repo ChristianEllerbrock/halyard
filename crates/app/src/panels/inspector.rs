@@ -1,6 +1,6 @@
 //! Right dock panel: details and actions for the selected task.
 
-use crate::state::{AppModel, ModelEvent};
+use crate::state::{AppModel, ModelEvent, OpenTarget};
 use chrono::{DateTime, Utc};
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
@@ -366,6 +366,14 @@ impl Render for InspectorPanel {
                     cx.notify();
                 },
             )));
+        }
+        if can_diff {
+            actions = actions.child(Button::new("act-open-diff").label("Open diff").on_click(
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.model
+                        .update(cx, |m, cx| m.open(OpenTarget::TaskDiff { task: id }, cx));
+                }),
+            ));
         }
         if can_cancel || can_retry || can_merge || can_diff {
             col = col.child(actions);

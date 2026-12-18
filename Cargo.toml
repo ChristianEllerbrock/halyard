@@ -8,7 +8,21 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-gpui-kit = "1.0.0"
+# Syntax highlighting: each grammar adds to the binary, so only common languages.
+gpui-kit = { version = "1.0.0", features = [
+    "tree-sitter-rust",
+    "tree-sitter-typescript",
+    "tree-sitter-tsx",
+    "tree-sitter-javascript",
+    "tree-sitter-html",
+    "tree-sitter-css",
+    "tree-sitter-markdown",
+    "tree-sitter-toml",
+    "tree-sitter-yaml",
+    "tree-sitter-bash",
+    "tree-sitter-python",
+    "tree-sitter-go",
+] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

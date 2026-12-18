@@ -1,12 +1,20 @@
 //! Dock panels.
 
 mod board;
+mod code;
+mod diff;
+mod files;
+mod git;
 mod inspector;
 mod projects;
 mod terminal;
 mod thread;
 
 pub use board::BoardPanel;
+pub use code::CodePanel;
+pub use diff::DiffPanel;
+pub use files::FilesPanel;
+pub use git::GitPanel;
 pub use inspector::InspectorPanel;
 pub use projects::ProjectsPanel;
 pub use terminal::TerminalPanel;

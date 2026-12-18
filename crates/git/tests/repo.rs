@@ -189,3 +189,22 @@ fn ensure_excluded_is_idempotent_and_hides_files() {
     let ex = fs::read_to_string(repo.root().join(".git/info/exclude")).unwrap();
     assert_eq!(ex.lines().filter(|l| *l == ".orchestrator/").count(), 1);
 }
+
+#[test]
+fn list_files_skips_ignored_and_deleted() {
+    let (_t, repo) = temp_repo();
+    let root = repo.root().to_path_buf();
+    fs::create_dir_all(root.join("src/sub")).unwrap();
+    fs::write(root.join("src/sub/new.rs"), "x").unwrap();
+    fs::write(root.join(".gitignore"), "target/\n").unwrap();
+    fs::create_dir_all(root.join("target")).unwrap();
+    fs::write(root.join("target/junk"), "x").unwrap();
+    sh(&root, &["add", "."]);
+    sh(&root, &["commit", "-qm", "more"]);
+    fs::write(root.join("untracked.md"), "x").unwrap();
+    fs::remove_file(root.join("a.txt")).unwrap();
+    assert_eq!(
+        repo.list_files().unwrap(),
+        vec![".gitignore", "src/sub/new.rs", "untracked.md"]
+    );
+}

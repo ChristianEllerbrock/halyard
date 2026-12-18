@@ -1,9 +1,12 @@
 //! The main window: toolbar on top, then a dock area with projects (left), board and task
 //! threads (center), inspector (right) and terminals (bottom). See docs/ui-design.md.
 
-use crate::panels::{BoardPanel, InspectorPanel, ProjectsPanel, TerminalPanel, ThreadPanel};
-use crate::state::{AppModel, Lane, ModelEvent};
-use gpui_kit::base::dock::{DockArea, DockLayout, DockPlacement};
+use crate::panels::{
+    BoardPanel, CodePanel, DiffPanel, FilesPanel, GitPanel, InspectorPanel, ProjectsPanel,
+    TerminalPanel, ThreadPanel,
+};
+use crate::state::{AppModel, Lane, ModelEvent, OpenTarget};
+use gpui_kit::base::dock::{DockArea, DockLayout, DockPlacement, PanelId, PanelView};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{DockSkin, panel_handle};
@@ -13,11 +16,14 @@ use gpui_kit::gpui::{
 };
 use orch_core::model::{ProjectId, TaskId};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub struct Workspace {
     model: Entity<AppModel>,
     dock: Entity<DockArea>,
-    threads: HashMap<TaskId, Entity<ThreadPanel>>,
+    /// Center tabs by what they show; a closed tab is noticed and opened anew.
+    threads: HashMap<TaskId, PanelId>,
+    tabs: HashMap<OpenTarget, PanelId>,
     orchestrator_terms: HashMap<ProjectId, Entity<TerminalPanel>>,
     error: Option<String>,
 }
@@ -29,6 +35,8 @@ impl Workspace {
             DockArea::new("orchestrator", Some(1), window, cx).with_renderer(DockSkin::new(cx))
         });
         let projects = cx.new(ProjectsPanel::new);
+        let files = cx.new(|cx| FilesPanel::new(window, cx));
+        let git = cx.new(|cx| GitPanel::new(window, cx));
         let board = cx.new(BoardPanel::new);
         let inspector = cx.new(InspectorPanel::new);
         let shell = cx.new(|cx| TerminalPanel::shell("Shell", shell_cwd(), cx));
@@ -41,7 +49,10 @@ impl Workspace {
             );
             area.set_dock(
                 DockPlacement::Left,
-                DockLayout::tabs().panel_view(panel_handle(projects), cx),
+                DockLayout::tabs()
+                    .panel_view(panel_handle(projects), cx)
+                    .panel_view(panel_handle(files), cx)
+                    .panel_view(panel_handle(git), cx),
                 window,
                 cx,
             );
@@ -72,6 +83,7 @@ impl Workspace {
                             this.open_thread(task, window, cx);
                         }
                     }
+                    ModelEvent::Open(target) => this.open_target(target.clone(), window, cx),
                     ModelEvent::Agent(_) => return,
                     _ => {}
                 }
@@ -84,21 +96,70 @@ impl Workspace {
             model,
             dock,
             threads: HashMap::new(),
+            tabs: HashMap::new(),
             orchestrator_terms: HashMap::new(),
             error: None,
         }
     }
 
-    /// Open (once) a thread tab for `task` in the center area.
+    /// Show the thread tab of `task`, opening it if it is not open.
     fn open_thread(&mut self, task: TaskId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.threads.contains_key(&task) {
+        if let Some(id) = self.threads.get(&task).copied()
+            && self.select_tab(id, window, cx)
+        {
             return;
         }
-        let panel = cx.new(|cx| ThreadPanel::new(task, window, cx));
-        self.threads.insert(task, panel.clone());
+        let panel = panel_handle(cx.new(|cx| ThreadPanel::new(task, window, cx)));
+        let id = self.add_center(panel, window, cx);
+        self.threads.insert(task, id);
+    }
+
+    /// Show `target` in a center tab, opening it if it is not open.
+    fn open_target(&mut self, target: OpenTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.tabs.get(&target).copied()
+            && self.select_tab(id, window, cx)
+        {
+            return;
+        }
+        let panel = match &target {
+            OpenTarget::File { project, path } => {
+                let Some(root) = self.model.read(cx).project_root(*project) else {
+                    return;
+                };
+                let path = path.clone();
+                panel_handle(cx.new(|cx| CodePanel::new(root, path, window, cx)))
+            }
+            _ => {
+                let t = target.clone();
+                panel_handle(cx.new(|cx| DiffPanel::new(t, window, cx)))
+            }
+        };
+        let id = self.add_center(panel, window, cx);
+        self.tabs.insert(target, id);
+    }
+
+    /// Select a tab if the dock still holds it (the user may have closed it).
+    fn select_tab(&mut self, id: PanelId, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.dock.update(cx, |area, cx| {
-            area.add_panel_view(panel_handle(panel), DockPlacement::Center, None, window, cx);
+            if area.panel(id).is_none() {
+                return false;
+            }
+            area.select_panel(id, window, cx);
+            true
+        })
+    }
+
+    fn add_center(
+        &mut self,
+        panel: Arc<dyn PanelView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PanelId {
+        let id = panel.panel_id(cx);
+        self.dock.update(cx, |area, cx| {
+            area.add_panel_view(panel, DockPlacement::Center, None, window, cx);
         });
+        id
     }
 
     /// Start the selected project's orchestrator in a bottom terminal tab.

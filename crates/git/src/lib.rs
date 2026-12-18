@@ -143,6 +143,23 @@ impl Repo {
         Ok(())
     }
 
+    /// The work tree's files as git sees them: tracked plus untracked, minus ignored ones and
+    /// tracked files deleted from disk. Relative paths with `/`, sorted, no duplicates.
+    pub fn list_files(&self) -> Result<Vec<String>> {
+        let out = git(
+            &self.root,
+            &["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+        )?;
+        let mut files: Vec<String> = out
+            .split('\0')
+            .filter(|f| !f.is_empty() && self.root.join(f).exists())
+            .map(str::to_string)
+            .collect();
+        files.sort();
+        files.dedup();
+        Ok(files)
+    }
+
     pub fn status(&self, dir: &Path) -> Result<Vec<FileStatus>> {
         let out = git(dir, &["status", "--porcelain=v1", "-z"])?;
         let mut res = Vec::new();
