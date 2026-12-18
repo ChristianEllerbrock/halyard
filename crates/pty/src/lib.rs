@@ -310,7 +310,7 @@ impl TerminalSession {
         let cursor_row = cp.line.0 + offset;
         let cursor =
             (cursor_visible && cursor_row >= 0 && (cursor_row as usize) < size.rows as usize)
-                .then(|| (cursor_row as usize, cp.column.0));
+                .then_some((cursor_row as usize, cp.column.0));
         Snapshot {
             size,
             rows,
