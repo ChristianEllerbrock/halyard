@@ -14,6 +14,7 @@ pub use workspace::Workspace;
 pub fn run(open: Option<std::path::PathBuf>) {
     gpui_kit::application().run(|cx: &mut App| {
         gpui_kit::init(cx);
+        panels::init_terminal(cx);
         let model = match state::AppModel::init(cx) {
             Ok(m) => m,
             Err(e) => {

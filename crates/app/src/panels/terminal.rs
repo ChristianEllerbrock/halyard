@@ -14,6 +14,22 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Key context of a focused terminal. Bindings here outrank the app's global
+/// ones (Tab moves focus, Ctrl-C copies on Linux/Windows), so these keys reach
+/// the program in the terminal, as in Zed.
+const CONTEXT: &str = "Terminal";
+
+gpui_kit::gpui::actions!(terminal, [SendTab, SendBackTab, SendInterrupt]);
+
+pub fn init(cx: &mut App) {
+    use gpui_kit::gpui::KeyBinding;
+    cx.bind_keys([
+        KeyBinding::new("tab", SendTab, Some(CONTEXT)),
+        KeyBinding::new("shift-tab", SendBackTab, Some(CONTEXT)),
+        KeyBinding::new("ctrl-c", SendInterrupt, Some(CONTEXT)),
+    ]);
+}
+
 const FONT_SIZE: f32 = 13.;
 const LINE_HEIGHT: f32 = 18.;
 const PADDING: f32 = 6.;
@@ -146,6 +162,12 @@ impl TerminalPanel {
         let cols = (w / f32::from(cell_width)).floor().max(10.) as u16;
         let rows = (h / LINE_HEIGHT).floor().max(3.) as u16;
         s.resize(Size { cols, rows });
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        if let Some(s) = &self.session {
+            s.write(bytes.to_vec());
+        }
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -392,7 +414,11 @@ impl Render for TerminalPanel {
 
         div()
             .id("terminal")
+            .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &SendTab, _, _| this.send(b"\t")))
+            .on_action(cx.listener(|this, _: &SendBackTab, _, _| this.send(b"\x1b[Z")))
+            .on_action(cx.listener(|this, _: &SendInterrupt, _, _| this.send(&[3])))
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_down(
                 gpui_kit::gpui::MouseButton::Left,

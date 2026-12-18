@@ -419,12 +419,10 @@ impl Render for InspectorPanel {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(format!("{files} files, +{added} −{removed}")),
-                        )
+                        .child(div().text_xs().text_color(muted).child(format!(
+                            "{files} {}, +{added} −{removed}",
+                            if files == 1 { "file" } else { "files" }
+                        )))
                         .child(lines)
                 }
             });

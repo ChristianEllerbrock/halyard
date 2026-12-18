@@ -10,4 +10,5 @@ pub use board::BoardPanel;
 pub use inspector::InspectorPanel;
 pub use projects::ProjectsPanel;
 pub use terminal::TerminalPanel;
+pub use terminal::init as init_terminal;
 pub use thread::ThreadPanel;
