@@ -13,6 +13,13 @@ Usage:
                                    run an orchestration headless from the terminal";
 
 fn main() -> ExitCode {
+    // Agents we start (also inside terminal panes, which inherit our environment) must not
+    // believe they run nested inside another Claude Code session.
+    // SAFETY: called first thing in main, before any other thread exists.
+    unsafe {
+        std::env::remove_var("CLAUDECODE");
+        std::env::remove_var("CLAUDE_CODE_ENTRYPOINT");
+    }
     let command = match cli::parse(std::env::args().skip(1)) {
         Ok(c) => c,
         Err(e) => {
