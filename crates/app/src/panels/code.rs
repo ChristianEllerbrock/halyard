@@ -3,33 +3,126 @@
 use crate::state::AppModel;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
+use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, ParentElement as _,
-    Render, SharedString, Styled as _, Window, div,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Task, Window, div, px,
 };
 use std::path::PathBuf;
+
+const MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 pub struct CodePanel {
     #[allow(dead_code)]
     model: Entity<AppModel>,
-    #[allow(dead_code)]
     root: PathBuf,
     /// Relative to `root`, with `/` separators.
     path: String,
+    editor: Entity<EditorState>,
+    /// Shown instead of the editor (too large, binary, unreadable).
+    message: Option<String>,
+    load_task: Option<Task<()>>,
     focus_handle: FocusHandle,
+}
+
+enum Loaded {
+    Text(String),
+    Message(String),
+}
+
+fn read_file(full: &std::path::Path) -> Loaded {
+    use std::io::Read as _;
+    let meta = match std::fs::metadata(full) {
+        Ok(m) => m,
+        Err(e) => return Loaded::Message(format!("Cannot read file: {e}")),
+    };
+    if meta.len() > MAX_BYTES {
+        let mb = meta.len() as f64 / (1024.0 * 1024.0);
+        return Loaded::Message(format!("File too large to show ({mb:.1} MB)"));
+    }
+    let mut bytes = Vec::new();
+    if let Err(e) = std::fs::File::open(full).and_then(|mut f| f.read_to_end(&mut bytes)) {
+        return Loaded::Message(format!("Cannot read file: {e}"));
+    }
+    if bytes.iter().take(8192).any(|b| *b == 0) {
+        return Loaded::Message("Binary file".into());
+    }
+    Loaded::Text(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The kit's language name for a path ("text" when unknown).
+pub fn language_for_path(path: &str) -> &'static str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    match name {
+        "Cargo.lock" => return "toml",
+        ".zshrc" | ".bashrc" | ".bash_profile" | ".zprofile" | ".profile" => return "bash",
+        _ => {}
+    }
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return "text";
+    };
+    match ext.to_ascii_lowercase().as_str() {
+        "rs" => "rust",
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "tsx",
+        "js" | "mjs" | "cjs" | "jsx" => "javascript",
+        "json" | "jsonc" => "json",
+        "html" | "htm" => "html",
+        "css" | "scss" => "css",
+        "md" | "markdown" => "markdown",
+        "toml" => "toml",
+        "yml" | "yaml" => "yaml",
+        "sh" | "bash" | "zsh" => "bash",
+        "py" => "python",
+        "go" => "go",
+        _ => "text",
+    }
 }
 
 impl CodePanel {
     /// Show `root/path`. The file is read in the background.
     pub fn new(root: PathBuf, path: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let _ = window;
-        Self {
+        let lang = language_for_path(&path);
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language(lang)
+                .line_number(true)
+                .searchable(true)
+        });
+        let mut this = Self {
             model: AppModel::global(cx),
             root,
             path,
+            editor,
+            message: None,
+            load_task: None,
             focus_handle: cx.focus_handle(),
-        }
+        };
+        this.reload(window, cx);
+        this
+    }
+
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let full = self.root.join(&self.path);
+        self.load_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { read_file(&full) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match loaded {
+                    Loaded::Text(text) => {
+                        this.message = None;
+                        this.editor
+                            .update(cx, |e, cx| e.set_value(text, window, cx));
+                    }
+                    Loaded::Message(m) => this.message = Some(m),
+                }
+                cx.notify();
+            });
+        }));
     }
 }
 
@@ -45,7 +138,8 @@ impl Panel for CodePanel {
     }
 
     fn tab_name(&self, _: &App) -> Option<SharedString> {
-        Some(self.path.clone().into())
+        let name = self.path.rsplit('/').next().unwrap_or(&self.path);
+        Some(name.to_string().into())
     }
 }
 
@@ -59,11 +153,84 @@ impl Focusable for CodePanel {
 
 impl Render for CodePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .h(px(28.))
+            .px_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .text_xs()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(theme.muted_foreground)
+                    .child(self.path.clone()),
+            )
+            .child(
+                Button::new("code-reload")
+                    .ghost()
+                    .label("Reload")
+                    .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
+            );
+        let body = match &self.message {
+            Some(m) => div()
+                .p_3()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(m.clone())
+                .into_any_element(),
+            None => div()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    Editor::new(&self.editor)
+                        .readonly(true)
+                        .bordered(false)
+                        .size_full(),
+                )
+                .into_any_element(),
+        };
         div()
             .size_full()
-            .p_3()
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .child("Not implemented yet.")
+            .flex()
+            .flex_col()
+            .bg(theme.background)
+            .child(header)
+            .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn languages() {
+        for (p, l) in [
+            ("src/main.rs", "rust"),
+            ("a/b.ts", "typescript"),
+            ("x.tsx", "tsx"),
+            ("x.mjs", "javascript"),
+            ("package.json", "json"),
+            ("index.html", "html"),
+            ("s.scss", "css"),
+            ("README.md", "markdown"),
+            ("Cargo.toml", "toml"),
+            ("Cargo.lock", "toml"),
+            ("ci.yml", "yaml"),
+            ("run.sh", "bash"),
+            ("home/.zshrc", "bash"),
+            ("x.py", "python"),
+            ("main.go", "go"),
+            ("Makefile", "text"),
+            ("a.unknown", "text"),
+            ("FOO.RS", "rust"),
+        ] {
+            assert_eq!(language_for_path(p), l, "{p}");
+        }
     }
 }

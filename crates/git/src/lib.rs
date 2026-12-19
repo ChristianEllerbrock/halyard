@@ -148,7 +148,13 @@ impl Repo {
     pub fn list_files(&self) -> Result<Vec<String>> {
         let out = git(
             &self.root,
-            &["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+            &[
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ],
         )?;
         let mut files: Vec<String> = out
             .split('\0')
