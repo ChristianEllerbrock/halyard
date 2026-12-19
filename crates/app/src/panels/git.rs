@@ -2,7 +2,6 @@
 
 use crate::format::relative_time;
 use crate::state::{AppModel, ModelEvent, OpenTarget};
-use chrono::{DateTime, Utc};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
