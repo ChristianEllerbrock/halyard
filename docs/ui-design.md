@@ -3,7 +3,7 @@
 These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (agent panel, git and parallel-agents docs) on 2026-12-18. Both are used only as inspiration: we copy no branding, assets or names.
 
 ## Layout (dock)
-- **Left: Project sidebar** (tabs Project, Files, Git), showing only the selected project. The Project tab has a project switcher (its menu lists all projects and "Add project…"), the fixed entries **Board** and **Graph**, then the project's tasks (status dot, agent, title).
+- **Left: Project sidebar** (tabs Project, Git), showing only the selected project. The Project tab has a project switcher (its menu lists all projects and "Add project…"), the fixed entries **Board** and **Graph**, then the project's tasks (status dot, agent, title).
 - **Center: tabs** of the selected project only: Board, Graph, task threads, diffs and files. Switching projects hides the other projects' tabs and brings back this project's. Board, Shell and the side panels have no close button; every other tab does.
 - **Right: Inspector** for the selected task: state, agent, branch, cost, changed files (diff stat), and actions (Merge, Send follow-up, Cancel, Retry). This follows orchestrator.inc's Summary tab.
 - **Bottom: Terminals.** One tab for the orchestrator CLI and one per interactive agent.
@@ -11,7 +11,7 @@ These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (ag
 - **Keyboard-first:** a command palette on cmd-k/cmd-shift-p. Every action is reachable from it.
 
 ## Visual conventions
-- **Selection highlight:** every selected or active row uses `format::selection_bg(theme)`, the theme's primary color at 25 % opacity. That covers sidebar entries (Board, Graph), tasks, files in the Files tree, Git navigator rows, the selected Graph row and files in the commit details. Do not use `theme.list_active`/`list_hover` or `theme.muted` for selection: they are too faint on the dark panels. A selected row shows no hover effect, so the hover color cannot hide the selection.
+- **Selection highlight:** every selected or active row uses `format::selection_bg(theme)`, the theme's primary color at 25 % opacity. That covers sidebar entries (Board, Graph), tasks, Git navigator rows, the selected Graph row and files in the commit details. Do not use `theme.list_active`/`list_hover` or `theme.muted` for selection: they are too faint on the dark panels. A selected row shows no hover effect, so the hover color cannot hide the selection.
 - **One highlight per sidebar, tied to the middle:** a sidebar or list row that opens a center tab is highlighted only while that tab is the one displayed (`AppModel::shows(&target)` / `center_view()`). Each center panel reports what it shows from its `set_active` and `on_removed` via `AppModel::report_view`. So with the Graph displayed, only "Graph" and the Git row that selected the Graph row are highlighted; a task lights up only while its thread is shown, a file only while it or its diff is shown. Rows inside the displayed view itself (the Graph's selected row) keep their own selection.
 
 ## Board
@@ -86,4 +86,4 @@ The tab layout is saved to `<data dir>/halyard/layout.json` (next to the databas
 
 - Each panel's `dump` records what it shows (task, file, diff target); `layout::register` has a builder per panel name that rebuilds it.
 - Orchestrator terminals are not saved (their process ends with the app). Tabs whose task or project is gone are dropped on restore.
-- A saved layout missing a fixed panel (Project, Files, Git, Inspector, Board, Shell) is ignored and the default layout is built.
+- A saved layout missing a fixed panel (Project, Git, Inspector, Board, Shell); a saved Files tab (dropped) is left out is ignored and the default layout is built.

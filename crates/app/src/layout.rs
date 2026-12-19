@@ -7,8 +7,8 @@
 //! pruned from the tree instead of becoming empty placeholders.
 
 use crate::panels::{
-    BoardPanel, CodePanel, DiffPanel, FilesPanel, GitPanel, HistoryPanel, InspectorPanel,
-    ProjectsPanel, TerminalPanel, ThreadPanel,
+    BoardPanel, CodePanel, DiffPanel, GitPanel, HistoryPanel, InspectorPanel, ProjectsPanel,
+    TerminalPanel, ThreadPanel,
 };
 use crate::state::{AppModel, OpenTarget};
 use gpui_kit::base::dock::{
@@ -91,7 +91,7 @@ fn info<T: DeserializeOwned>(state: &PanelState) -> Option<T> {
 }
 
 /// Panels that are always there, exactly once; a layout missing one is not used.
-const FIXED: [&str; 5] = ["projects", "files", "git", "inspector", "board"];
+const FIXED: [&str; 4] = ["projects", "git", "inspector", "board"];
 
 fn is_leaf(state: &PanelState) -> bool {
     matches!(state.info, PanelInfo::Panel(_))
@@ -102,7 +102,9 @@ pub fn restorable(state: &PanelState, model: &AppModel) -> bool {
     let has_project = |p: ProjectId| model.project(p).is_some();
     let has_task = |t: TaskId| model.task(t).is_some();
     match state.panel_name.as_str() {
-        "projects" | "files" | "git" | "inspector" | "board" => true,
+        "projects" | "git" | "inspector" | "board" => true,
+        // The Files tab was dropped; older layouts lose it.
+        "files" => false,
         "terminal" => info::<TerminalInfo>(state).is_some_and(|i| i.shell),
         "thread" => info::<ThreadInfo>(state).is_some_and(|i| has_task(i.task)),
         "history" => info::<ProjectInfo>(state).is_some_and(|i| has_project(i.project)),
@@ -269,9 +271,6 @@ pub fn register(cx: &mut App) {
     register_panel(cx, "projects", |_, _, cx| {
         panel_handle(cx.new(ProjectsPanel::new))
     });
-    register_panel(cx, "files", |_, window, cx| {
-        panel_handle(cx.new(|cx| FilesPanel::new(window, cx)))
-    });
     register_panel(cx, "git", |_, window, cx| {
         panel_handle(cx.new(|cx| GitPanel::new(window, cx)))
     });
@@ -433,6 +432,10 @@ mod tests {
             )),
         };
         let kept = prune_dock(&full, &|s| s.panel_name != "thread").unwrap();
+        // A layout saved with the dropped Files tab is still used, without it.
+        let no_files = prune_dock(&full, &|s| s.panel_name != "files").unwrap();
+        let left = no_files.left_dock.as_ref().unwrap().panel();
+        assert_eq!(names(left), ["projects", "git"]);
         assert_eq!(names(&kept.center), ["board"]);
         assert!(prune_dock(&full, &|s| s.panel_name != "git").is_none());
         assert!(prune_dock(&full, &|s| s.panel_name != "terminal").is_none());

@@ -4,8 +4,8 @@
 use crate::format::fmt_tokens;
 use crate::layout;
 use crate::panels::{
-    BoardPanel, CodePanel, DiffPanel, FilesPanel, GitPanel, HistoryPanel, InspectorPanel,
-    ProjectsPanel, TerminalPanel, ThreadPanel,
+    BoardPanel, CodePanel, DiffPanel, GitPanel, HistoryPanel, InspectorPanel, ProjectsPanel,
+    TerminalPanel, ThreadPanel,
 };
 use crate::state::{AppModel, Lane, ModelEvent, OpenTarget};
 use crate::tab_menu::CloseTabs;
@@ -155,7 +155,6 @@ impl Workspace {
     fn default_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dock = self.dock.clone();
         let projects = cx.new(ProjectsPanel::new);
-        let files = cx.new(|cx| FilesPanel::new(window, cx));
         let git = cx.new(|cx| GitPanel::new(window, cx));
         let board = cx.new(BoardPanel::new);
         self.board = PanelId::from(board.entity_id());
@@ -173,7 +172,6 @@ impl Workspace {
                 DockPlacement::Left,
                 DockLayout::tabs()
                     .panel_view(panel_handle(projects), cx)
-                    .panel_view(panel_handle(files), cx)
                     .panel_view(panel_handle(git), cx),
                 window,
                 cx,
