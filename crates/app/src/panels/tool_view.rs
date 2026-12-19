@@ -203,14 +203,18 @@ pub fn classify(name: &str, input: &Value) -> ToolInfo {
 /// (`…/.halyard/worktrees/<id>/`): a merged task's worktree is gone, its paths are not.
 pub fn relative<'a>(path: &'a str, base: Option<&str>) -> &'a str {
     const WORKTREES: &str = ".halyard/worktrees/";
-    base.and_then(|b| path.strip_prefix(b.trim_end_matches('/')))
-        .and_then(|rest| rest.strip_prefix('/'))
+    let rest = base
+        .and_then(|b| path.strip_prefix(b.trim_end_matches('/')))
+        .filter(|r| r.is_empty() || r.starts_with('/'))
         .or_else(|| {
             let after = &path[path.find(WORKTREES)? + WORKTREES.len()..];
-            Some(&after[after.find('/')? + 1..])
-        })
-        .filter(|rest| !rest.is_empty())
-        .unwrap_or(path)
+            Some(after.find('/').map_or("", |i| &after[i..]))
+        });
+    match rest.map(|r| r.trim_start_matches('/')) {
+        Some("") => ".",
+        Some(r) => r,
+        None => path,
+    }
 }
 
 /// A tool's output, made readable: grok wraps results in JSON (`{"success": {...}}`); the

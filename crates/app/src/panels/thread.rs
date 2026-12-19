@@ -754,12 +754,10 @@ impl ThreadPanel {
             ToolKind::Other => IconName::Wrench,
         };
         let is_path = info.path.is_some() && info.target == info.path;
-        let target = info.target.as_deref().map(|t| {
-            if is_path {
-                relative(t, places.worktree.as_deref()).to_string()
-            } else {
-                t.to_string()
-            }
+        let target = info.target.as_deref().map(|t| match info.path.as_deref() {
+            // Paths show relative to the worktree, also inside a target ("TODO  in src").
+            Some(p) => t.replace(p, relative(p, places.worktree.as_deref())),
+            None => t.to_string(),
         });
         let file = is_path
             .then(|| info.path.as_deref().and_then(|p| places.open_target(p)))
