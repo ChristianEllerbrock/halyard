@@ -145,6 +145,8 @@ pub(crate) struct TaskView {
     error: Option<String>,
     cost_usd: Option<f64>,
     tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
 }
 
 impl From<&Task> for TaskView {
@@ -153,6 +155,7 @@ impl From<&Task> for TaskView {
             id: t.id.to_string(),
             title: t.title.clone(),
             agent: t.agent.clone(),
+            model: t.model.clone(),
             state: serde_json::to_value(t.state)
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_string))
@@ -184,6 +187,10 @@ pub struct CreateTaskParams {
     /// Start right away when dependencies allow (default true).
     #[serde(default)]
     pub start: Option<bool>,
+    /// Model to run the task on, one of the agent's `models` from list_agents. Only when the
+    /// user asked for a model; leave out to use the agent's default.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -232,7 +239,10 @@ pub struct DiffParams {
 
 #[tool_router]
 impl OrchestratorTools {
-    #[tool(description = "List the worker agents you can assign tasks to, with their strengths.")]
+    #[tool(
+        description = "List the worker agents you can assign tasks to, with their strengths \
+        and the models each accepts (for create_task's `model`)."
+    )]
     async fn list_agents(&self) -> Result<String, String> {
         #[derive(Serialize)]
         struct AgentView {
@@ -240,21 +250,34 @@ impl OrchestratorTools {
             kind: String,
             mode: AgentMode,
             description: String,
+            /// Accepted values for create_task's `model`.
+            models: String,
         }
-        let agents: Vec<_> = self
-            .rt
-            .agents()
-            .into_iter()
-            .map(|a| AgentView {
-                kind: serde_json::to_value(a.kind)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_string))
-                    .unwrap_or_default(),
-                name: a.name,
-                mode: a.mode,
-                description: a.description,
-            })
-            .collect();
+        let rt = self.rt.clone();
+        let agents = tokio::task::spawn_blocking(move || {
+            rt.agents()
+                .into_iter()
+                .map(|a| AgentView {
+                    kind: serde_json::to_value(a.kind)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .unwrap_or_default(),
+                    models: match rt.models(&a.name) {
+                        Ok(m) if m.unknown.is_none() => m.describe(),
+                        Ok(m) => format!(
+                            "unknown ({}); any name is passed on",
+                            m.unknown.unwrap_or_default()
+                        ),
+                        Err(e) => format!("unknown ({e})"),
+                    },
+                    name: a.name,
+                    mode: a.mode,
+                    description: a.description,
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(err)?;
         to_json(&agents)
     }
 
@@ -271,6 +294,12 @@ impl OrchestratorTools {
         for d in &p.depends_on {
             deps.push(self.own_task(d)?.id);
         }
+        if p.model.is_some() {
+            // Reading a CLI's model list can take seconds: keep it off the async workers
+            // (the list is cached for the check in create_task).
+            let (rt, agent) = (self.rt.clone(), p.agent.clone());
+            let _ = tokio::task::spawn_blocking(move || rt.models(&agent)).await;
+        }
         let task = self
             .rt
             .create_task(
@@ -281,6 +310,7 @@ impl OrchestratorTools {
                     agent: p.agent,
                     mode: None,
                     depends_on: deps,
+                    model: p.model,
                 },
             )
             .map_err(err)?;

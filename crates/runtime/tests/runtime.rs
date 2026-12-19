@@ -108,6 +108,7 @@ fn new_task(agent: &str, desc: &str, deps: Vec<TaskId>) -> NewTask {
         agent: agent.into(),
         mode: None,
         depends_on: deps,
+        model: None,
     }
 }
 
@@ -326,6 +327,23 @@ async fn validation_errors() {
     );
     let t = rt.create_task(p.id, new_task("a", "x", vec![])).unwrap();
     assert!(rt.merge_task(t.id).is_err(), "backlog task cannot merge");
+    // Models: claude takes aliases and full names, nothing else.
+    let with = |m: &str| NewTask {
+        model: Some(m.into()),
+        ..new_task("a", "x", vec![])
+    };
+    let err = rt.create_task(p.id, with("gpt-6")).unwrap_err().to_string();
+    assert!(err.contains("opus"), "{err}");
+    assert_eq!(
+        rt.create_task(p.id, with("opus")).unwrap().model.as_deref(),
+        Some("opus")
+    );
+    let full = rt.create_task(p.id, with("claude-opus-5-5")).unwrap();
+    assert_eq!(
+        rt.task(full.id).unwrap().model.as_deref(),
+        Some("claude-opus-5-5")
+    );
+    assert_eq!(rt.create_task(p.id, with("  ")).unwrap().model, None);
     let not_repo = tmpdir("plain");
     assert!(
         rt.add_project(Project {

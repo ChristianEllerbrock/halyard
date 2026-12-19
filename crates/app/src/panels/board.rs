@@ -201,7 +201,11 @@ impl BoardPanel {
                             .px_1()
                             .rounded_sm()
                             .bg(theme.muted)
-                            .child(task.agent.clone()),
+                            .child(match &task.model {
+                                // The model the user (or orchestrator) chose for the task.
+                                Some(m) => format!("{} \u{b7} {m}", task.agent),
+                                None => task.agent.clone(),
+                            }),
                     )
                     .when_some(task.branch.clone(), |el, b| {
                         el.child(

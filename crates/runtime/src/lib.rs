@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
+use orch_agents::models::{Models, list_models};
 use orch_agents::{AgentAdapter, RunRequest, adapter_for};
 use orch_core::bus::{BusEvent, EventBus};
 use orch_core::model::{
@@ -34,6 +35,8 @@ pub struct NewTask {
     /// Defaults to the agent's configured mode.
     pub mode: Option<AgentMode>,
     pub depends_on: Vec<TaskId>,
+    /// The model to run on; must be one the agent's CLI accepts. `None`: the CLI's default.
+    pub model: Option<String>,
 }
 
 struct Running {
@@ -45,6 +48,8 @@ pub struct Runtime {
     bus: EventBus,
     agents: RwLock<Vec<AgentSpec>>,
     running: Mutex<HashMap<TaskId, Running>>,
+    /// Model lists by agent name, read from the CLIs once.
+    models: Mutex<HashMap<String, Models>>,
     /// Serializes state changes per runtime (simple and sufficient for a desktop app).
     state_lock: Mutex<()>,
 }
@@ -56,6 +61,7 @@ impl Runtime {
             bus,
             agents: RwLock::new(agents),
             running: Mutex::new(HashMap::new()),
+            models: Mutex::new(HashMap::new()),
             state_lock: Mutex::new(()),
         })
     }
@@ -74,6 +80,23 @@ impl Runtime {
 
     pub fn set_agents(&self, agents: Vec<AgentSpec>) {
         *self.agents.write().expect("agents lock") = agents;
+        self.models.lock().expect("models lock").clear();
+    }
+
+    /// The models an agent's CLI accepts. The first call may run the CLI's list command
+    /// (seconds); a list that could be read is kept, a failed read is tried again next time.
+    pub fn models(&self, agent: &str) -> Result<Models> {
+        if let Some(m) = self.models.lock().expect("models lock").get(agent) {
+            return Ok(m.clone());
+        }
+        let models = list_models(&self.agent(agent)?);
+        if models.unknown.is_none() {
+            self.models
+                .lock()
+                .expect("models lock")
+                .insert(agent.to_string(), models.clone());
+        }
+        Ok(models)
     }
 
     fn agent(&self, name: &str) -> Result<AgentSpec> {
@@ -120,6 +143,20 @@ impl Runtime {
                 bail!("dependency {dep} belongs to another project");
             }
         }
+        let model = new
+            .model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        if let Some(m) = &model {
+            let models = self.models(&agent.name)?;
+            if !models.accepts(m) {
+                bail!(
+                    "{} has no model \"{m}\". It accepts: {}",
+                    agent.name,
+                    models.describe()
+                );
+            }
+        }
         let now = Utc::now();
         let task = Task {
             id: TaskId::new(),
@@ -138,6 +175,7 @@ impl Runtime {
             cost_usd: None,
             tokens: None,
             merged_commit: None,
+            model,
             created_at: now,
             updated_at: now,
         };
@@ -227,6 +265,7 @@ impl Runtime {
             resume_session: resume,
             mcp_config: None,
             system_prompt: None,
+            model: task.model.clone(),
         };
         let (cancel_tx, cancel_rx) = oneshot::channel();
         self.running.lock().expect("running lock").insert(

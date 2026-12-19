@@ -236,6 +236,35 @@ fn req() -> RunRequest {
         resume_session: Some("S1".into()),
         mcp_config: Some("/tmp/mcp.json".into()),
         system_prompt: Some("You orchestrate.".into()),
+        model: None,
+    }
+}
+
+#[test]
+fn a_task_model_is_passed_after_the_agents_own_args() {
+    use orch_core::model::{AgentKind, AgentMode, AgentSpec};
+    for kind in [AgentKind::Claude, AgentKind::Grok, AgentKind::Agy] {
+        let spec = AgentSpec {
+            name: "x".into(),
+            kind,
+            command: "x".into(),
+            mode: AgentMode::Headless,
+            extra_args: vec!["--model".into(), "configured".into()],
+            auto_approve: true,
+            description: String::new(),
+        };
+        let a = orch_agents::adapter_for(spec);
+        let mut r = req();
+        r.model = Some("opus".into());
+        let args = a.headless_command(&r).args;
+        let last = args.iter().rposition(|x| x == "--model").unwrap();
+        assert_eq!(args[last + 1], "opus", "{kind:?}");
+        let none = a.headless_command(&req()).args;
+        assert_eq!(
+            none.iter().filter(|x| *x == "--model").count(),
+            1,
+            "{kind:?}"
+        );
     }
 }
 

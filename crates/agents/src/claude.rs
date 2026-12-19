@@ -36,6 +36,7 @@ impl ClaudeAdapter {
             args.extend(["--append-system-prompt".into(), sp.clone()]);
         }
         args.extend(self.spec.extra_args.iter().cloned());
+        args.extend(crate::model_args(req));
         if !headless && !req.prompt.is_empty() {
             args.push(req.prompt.clone());
         }

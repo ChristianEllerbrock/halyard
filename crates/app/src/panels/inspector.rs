@@ -266,6 +266,11 @@ impl InspectorPanel {
             .gap_2()
             .child(field("State", state_label(task.state), muted))
             .child(field("Agent", task.agent.clone(), muted))
+            .child(field(
+                "Model",
+                task.model.clone().unwrap_or_else(|| "default".into()),
+                muted,
+            ))
             .child(field("Mode", mode, muted));
         if let Some(b) = &task.branch {
             details = details.child(field(

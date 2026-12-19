@@ -667,6 +667,7 @@ mod tests {
             cost_usd: None,
             tokens: None,
             merged_commit: merged.map(Into::into),
+            model: None,
             created_at: now,
             updated_at: now,
         }

@@ -162,6 +162,9 @@ pub struct Task {
     /// deleted then, so this is how its changes stay viewable).
     #[serde(default)]
     pub merged_commit: Option<String>,
+    /// The model the task runs on (`--model`); the CLI's default when `None`.
+    #[serde(default)]
+    pub model: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

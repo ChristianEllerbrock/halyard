@@ -11,6 +11,7 @@ pub mod claude;
 pub mod config;
 pub mod grok;
 pub mod mcp_link;
+pub mod models;
 
 /// What to run: given to an adapter to build a command.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -25,6 +26,17 @@ pub struct RunRequest {
     pub mcp_config: Option<PathBuf>,
     /// Extra system prompt text (orchestrator role instructions).
     pub system_prompt: Option<String>,
+    /// The model to run (`--model`); the CLI's default when `None`.
+    pub model: Option<String>,
+}
+
+/// `--model <m>` for a request that names one. Comes after the agent's `extra_args`, so a
+/// task's model wins over a model configured for the agent.
+pub(crate) fn model_args(req: &RunRequest) -> Vec<String> {
+    req.model
+        .iter()
+        .flat_map(|m| ["--model".to_string(), m.clone()])
+        .collect()
 }
 
 /// A fully built process invocation.

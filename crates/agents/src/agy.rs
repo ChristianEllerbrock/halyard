@@ -33,6 +33,7 @@ impl AgyAdapter {
             args.extend(["--conversation".into(), id.clone()]);
         }
         args.extend(self.spec.extra_args.iter().cloned());
+        args.extend(crate::model_args(req));
         CommandSpec {
             program: self.spec.command.clone(),
             args,
