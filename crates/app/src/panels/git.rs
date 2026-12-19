@@ -597,6 +597,7 @@ mod tests {
             result: None,
             error: None,
             cost_usd: None,
+            tokens: None,
             merged_commit: merged.map(Into::into),
             created_at: now,
             updated_at: now,
