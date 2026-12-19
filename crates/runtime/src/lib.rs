@@ -213,6 +213,7 @@ impl Runtime {
                 .join("worktrees")
                 .join(task.id.short());
             let base = repo.current_branch()?;
+            repo.ensure_excluded(&format!("{WORK_DIR}/"))?;
             repo.create_worktree(&branch, &path, &base)?;
             task.branch = Some(branch);
             task.worktree = Some(path);
@@ -431,6 +432,19 @@ impl Runtime {
         Ok(repo.diff(&repo.current_branch()?, &branch)?)
     }
 
+    /// Uncommitted files in the project's main working tree (outside Halyard's own work dir).
+    /// New tasks start from the last commit, so workers do not see these changes.
+    pub fn uncommitted_files(&self, project_id: ProjectId) -> Result<Vec<String>> {
+        let project = self.project(project_id)?;
+        let repo = Repo::open(&project.root)?;
+        let prefix = format!("{WORK_DIR}/");
+        Ok(repo
+            .uncommitted_files()?
+            .into_iter()
+            .filter(|f| !f.starts_with(&prefix))
+            .collect())
+    }
+
     /// Merge a task in Review into the project's current branch, then remove its worktree
     /// and branch. On conflict, the task stays in Review and the conflict is returned.
     pub fn merge_task(&self, id: TaskId) -> Result<MergeOutcome> {
@@ -452,6 +466,15 @@ impl Runtime {
                 wt,
                 &format!("{} [halyard task {}]", task.title, task.id.short()),
             )?;
+        }
+        let blocking = blocking_files(&repo.uncommitted_files()?, &repo.files_changed_by(&branch)?);
+        if !blocking.is_empty() {
+            bail!(
+                "can't merge yet: {} has uncommitted changes to files this task also changes: {}. \
+                 Commit or stash them there, then merge again",
+                project.root.display(),
+                list_some(&blocking, 8)
+            );
         }
         let outcome = repo.merge(&branch, &format!("Merge Halyard task: {}", task.title))?;
         if matches!(outcome, MergeOutcome::Conflict { .. }) {
@@ -629,6 +652,30 @@ fn migrate_legacy_data_in(data_dir: &Path) -> std::io::Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// The uncommitted files a merge would touch.
+fn blocking_files(uncommitted: &[String], changed: &[String]) -> Vec<String> {
+    uncommitted
+        .iter()
+        .filter(|f| changed.contains(f))
+        .cloned()
+        .collect()
+}
+
+/// "a, b, c and N more"
+pub fn list_some(items: &[String], max: usize) -> String {
+    let shown = items
+        .iter()
+        .take(max)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if items.len() > max {
+        format!("{shown} and {} more", items.len() - max)
+    } else {
+        shown
+    }
 }
 
 #[cfg(test)]

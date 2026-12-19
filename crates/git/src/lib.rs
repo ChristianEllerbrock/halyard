@@ -380,6 +380,44 @@ impl Repo {
 }
 
 impl Repo {
+    /// Paths with uncommitted changes in the main working tree: modified, staged or
+    /// untracked (ignored and excluded files are left out).
+    pub fn uncommitted_files(&self) -> Result<Vec<String>> {
+        let out = git(
+            &self.root,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        )?;
+        let mut files = Vec::new();
+        let mut parts = out.split('\0');
+        while let Some(entry) = parts.next() {
+            if entry.len() < 4 {
+                continue;
+            }
+            let (code, path) = entry.split_at(3);
+            if code.contains('R') || code.contains('C') {
+                parts.next(); // original path
+            }
+            files.push(path.to_string());
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    /// Files that merging `branch` into the current branch would change.
+    pub fn files_changed_by(&self, branch: &str) -> Result<Vec<String>> {
+        let out = git(
+            &self.root,
+            &["diff", "--name-only", "-z", &format!("HEAD...{branch}")],
+        )?;
+        Ok(out
+            .split('\0')
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect())
+    }
+}
+
+impl Repo {
     /// Add `pattern` to the repository's `info/exclude` (shared by all worktrees) if absent.
     /// Used to keep `.halyard/` out of `git status` without touching `.gitignore`.
     pub fn ensure_excluded(&self, pattern: &str) -> Result<()> {

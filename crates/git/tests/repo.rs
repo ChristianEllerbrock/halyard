@@ -311,3 +311,28 @@ fn show_merge_commit_relative_to_first_parent() {
         "{p}"
     );
 }
+
+#[test]
+fn uncommitted_files_and_files_changed_by_branch() {
+    let (_t, repo) = temp_repo();
+    let root = repo.root().to_path_buf();
+    assert!(repo.uncommitted_files().unwrap().is_empty());
+    fs::write(root.join("a.txt"), "changed\n").unwrap();
+    fs::create_dir_all(root.join("dir")).unwrap();
+    fs::write(root.join("dir/new.txt"), "x\n").unwrap();
+    assert_eq!(
+        repo.uncommitted_files().unwrap(),
+        vec!["a.txt".to_string(), "dir/new.txt".to_string()]
+    );
+
+    sh(&root, &["switch", "-q", "-c", "feature"]);
+    sh(&root, &["stash", "-q", "-u"]);
+    fs::write(root.join("b.txt"), "b\n").unwrap();
+    sh(&root, &["add", "b.txt"]);
+    sh(&root, &["commit", "-q", "-m", "b"]);
+    sh(&root, &["switch", "-q", "main"]);
+    assert_eq!(
+        repo.files_changed_by("feature").unwrap(),
+        vec!["b.txt".to_string()]
+    );
+}

@@ -288,7 +288,19 @@ impl OrchestratorTools {
             self.rt.start_ready(self.project).map_err(err)?;
         }
         let task = self.rt.task(task.id).map_err(err)?;
-        to_json(&TaskView::from(&task))
+        let dirty = self.rt.uncommitted_files(self.project).unwrap_or_default();
+        if dirty.is_empty() {
+            return to_json(&TaskView::from(&task));
+        }
+        let mut view = serde_json::to_value(TaskView::from(&task)).map_err(err)?;
+        view["warning"] = serde_json::Value::String(format!(
+            "The project has {} uncommitted file(s) ({}). Workers start from the last commit and \
+             do not see them, and merging is blocked while they overlap the task's changes. \
+             If the task depends on them, tell the user to commit first.",
+            dirty.len(),
+            orch_runtime::list_some(&dirty, 5)
+        ));
+        to_json(&view)
     }
 
     #[tool(

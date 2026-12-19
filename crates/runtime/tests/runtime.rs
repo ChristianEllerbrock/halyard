@@ -338,3 +338,43 @@ async fn validation_errors() {
         .is_err()
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_is_blocked_by_overlapping_uncommitted_changes() {
+    let a = fake_agent("writer", r#"echo "$PROMPT" > out.txt"#, true);
+    let (rt, p) = setup(vec![a]);
+    let t = rt
+        .create_task(p.id, new_task("writer", "from task", vec![]))
+        .unwrap();
+    rt.start_ready(p.id).unwrap();
+    let t = rt.wait_for(&[t.id], WAIT).await.unwrap().remove(0);
+    assert_eq!(t.state, TaskState::Review, "error: {:?}", t.error);
+    // .halyard/ is not reported as an uncommitted change
+    assert!(rt.uncommitted_files(p.id).unwrap().is_empty());
+
+    // An unrelated uncommitted file does not block; one the task also writes does.
+    fs::write(p.root.join("notes.txt"), "mine\n").unwrap();
+    fs::write(p.root.join("out.txt"), "user's own\n").unwrap();
+    assert_eq!(
+        rt.uncommitted_files(p.id).unwrap(),
+        vec!["notes.txt".to_string(), "out.txt".to_string()]
+    );
+    let err = rt.merge_task(t.id).unwrap_err().to_string();
+    assert!(
+        err.contains("uncommitted changes") && err.contains("out.txt"),
+        "{err}"
+    );
+    assert!(!err.contains("notes.txt"), "{err}");
+    assert_eq!(rt.task(t.id).unwrap().state, TaskState::Review);
+    assert_eq!(
+        fs::read_to_string(p.root.join("out.txt")).unwrap(),
+        "user's own\n",
+        "the user's file is untouched"
+    );
+
+    fs::remove_file(p.root.join("out.txt")).unwrap();
+    assert!(matches!(
+        rt.merge_task(t.id).unwrap(),
+        MergeOutcome::Merged { .. }
+    ));
+}
