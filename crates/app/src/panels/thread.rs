@@ -951,53 +951,19 @@ impl ThreadPanel {
                 theme,
                 cx,
             ),
-            Item::Result {
-                success,
-                cost_usd,
-                tokens,
-                duration,
-            } => {
-                let mut parts = vec![if *success { "Finished" } else { "Failed" }.to_string()];
-                if let Some(d) = duration {
-                    parts.push(fmt_duration(*d));
-                }
-                if let Some(t) = tokens {
-                    parts.push(fmt_tokens(*t));
-                }
-                if let Some(c) = cost_usd {
-                    parts.push(format!("${c:.2}"));
-                }
-                div()
-                    .mt_1()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
-                    .text_xs()
-                    .text_color(if *success {
-                        theme.muted_foreground
-                    } else {
-                        red
-                    })
-                    .child(
-                        Icon::new(if *success {
-                            IconName::CircleCheck
-                        } else {
-                            IconName::CircleX
-                        })
-                        .xsmall()
-                        .text_color(if *success {
-                            theme.green
-                        } else {
-                            red
-                        }),
-                    )
-                    .child(parts.join(" \u{b7} "))
-                    .into_any_element()
-            }
+            // The run's numbers are in the header; only a failure is marked where it happened.
+            Item::Result { success: true, .. } => return None,
+            Item::Result { .. } => div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .px_1()
+                .text_sm()
+                .text_color(red)
+                .child(Icon::new(IconName::CircleX).small())
+                .child("Failed")
+                .into_any_element(),
             Item::Error(msg) => div()
                 .px_2()
                 .py_1()
@@ -1088,6 +1054,38 @@ impl ThreadPanel {
         }
         meta.push(t.branch.clone().unwrap_or_else(|| "no branch".into()));
         meta.push(state_label(t.state));
+        // Totals over all runs (the first one and each follow-up).
+        let (mut secs, mut tokens, mut cost, mut runs) = (0i64, None::<u64>, None::<f64>, 0);
+        for it in &self.items {
+            if let Item::Result {
+                cost_usd,
+                tokens: tok,
+                duration,
+                ..
+            } = it
+            {
+                runs += 1;
+                secs += duration.map_or(0, |d| d.num_seconds());
+                if let Some(t) = tok {
+                    tokens = Some(tokens.unwrap_or(0) + t);
+                }
+                if let Some(c) = cost_usd {
+                    cost = Some(cost.unwrap_or(0.) + c);
+                }
+            }
+        }
+        if runs > 0 {
+            meta.push(fmt_duration(chrono::Duration::seconds(secs)));
+        }
+        if let Some(t) = tokens {
+            meta.push(fmt_tokens(t));
+        }
+        if let Some(c) = cost {
+            meta.push(format!("${c:.2}"));
+        }
+        if runs > 1 {
+            meta.push(format!("{runs} runs"));
+        }
         let title = div()
             .flex()
             .flex_col()
