@@ -37,6 +37,11 @@ These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (ag
 - Changed files are shown as a summary list above the diff. The diff is unified first; split view comes later.
 - Merge needs explicit approval. A request from the orchestrator shows as a "Needs you" card plus a dialog: Approve, Decline, or View diff.
 
+## Settings
+
+- **Global settings** (apply to every project) live in their own window, opened by the toolbar's gear button and by "Connect AIs…" in the Start orchestrator menu (`crates/app/src/settings_window.rs`). One window at a time: opening it again brings it to the front. A section list on the left (under "All projects") picks the page; today there is one, **AIs** (connect/disconnect the CLIs). New global settings get a `Section`.
+- **Project settings** are not in this window; they will belong to the project (planned).
+
 ## Tab menu
 
 Right-clicking a center tab's title opens Close, Close others, Close to the left, Close to the right and Close all (`crates/app/src/tab_menu.rs`). They act on the tab's group; tabs that cannot close (the Board) stay. A center panel draws its title with `tab_menu::tab_title` and returns no `tab_name`, because the dock's tab bar shows `tab_name` instead of the title when it has one.

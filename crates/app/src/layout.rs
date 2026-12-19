@@ -8,7 +8,7 @@
 
 use crate::panels::{
     BoardPanel, CodePanel, DiffPanel, FilesPanel, GitPanel, HistoryPanel, InspectorPanel,
-    ProjectsPanel, SettingsPanel, TerminalPanel, ThreadPanel,
+    ProjectsPanel, TerminalPanel, ThreadPanel,
 };
 use crate::state::{AppModel, OpenTarget};
 use gpui_kit::base::dock::{
@@ -99,7 +99,7 @@ pub fn restorable(state: &PanelState, model: &AppModel) -> bool {
     let has_project = |p: ProjectId| model.project(p).is_some();
     let has_task = |t: TaskId| model.task(t).is_some();
     match state.panel_name.as_str() {
-        "projects" | "files" | "git" | "inspector" | "board" | "settings" => true,
+        "projects" | "files" | "git" | "inspector" | "board" => true,
         "terminal" => info::<TerminalInfo>(state).is_some_and(|i| i.shell),
         "thread" => info::<ThreadInfo>(state).is_some_and(|i| has_task(i.task)),
         "history" => info::<ProjectInfo>(state).is_some_and(|i| has_project(i.project)),
@@ -110,7 +110,7 @@ pub fn restorable(state: &PanelState, model: &AppModel) -> bool {
             | OpenTarget::CommitDiff { project, .. }
             | OpenTarget::History { project } => has_project(project),
             OpenTarget::TaskDiff { task } => has_task(task),
-            OpenTarget::Settings | OpenTarget::Board => true,
+            OpenTarget::Board => true,
         }),
         _ => false,
     }
@@ -278,9 +278,6 @@ pub fn register(cx: &mut App) {
     register_panel(cx, "board", |_, _, cx| {
         panel_handle(cx.new(BoardPanel::new))
     });
-    register_panel(cx, "settings", |_, window, cx| {
-        panel_handle(cx.new(|cx| SettingsPanel::new(window, cx)))
-    });
     register_panel(cx, "terminal", |_, _, cx| {
         panel_handle(cx.new(|cx| TerminalPanel::shell("Shell", crate::workspace::shell_cwd(), cx)))
     });
@@ -309,7 +306,7 @@ pub fn register(cx: &mut App) {
     });
     register_panel(cx, "diff", |ctx, window, cx| {
         let DiffInfo { target, preview } = info(ctx.state()).unwrap_or(DiffInfo {
-            target: OpenTarget::Settings,
+            target: OpenTarget::Board,
             preview: false,
         });
         let panel = cx.new(|cx| {
@@ -438,7 +435,7 @@ mod tests {
                     vec![panel_state(
                         "diff",
                         &DiffInfo {
-                            target: OpenTarget::Settings,
+                            target: OpenTarget::Board,
                             preview: true,
                         },
                     )],
@@ -452,6 +449,6 @@ mod tests {
         let back: SavedLayout = serde_json::from_str(&text).unwrap();
         let d: DiffInfo = info(&back.dock.center.children[0]).unwrap();
         assert!(d.preview);
-        assert_eq!(d.target, OpenTarget::Settings);
+        assert_eq!(d.target, OpenTarget::Board);
     }
 }

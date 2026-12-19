@@ -94,8 +94,6 @@ pub enum OpenTarget {
     History { project: ProjectId },
     /// A task's changes: its branch while in review, the merge once merged.
     TaskDiff { task: TaskId },
-    /// The settings tab (agents, orchestrator choice).
-    Settings,
     /// The board, which always shows the selected project.
     Board,
 }
@@ -488,7 +486,7 @@ impl AppModel {
             let link = mcp_link::status(&agent, &exe);
             if !link.is_ready() {
                 return Err(anyhow!(
-                    "{} is not connected to Halyard yet: connect it in Settings → Agents",
+                    "{} is not connected to Halyard yet: connect it in Settings → AIs",
                     agent.name
                 ));
             }

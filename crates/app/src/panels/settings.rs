@@ -1,18 +1,17 @@
-//! Center tab: configured agents (can they be the orchestrator? connect/disconnect them).
+//! The AIs page of the settings window: configured agents (can they be the
+//! orchestrator? connect/disconnect them).
 //! The orchestrator agent is chosen on the toolbar's Start orchestrator button.
 
-use crate::state::{AppModel, CenterView, ModelEvent, OpenTarget};
-use gpui_kit::base::dock::PanelEvent;
+use crate::state::{AppModel, ModelEvent};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dock::Panel;
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window,
+    div, px,
 };
 use orch_agents::mcp_link::McpLink;
 use orch_core::model::{AgentKind, AgentMode, AgentSpec};
@@ -220,33 +219,6 @@ fn section_title(text: String, color: Hsla) -> Div {
         .child(text)
 }
 
-impl gpui_kit::base::dock::Panel for SettingsPanel {
-    fn panel_name(&self) -> &'static str {
-        "settings"
-    }
-
-    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
-        AppModel::report_view(CenterView::Target(OpenTarget::Settings), active, cx);
-    }
-
-    fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        AppModel::report_view(CenterView::Target(OpenTarget::Settings), false, cx);
-    }
-}
-
-impl Panel for SettingsPanel {
-    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let closable = gpui_kit::base::dock::Panel::closable(self, cx);
-        crate::tab_menu::tab_title(
-            self.tab_label(cx).unwrap_or_default(),
-            cx.entity_id(),
-            closable,
-        )
-    }
-}
-
-impl EventEmitter<PanelEvent> for SettingsPanel {}
-
 impl Focusable for SettingsPanel {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -273,7 +245,7 @@ impl Render for SettingsPanel {
             .flex()
             .flex_col()
             .gap_2()
-            .child(section_title("Agents".into(), muted));
+            .child(section_title("AIs".into(), muted));
 
         for (ix, agent) in agents.iter().enumerate() {
             let card = self.cards.get(&agent.name);
@@ -463,12 +435,6 @@ impl Render for SettingsPanel {
             .flex_col()
             .items_center()
             .child(col)
-    }
-}
-
-impl SettingsPanel {
-    fn tab_label(&self, _: &App) -> Option<SharedString> {
-        Some("Settings".into())
     }
 }
 

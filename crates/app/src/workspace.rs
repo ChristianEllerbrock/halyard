@@ -5,7 +5,7 @@ use crate::format::fmt_tokens;
 use crate::layout;
 use crate::panels::{
     BoardPanel, CodePanel, DiffPanel, FilesPanel, GitPanel, HistoryPanel, InspectorPanel,
-    ProjectsPanel, SettingsPanel, TerminalPanel, ThreadPanel,
+    ProjectsPanel, TerminalPanel, ThreadPanel,
 };
 use crate::state::{AppModel, Lane, ModelEvent, OpenTarget};
 use crate::tab_menu::CloseTabs;
@@ -221,10 +221,6 @@ impl Workspace {
                 };
                 let path = path.clone();
                 let panel = cx.new(|cx| CodePanel::new(*p, root, path, window, cx));
-                self.add_center(panel, project, window, cx)
-            }
-            OpenTarget::Settings => {
-                let panel = cx.new(|cx| SettingsPanel::new(window, cx));
                 self.add_center(panel, project, window, cx)
             }
             OpenTarget::History { project: p } => {
@@ -475,9 +471,6 @@ impl Workspace {
             let project = p.read(cx).project();
             self.own(p, view, project, placement);
             self.tabs.insert(OpenTarget::History { project }, id);
-        } else if let Ok(p) = any.clone().downcast::<SettingsPanel>() {
-            self.closers.insert(id, closer(p));
-            self.tabs.insert(OpenTarget::Settings, id);
         } else if let Ok(p) = any.downcast::<DiffPanel>() {
             self.closers.insert(id, closer(p.clone()));
             let (target, preview) = {
@@ -539,7 +532,7 @@ impl Workspace {
             | OpenTarget::CommitDiff { project, .. }
             | OpenTarget::History { project } => Some(*project),
             OpenTarget::TaskDiff { task } => self.model.read(cx).task(*task).map(|t| t.project_id),
-            OpenTarget::Settings | OpenTarget::Board => None,
+            OpenTarget::Board => None,
         }
     }
 
@@ -714,16 +707,10 @@ impl Workspace {
                             }),
                     );
                 }
-                let this = this.clone();
-                menu.separator()
-                    .item(
-                        PopupMenuItem::new("Connect agents\u{2026}").on_click(move |_, _, cx| {
-                            let _ = this.update(cx, |this, cx| {
-                                this.model
-                                    .update(cx, |m, cx| m.open(OpenTarget::Settings, cx))
-                            });
-                        }),
-                    )
+                menu.separator().item(
+                    PopupMenuItem::new("Connect AIs\u{2026}")
+                        .on_click(|_, _, cx| crate::settings_window::open(cx)),
+                )
             })
     }
 
@@ -833,10 +820,7 @@ impl Workspace {
                     .small()
                     .icon(IconName::Settings)
                     .tooltip("Settings")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.model
-                            .update(cx, |m, cx| m.open(OpenTarget::Settings, cx));
-                    })),
+                    .on_click(|_, _, cx| crate::settings_window::open(cx)),
             );
         TitleBar::new()
             .bg(theme.title_bar)

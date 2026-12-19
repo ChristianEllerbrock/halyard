@@ -4,6 +4,7 @@ mod format;
 mod graph;
 mod layout;
 mod panels;
+mod settings_window;
 pub mod state;
 mod tab_menu;
 mod workspace;
