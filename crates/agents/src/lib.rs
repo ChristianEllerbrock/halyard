@@ -10,6 +10,7 @@ pub mod agy;
 pub mod claude;
 pub mod config;
 pub mod grok;
+pub mod mcp_link;
 
 /// What to run: given to an adapter to build a command.
 #[derive(Debug, Clone, Default, PartialEq)]

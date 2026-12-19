@@ -26,8 +26,10 @@ impl GrokAdapter {
         if let Some(id) = &req.resume_session {
             args.extend(["--resume".into(), id.clone()]);
         }
+        // Appended to grok's own system prompt (which --system-prompt would replace, losing
+        // grok's instructions for its tools).
         if let Some(sp) = &req.system_prompt {
-            args.extend(["--system-prompt".into(), sp.clone()]);
+            args.extend(["--rules".into(), sp.clone()]);
         }
         args.extend(self.spec.extra_args.iter().cloned());
         if !headless && !req.prompt.is_empty() {

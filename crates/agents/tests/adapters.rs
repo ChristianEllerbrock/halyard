@@ -274,7 +274,7 @@ fn grok_commands() {
     assert!(has_pair(&c.args, "--cwd", "/work/wt"));
     assert!(c.args.contains(&"--always-approve".into()));
     assert!(has_pair(&c.args, "--resume", "S1"));
-    assert!(has_pair(&c.args, "--system-prompt", "You orchestrate."));
+    assert!(has_pair(&c.args, "--rules", "You orchestrate."));
     assert!(!c.args.iter().any(|x| x.contains("mcp")));
 }
 

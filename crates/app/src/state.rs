@@ -8,6 +8,7 @@
 use anyhow::{Context as _, Result, anyhow};
 use gpui_kit::gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global};
 use orch_agents::adapter_for;
+use orch_agents::mcp_link::{self, McpLink};
 use orch_core::bus::{BusEvent, EventBus};
 use orch_core::model::{AgentEvent, AgentSpec, Project, ProjectId, Task, TaskId, TaskState};
 use orch_core::store::Store;
@@ -342,11 +343,21 @@ impl AppModel {
         let agents = self.rt.agents();
         let agent = agents
             .iter()
-            .find(|a| {
-                a.name == p.orchestrator_agent && a.kind == orch_core::model::AgentKind::Claude
-            })
+            .find(|a| a.name == p.orchestrator_agent)
             .cloned()
-            .ok_or_else(|| anyhow!("only claude can be the orchestrator for now"))?;
+            .ok_or_else(|| anyhow!("no agent named '{}'", p.orchestrator_agent))?;
+        // grok and agy reach our server through the registered stdio bridge.
+        let bridged = agent.kind != orch_core::model::AgentKind::Claude;
+        if bridged {
+            let exe = mcp_link::current_exe()?;
+            let link = mcp_link::status(&agent, &exe);
+            if !link.is_ready() {
+                return Err(anyhow!(
+                    "{} is not connected to Halyard yet: connect it in Settings → Agents",
+                    agent.name
+                ));
+            }
+        }
         let approver: Arc<dyn MergeApprover> = Arc::new(UiApprover {
             tx: self.approvals.clone(),
         });
@@ -361,11 +372,17 @@ impl AppModel {
         let cfg = write_claude_mcp_config(&server, &run_dir)?;
         let req = orchestrator_request(&p, &agents, cfg, String::new(), None);
         let cmd = adapter_for(orchestrator_spec(&agent)).interactive_command(&req);
+        let mut env = cmd.env;
+        if bridged {
+            // Only this process (and what it starts) can reach the server through the bridge.
+            env.push((orch_mcp::bridge::URL_ENV.into(), server.url()));
+            env.push((orch_mcp::bridge::TOKEN_ENV.into(), server.token.clone()));
+        }
         let spawn = SpawnOptions {
             program: cmd.program,
             args: cmd.args,
             cwd: Some(cmd.cwd),
-            env: cmd.env,
+            env,
         };
         self.orchestrators.insert(
             project,
@@ -398,6 +415,66 @@ impl AppModel {
 
     pub fn diff(&self, id: TaskId) -> Result<String> {
         self.rt.diff(id)
+    }
+
+    /// Choose which agent runs as a project's orchestrator (takes effect on the next start).
+    pub fn set_orchestrator_agent(
+        &mut self,
+        project: ProjectId,
+        agent: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if !self.rt.agents().iter().any(|a| a.name == agent) {
+            return Err(anyhow!("no agent named '{agent}'"));
+        }
+        let p = self
+            .projects
+            .iter_mut()
+            .find(|p| p.id == project)
+            .ok_or_else(|| anyhow!("unknown project"))?;
+        p.orchestrator_agent = agent.to_string();
+        self.rt.store().upsert_project(p)?;
+        cx.emit(ModelEvent::ProjectsChanged);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Whether `agent` can be the orchestrator (see [`mcp_link`]); runs the agent's CLI.
+    pub fn agent_link_async(
+        &self,
+        agent: AgentSpec,
+    ) -> impl std::future::Future<Output = McpLink> + 'static {
+        let job = self
+            .tokio
+            .spawn_blocking(move || match mcp_link::current_exe() {
+                Ok(exe) => mcp_link::status(&agent, &exe),
+                Err(e) => McpLink::Unknown(format!("cannot locate the Halyard binary: {e}")),
+            });
+        async move {
+            job.await
+                .unwrap_or_else(|e| McpLink::Unknown(e.to_string()))
+        }
+    }
+
+    /// The command that would connect `agent` (shown to the user before running it).
+    pub fn connect_command(agent: &AgentSpec) -> Option<Vec<String>> {
+        let exe = mcp_link::current_exe().ok()?;
+        mcp_link::connect_command(agent, &exe)
+    }
+
+    /// The command that would disconnect `agent`.
+    pub fn disconnect_command(agent: &AgentSpec) -> Option<Vec<String>> {
+        mcp_link::disconnect_command(agent)
+    }
+
+    /// Run a connect/disconnect command (from [`Self::connect_command`] or
+    /// [`Self::disconnect_command`]) on a worker thread; Ok(output) or Err(message).
+    pub fn run_link_command_async(
+        &self,
+        cmd: Vec<String>,
+    ) -> impl std::future::Future<Output = Result<String, String>> + 'static {
+        let job = self.tokio.spawn_blocking(move || mcp_link::run(&cmd));
+        async move { job.await.map_err(|e| e.to_string())? }
     }
 
     /// [`Self::merge_task`] on a worker thread, so git does not block the UI.
