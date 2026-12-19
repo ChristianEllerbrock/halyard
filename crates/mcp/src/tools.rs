@@ -81,6 +81,35 @@ impl OrchestratorTools {
         self
     }
 
+    /// For the given tasks: the outcomes of merges the user answered (each reported once, then
+    /// forgotten) and the ids still waiting for the user's approval.
+    pub(crate) fn take_merge_outcomes(
+        &self,
+        ids: &[TaskId],
+    ) -> (Vec<serde_json::Value>, Vec<String>) {
+        let mut merges = self.merges.lock().expect("merges lock");
+        let mut done = Vec::new();
+        let mut waiting = Vec::new();
+        for id in ids {
+            let Some(rx) = merges.get(id) else { continue };
+            let outcome = rx.borrow().clone();
+            match outcome {
+                None => waiting.push(id.to_string()),
+                Some(outcome) => {
+                    merges.remove(id);
+                    let (ok, text) = match outcome {
+                        Ok(t) => (true, t),
+                        Err(t) => (false, t),
+                    };
+                    done.push(serde_json::json!({
+                        "id": id.to_string(), "merged": ok, "outcome": text,
+                    }));
+                }
+            }
+        }
+        (done, waiting)
+    }
+
     /// Parse an id and check the task belongs to this server's project.
     pub(crate) fn own_task(&self, id: &str) -> Result<Task, String> {
         let id: TaskId = id
@@ -262,8 +291,10 @@ impl OrchestratorTools {
 
     #[tool(
         description = "Block until all given tasks have stopped working (state review, done, \
-        failed or cancelled), or at most 45 seconds. Returns their current state; if all_settled \
-        is false, call it again to keep waiting. Prefer this over polling get_task."
+        failed or cancelled) and none of them has a merge waiting for the user's approval, or \
+        at most 45 seconds. Returns their current state and the outcome of merges the user \
+        answered since; if all_settled is false, call it again to keep waiting. Prefer this \
+        over polling get_task."
     )]
     async fn wait_for_tasks(
         &self,
@@ -276,16 +307,29 @@ impl OrchestratorTools {
             .collect::<Result<Vec<_>, _>>()?;
         let limit = self.call_limit.as_secs().max(1);
         let secs = p.timeout_seconds.unwrap_or(limit).clamp(1, limit);
-        let tasks = self
-            .rt
-            .wait_for(&ids, Duration::from_secs(secs))
-            .await
-            .map_err(err)?;
-        let all_settled = tasks.iter().all(|t| t.state.is_settled());
-        to_json(&serde_json::json!({
-            "all_settled": all_settled,
-            "tasks": tasks.iter().map(TaskView::from).collect::<Vec<_>>(),
-        }))
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            // Short slices so a merge the user answers is noticed within a second.
+            let slice = remaining.min(Duration::from_secs(1));
+            let started = tokio::time::Instant::now();
+            let tasks = self.rt.wait_for(&ids, slice).await.map_err(err)?;
+            let (merges, waiting) = self.take_merge_outcomes(&ids);
+            let all_settled = tasks.iter().all(|t| t.state.is_settled()) && waiting.is_empty();
+            if all_settled || !merges.is_empty() || remaining.is_zero() {
+                return to_json(&serde_json::json!({
+                    "all_settled": all_settled,
+                    "tasks": tasks.iter().map(TaskView::from).collect::<Vec<_>>(),
+                    "merges": merges,
+                    "merges_awaiting_approval": waiting,
+                }));
+            }
+            // wait_for returns at once when every task is settled; only merges are pending.
+            let spent = started.elapsed();
+            if spent < slice {
+                tokio::time::sleep(slice - spent).await;
+            }
+        }
     }
 
     #[tool(
@@ -480,8 +524,9 @@ impl OrchestratorTools {
             }
             Err(_) => Ok(format!(
                 "Waiting for the user to approve the merge of task {} in the app. It merges as \
-                 soon as they approve. Call merge_task on it again later to get the outcome (the \
-                 user is not asked twice); meanwhile you can continue with other work.",
+                 soon as they approve. To learn the outcome, include this task in wait_for_tasks (it \
+                 waits for the user's answer) or call merge_task on it again later (the user is \
+                 not asked twice); meanwhile you can continue with other work.",
                 task.id
             )),
         }

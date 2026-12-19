@@ -453,3 +453,73 @@ async fn slow_approval_returns_waiting_then_outcome_without_asking_twice() {
     assert_eq!(t["state"], "done");
     server.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_for_tasks_reports_a_merge_the_user_approves_later() {
+    let (rt, p, server) = start().await;
+    server.shutdown();
+    let approver = Arc::new(GatedApprove(Default::default()));
+    let server = orch_mcp::serve_with_call_limit(
+        rt.clone(),
+        p.id,
+        approver.clone(),
+        std::time::Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    let c = connect(&server).await;
+    let created = call(
+        &c,
+        "create_task",
+        serde_json::json!({"title": "t", "description": "x", "agent": "fake"}),
+    )
+    .await;
+    let id = serde_json::from_str::<serde_json::Value>(&text(&created)).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let wait = |c| {
+        let id = id.clone();
+        async move {
+            let w = call(c, "wait_for_tasks", serde_json::json!({"ids": [id]})).await;
+            serde_json::from_str::<serde_json::Value>(&text(&w)).unwrap()
+        }
+    };
+    let mut settled = false;
+    for _ in 0..20 {
+        if wait(&c).await["all_settled"] == serde_json::json!(true) {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled);
+
+    let first = call(&c, "merge_task", serde_json::json!({"id": id})).await;
+    assert!(text(&first).contains("Waiting for the user"));
+    // A task whose merge awaits the user is not settled.
+    let v = wait(&c).await;
+    assert_eq!(v["all_settled"], false, "{v}");
+    assert_eq!(v["merges_awaiting_approval"][0], id.as_str());
+
+    // The user approves while the orchestrator waits: the wait returns with the outcome.
+    let tx = approver.0.lock().unwrap().pop().unwrap();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        tx.send(true).unwrap();
+    });
+    let v = wait(&c).await;
+    assert_eq!(v["merges"][0]["id"], id.as_str(), "{v}");
+    assert_eq!(v["merges"][0]["merged"], true, "{v}");
+    assert!(
+        v["merges"][0]["outcome"]
+            .as_str()
+            .unwrap()
+            .starts_with("merged as ")
+    );
+    assert_eq!(v["all_settled"], true, "{v}");
+    assert_eq!(v["tasks"][0]["state"], "done", "{v}");
+    // Reported once.
+    let v = wait(&c).await;
+    assert_eq!(v["merges"], serde_json::json!([]), "{v}");
+    server.shutdown();
+}
