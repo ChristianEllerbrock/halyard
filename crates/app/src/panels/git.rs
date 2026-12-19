@@ -277,6 +277,10 @@ impl GitPanel {
 }
 
 impl gpui_kit::base::dock::Panel for GitPanel {
+    fn closable(&self, _: &gpui_kit::gpui::App) -> bool {
+        false
+    }
+
     fn panel_name(&self) -> &'static str {
         "git"
     }

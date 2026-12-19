@@ -278,6 +278,10 @@ fn build_tree(paths: &[String]) -> Vec<TreeItem> {
 }
 
 impl gpui_kit::base::dock::Panel for FilesPanel {
+    fn closable(&self, _: &gpui_kit::gpui::App) -> bool {
+        false
+    }
+
     fn panel_name(&self) -> &'static str {
         "files"
     }

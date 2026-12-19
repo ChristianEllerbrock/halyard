@@ -110,6 +110,10 @@ fn elapsed(task: &Task) -> String {
 }
 
 impl gpui_kit::base::dock::Panel for BoardPanel {
+    fn closable(&self, _: &gpui_kit::gpui::App) -> bool {
+        false
+    }
+
     fn panel_name(&self) -> &'static str {
         "board"
     }

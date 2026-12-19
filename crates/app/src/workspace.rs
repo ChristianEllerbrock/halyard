@@ -25,9 +25,10 @@ use std::sync::Arc;
 
 type RemoveTab = Rc<dyn Fn(&mut DockArea, &mut Window, &mut Context<DockArea>)>;
 
-/// A project's center tab, kept alive while it is out of the dock.
+/// A project's tab (center or bottom), kept alive while it is out of the dock.
 struct OwnedTab {
     project: ProjectId,
+    placement: DockPlacement,
     view: Arc<dyn PanelView>,
     /// Takes the tab out of the dock (removal needs the typed entity).
     remove: RemoveTab,
@@ -36,7 +37,8 @@ struct OwnedTab {
 #[derive(Default)]
 struct Stash {
     tabs: Vec<PanelId>,
-    active: Option<PanelId>,
+    /// The active tab of each tab group, among the stashed ones.
+    active: Vec<PanelId>,
 }
 
 pub struct Workspace {
@@ -47,14 +49,15 @@ pub struct Workspace {
     tabs: HashMap<OpenTarget, PanelId>,
     /// Per project, the tab that file clicks in the History details reuse.
     preview: HashMap<ProjectId, (PanelId, Entity<DiffPanel>)>,
-    /// Center tabs that belong to a project. Only the selected project's tabs are in the
-    /// dock; switching projects takes the others out and keeps them here for later.
+    /// Center and bottom tabs that belong to a project. Only the selected project's tabs
+    /// are in the dock; switching projects takes the others out and keeps them here.
     owned: HashMap<PanelId, OwnedTab>,
     /// Per project, its tabs in order and the active one, while another project is shown.
     stashed: HashMap<ProjectId, Stash>,
     /// The project whose tabs are in the dock.
     shown_project: Option<ProjectId>,
     board: PanelId,
+    shell: PanelId,
     orchestrator_terms: HashMap<ProjectId, Entity<TerminalPanel>>,
     error: Option<String>,
 }
@@ -62,9 +65,8 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = AppModel::global(cx);
-        let dock = cx.new(|cx| {
-            DockArea::new("halyard", Some(1), window, cx).with_renderer(DockSkin::new(cx))
-        });
+        let (dock, skin) = DockSkin::dock_area("halyard", Some(1), window, cx);
+        skin.set_close_button_visible(true, cx);
         let projects = cx.new(ProjectsPanel::new);
         let files = cx.new(|cx| FilesPanel::new(window, cx));
         let git = cx.new(|cx| GitPanel::new(window, cx));
@@ -72,6 +74,7 @@ impl Workspace {
         let board_id = PanelId::from(board.entity_id());
         let inspector = cx.new(InspectorPanel::new);
         let shell = cx.new(|cx| TerminalPanel::shell("Shell", shell_cwd(), cx));
+        let shell_id = PanelId::from(shell.entity_id());
 
         dock.update(cx, |area, cx| {
             area.set_center(
@@ -139,6 +142,7 @@ impl Workspace {
             stashed: HashMap::new(),
             shown_project: None,
             board: board_id,
+            shell: shell_id,
             orchestrator_terms: HashMap::new(),
             error: None,
         }
@@ -235,6 +239,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PanelId {
+        self.add_tab(panel, project, DockPlacement::Center, window, cx)
+    }
+
+    fn add_tab<P: Panel>(
+        &mut self,
+        panel: Entity<P>,
+        project: Option<ProjectId>,
+        placement: DockPlacement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PanelId {
         let view = panel_handle(panel.clone());
         let id = view.panel_id(cx);
         if let Some(project) = project {
@@ -247,13 +262,14 @@ impl Workspace {
                 id,
                 OwnedTab {
                     project,
+                    placement,
                     view: view.clone(),
                     remove,
                 },
             );
         }
         self.dock.update(cx, |area, cx| {
-            area.add_panel_view(view, DockPlacement::Center, None, window, cx);
+            area.add_panel_view(view, placement, None, window, cx);
         });
         id
     }
@@ -295,23 +311,26 @@ impl Workspace {
         }
         self.shown_project = Some(project);
 
-        // Forget tabs the user closed (neither in the dock nor stashed).
+        // Every tab in the center and bottom, and each tab group's active one.
         let (in_dock, actives) = {
             let area = self.dock.read(cx);
             let mut ids = Vec::new();
             let mut actives = Vec::new();
-            if let Some(tree) = area.layout(DockPlacement::Center) {
-                ids = tree.panels().collect();
-                tree.root().walk(&mut |node| {
-                    if let PaneRef::Tabs { panels, active_ix } = node.kind()
-                        && let Some(id) = panels.get(active_ix)
-                    {
-                        actives.push(*id);
-                    }
-                });
+            for placement in [DockPlacement::Center, DockPlacement::Bottom] {
+                if let Some(tree) = area.layout(placement) {
+                    ids.extend(tree.panels());
+                    tree.root().walk(&mut |node| {
+                        if let PaneRef::Tabs { panels, active_ix } = node.kind()
+                            && let Some(id) = panels.get(active_ix)
+                        {
+                            actives.push(*id);
+                        }
+                    });
+                }
             }
             (ids, actives)
         };
+        // Forget tabs the user closed (neither in the dock nor stashed).
         let stashed: Vec<PanelId> = self.stashed.values().flat_map(|s| s.tabs.clone()).collect();
         self.owned
             .retain(|id, _| in_dock.contains(id) || stashed.contains(id));
@@ -327,24 +346,34 @@ impl Workspace {
             let stash = self.stashed.entry(tab.project).or_default();
             stash.tabs.push(*id);
             if actives.contains(id) {
-                stash.active = Some(*id);
+                stash.active.push(*id);
             }
             let remove = tab.remove.clone();
             self.dock.update(cx, |area, cx| remove(area, window, cx));
         }
 
-        // Bring back this project's tabs.
+        // Bring back this project's tabs, then the tabs that were active.
         let back = self.stashed.remove(&project).unwrap_or_default();
         for id in &back.tabs {
             if let Some(tab) = self.owned.get(id) {
-                let view = tab.view.clone();
+                let (view, placement) = (tab.view.clone(), tab.placement);
                 self.dock.update(cx, |area, cx| {
-                    area.add_panel_view(view, DockPlacement::Center, None, window, cx)
+                    area.add_panel_view(view, placement, None, window, cx)
                 });
             }
         }
-        let active = back.active.unwrap_or(self.board);
-        self.select_tab(active, window, cx);
+        for (placement, fallback) in [
+            (DockPlacement::Center, self.board),
+            (DockPlacement::Bottom, self.shell),
+        ] {
+            let active = back
+                .active
+                .iter()
+                .copied()
+                .find(|id| self.owned.get(id).map(|t| t.placement) == Some(placement))
+                .unwrap_or(fallback);
+            self.select_tab(active, window, cx);
+        }
     }
 
     /// Start the selected project's orchestrator in a bottom terminal tab.
@@ -353,7 +382,17 @@ impl Workspace {
         let Some(project) = self.model.read(cx).selected_project() else {
             return;
         };
-        if self.orchestrator_terms.contains_key(&project) {
+        // Started before and its tab closed: show it again.
+        if let Some(term) = self.orchestrator_terms.get(&project).cloned() {
+            self.add_tab(
+                term.clone(),
+                Some(project),
+                DockPlacement::Bottom,
+                window,
+                cx,
+            );
+            term.read(cx).focus_handle_clone().focus(window, cx);
+            cx.notify();
             return;
         }
         let name = self
@@ -367,15 +406,13 @@ impl Workspace {
                 let term =
                     cx.new(|cx| TerminalPanel::new(format!("Orchestrator · {name}"), spawn, cx));
                 self.orchestrator_terms.insert(project, term.clone());
-                self.dock.update(cx, |area, cx| {
-                    area.add_panel_view(
-                        panel_handle(term.clone()),
-                        DockPlacement::Bottom,
-                        None,
-                        window,
-                        cx,
-                    );
-                });
+                self.add_tab(
+                    term.clone(),
+                    Some(project),
+                    DockPlacement::Bottom,
+                    window,
+                    cx,
+                );
                 term.read(cx).focus_handle_clone().focus(window, cx);
             }
             Err(e) => self.error = Some(format!("{e:#}")),
@@ -409,9 +446,17 @@ impl Workspace {
         if tokens > 0 {
             summary.push_str(&format!(" · {}", fmt_tokens(tokens)));
         }
-        let started = project
+        let term = project
             .as_ref()
-            .is_some_and(|p| self.orchestrator_terms.contains_key(&p.id));
+            .and_then(|p| self.orchestrator_terms.get(&p.id));
+        let started = term.is_some();
+        // A started orchestrator whose tab was closed keeps running; offer to show it.
+        let shown = term.is_some_and(|t| {
+            self.dock
+                .read(cx)
+                .panel(PanelId::from(t.entity_id()))
+                .is_some()
+        });
 
         // The toolbar is the window's title bar (traffic lights inside it), as in Zed.
         let bar = div()
@@ -442,11 +487,15 @@ impl Workspace {
             .when_some(self.error.clone(), |el, e| {
                 el.child(div().text_sm().text_color(theme.danger).child(e))
             })
-            .when(project.is_some() && !started, |el| {
+            .when(project.is_some() && !shown, |el| {
                 el.child(
                     Button::new("start-orchestrator")
                         .primary()
-                        .label("Start orchestrator")
+                        .label(if started {
+                            "Show orchestrator"
+                        } else {
+                            "Start orchestrator"
+                        })
                         .small()
                         .on_click(
                             cx.listener(|this, _, window, cx| this.start_orchestrator(window, cx)),

@@ -46,6 +46,8 @@ pub struct TerminalPanel {
     marked_text: Option<String>,
     /// Wheel movement not yet worth a whole line.
     scroll_rest: f32,
+    /// Whether the tab shows a close button (the shared shell's does not).
+    closable: bool,
 }
 
 impl TerminalPanel {
@@ -70,6 +72,7 @@ impl TerminalPanel {
             last_bounds: None,
             marked_text: None,
             scroll_rest: 0.,
+            closable: true,
         };
         this.start_polling(cx);
         this
@@ -82,7 +85,7 @@ impl TerminalPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let program = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-        Self::new(
+        let mut this = Self::new(
             title,
             SpawnOptions {
                 program,
@@ -91,7 +94,9 @@ impl TerminalPanel {
                 env: vec![],
             },
             cx,
-        )
+        );
+        this.closable = false;
+        this
     }
 
     pub fn focus_handle_clone(&self) -> FocusHandle {
@@ -395,6 +400,10 @@ impl EntityInputHandler for TerminalPanel {
 }
 
 impl gpui_kit::base::dock::Panel for TerminalPanel {
+    fn closable(&self, _: &App) -> bool {
+        self.closable
+    }
+
     fn panel_name(&self) -> &'static str {
         "terminal"
     }

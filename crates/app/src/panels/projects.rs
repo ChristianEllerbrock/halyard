@@ -87,6 +87,10 @@ fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 impl gpui_kit::base::dock::Panel for ProjectsPanel {
+    fn closable(&self, _: &gpui_kit::gpui::App) -> bool {
+        false
+    }
+
     fn panel_name(&self) -> &'static str {
         "projects"
     }

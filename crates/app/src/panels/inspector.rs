@@ -185,6 +185,10 @@ fn field(label: &'static str, value: impl IntoElement, muted: Hsla) -> gpui_kit:
 }
 
 impl gpui_kit::base::dock::Panel for InspectorPanel {
+    fn closable(&self, _: &gpui_kit::gpui::App) -> bool {
+        false
+    }
+
     fn panel_name(&self) -> &'static str {
         "inspector"
     }
