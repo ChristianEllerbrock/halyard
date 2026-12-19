@@ -601,6 +601,68 @@ impl Runtime {
         Ok(self.store.list_events(id, after_seq)?)
     }
 
+    /// The project's task branches that still exist and were never merged:
+    /// (task title, branch). Removing the project with git cleanup deletes their work.
+    pub fn unmerged_branches(&self, project: ProjectId) -> Result<Vec<(String, String)>> {
+        let p = self.project(project)?;
+        let Ok(repo) = Repo::open(&p.root) else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .store
+            .list_tasks(project)?
+            .into_iter()
+            .filter(|t| t.merged_commit.is_none())
+            .filter_map(|t| Some((t.title, t.branch?)))
+            .filter(|(_, b)| repo.branch_exists(b))
+            .collect())
+    }
+
+    /// Remove a project from Halyard: its tasks and their threads. The folder and its git
+    /// history stay; with `clean_git` the tasks' worktrees and branches are deleted too.
+    /// Refused while one of its tasks runs. Returns what could not be cleaned up.
+    pub fn remove_project(&self, project: ProjectId, clean_git: bool) -> Result<Vec<String>> {
+        let p = self.project(project)?;
+        let tasks = self.store.list_tasks(project)?;
+        let running: Vec<String> = tasks
+            .iter()
+            .filter(|t| t.state == TaskState::Running || self.is_running(t.id))
+            .map(|t| t.title.clone())
+            .collect();
+        if !running.is_empty() {
+            bail!(
+                "these tasks are still running; cancel them first: {}",
+                list_some(&running, 8)
+            );
+        }
+        let mut problems = Vec::new();
+        if clean_git {
+            match Repo::open(&p.root) {
+                Ok(repo) => {
+                    for t in &tasks {
+                        if let Some(wt) = t.worktree.as_ref().filter(|w| w.exists())
+                            && let Err(e) = repo.remove_worktree(wt, true)
+                        {
+                            problems.push(format!("worktree {}: {e}", wt.display()));
+                        }
+                        if let Some(b) = t.branch.as_ref().filter(|b| repo.branch_exists(b))
+                            && let Err(e) = repo.delete_branch(b, true)
+                        {
+                            problems.push(format!("branch {b}: {e}"));
+                        }
+                    }
+                }
+                Err(e) => problems.push(format!(
+                    "{} is no longer a git repository ({e}); nothing was cleaned up there",
+                    p.root.display()
+                )),
+            }
+        }
+        self.store.delete_project(project)?;
+        self.bus.publish(BusEvent::ProjectRemoved(project));
+        Ok(problems)
+    }
+
     pub fn is_running(&self, id: TaskId) -> bool {
         self.running.lock().expect("running lock").contains_key(&id)
     }

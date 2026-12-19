@@ -78,6 +78,7 @@ gpui_kit::assets::icon_assets!(
         Columns2,
         FilePen,
         FilePlus,
+        FolderMinus,
         FolderSearch,
         FolderPlus,
         GitBranch,

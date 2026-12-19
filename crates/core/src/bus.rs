@@ -1,11 +1,13 @@
 //! In-process event bus. The UI, MCP server and runtime all subscribe to it.
 
-use crate::model::{AgentEvent, Project, Task, TaskId};
+use crate::model::{AgentEvent, Project, ProjectId, Task, TaskId};
 use tokio::sync::broadcast;
 
 #[derive(Debug, Clone)]
 pub enum BusEvent {
     ProjectChanged(Project),
+    /// A project was removed from Halyard, with its tasks.
+    ProjectRemoved(ProjectId),
     /// A task was created or any of its fields changed. Carries the full new value.
     TaskChanged(Task),
     Agent(AgentEvent),

@@ -414,3 +414,55 @@ async fn merge_is_blocked_by_overlapping_uncommitted_changes() {
         MergeOutcome::Merged { .. }
     ));
 }
+
+/// Two finished, unmerged tasks in one project (their worktrees and branches exist).
+async fn project_with_unmerged_tasks() -> (Arc<Runtime>, Project, Vec<Task>) {
+    let a = fake_agent("writer", r#"echo "$PROMPT" > out.txt"#, true);
+    let (rt, p) = setup(vec![a]);
+    let ids: Vec<TaskId> = ["one", "two"]
+        .iter()
+        .map(|d| {
+            rt.create_task(p.id, new_task("writer", d, vec![]))
+                .unwrap()
+                .id
+        })
+        .collect();
+    rt.start_ready(p.id).unwrap();
+    let tasks = rt.wait_for(&ids, WAIT).await.unwrap();
+    assert!(tasks.iter().all(|t| t.state == TaskState::Review));
+    (rt, p, tasks)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_project_cleans_its_worktrees_and_branches() {
+    let (rt, p, tasks) = project_with_unmerged_tasks().await;
+    let mut unmerged = rt.unmerged_branches(p.id).unwrap();
+    unmerged.sort();
+    assert_eq!(unmerged.len(), 2);
+    assert_eq!(unmerged[0].0, "task one");
+
+    let problems = rt.remove_project(p.id, true).unwrap();
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(rt.unmerged_branches(p.id).is_err(), "the project is gone");
+    assert!(rt.task(tasks[0].id).is_err(), "tasks go with the project");
+    let repo = Repo::open(&p.root).unwrap();
+    for t in &tasks {
+        assert!(!t.worktree.as_ref().unwrap().exists());
+        assert!(!repo.branch_exists(t.branch.as_ref().unwrap()));
+    }
+    // The folder and its history stay.
+    assert!(p.root.join(".git").exists());
+    assert!(!repo.log("HEAD", 1).unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_project_without_cleanup_leaves_git_alone() {
+    let (rt, p, tasks) = project_with_unmerged_tasks().await;
+    assert!(rt.remove_project(p.id, false).unwrap().is_empty());
+    assert!(rt.unmerged_branches(p.id).is_err(), "the project is gone");
+    let repo = Repo::open(&p.root).unwrap();
+    for t in &tasks {
+        assert!(t.worktree.as_ref().unwrap().exists());
+        assert!(repo.branch_exists(t.branch.as_ref().unwrap()));
+    }
+}

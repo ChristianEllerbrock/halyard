@@ -174,6 +174,20 @@ impl Repo {
         Ok(list)
     }
 
+    /// Whether a local branch of this name exists.
+    pub fn branch_exists(&self, branch: &str) -> bool {
+        git(
+            &self.root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ],
+        )
+        .is_ok()
+    }
+
     pub fn delete_branch(&self, branch: &str, force: bool) -> Result<()> {
         let flag = if force { "-D" } else { "-d" };
         git(&self.root, &["branch", flag, branch])?;

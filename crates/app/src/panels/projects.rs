@@ -275,13 +275,27 @@ impl ProjectsPanel {
                         );
                     }
                     let this = this.clone();
-                    menu.separator().item(
-                        PopupMenuItem::new("Add project\u{2026}")
-                            .icon(IconName::FolderPlus)
-                            .on_click(move |_, _, cx| {
-                                let _ = this.update(cx, |this, cx| this.pick_folder(cx));
-                            }),
-                    )
+                    let model = switcher_model.clone();
+                    menu.separator()
+                        .item(
+                            PopupMenuItem::new("Add project\u{2026}")
+                                .icon(IconName::FolderPlus)
+                                .on_click(move |_, _, cx| {
+                                    let _ = this.update(cx, |this, cx| this.pick_folder(cx));
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Remove project\u{2026}")
+                                .icon(IconName::FolderMinus)
+                                .disabled(selected_project.is_none())
+                                .on_click(move |_, _, cx| {
+                                    if let Some(p) = selected_project {
+                                        model.update(cx, |_, cx| {
+                                            cx.emit(ModelEvent::AskRemoveProject(p))
+                                        });
+                                    }
+                                }),
+                        )
                 }),
         );
 

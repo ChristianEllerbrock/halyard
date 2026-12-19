@@ -46,6 +46,10 @@ pub enum ModelEvent {
     CenterViewChanged,
     /// A tab's right-click menu: close tabs of its group.
     CloseTabs(PanelId, CloseTabs),
+    /// "Remove project…" was chosen: the workspace asks for confirmation.
+    AskRemoveProject(ProjectId),
+    /// A project was removed from Halyard: its tabs close.
+    ProjectRemoved(ProjectId),
     /// A tab changed what it saves in the layout (e.g. a Markdown file's preview).
     TabStateChanged,
 }
@@ -267,6 +271,7 @@ impl AppModel {
                 }
                 cx.emit(ModelEvent::ProjectsChanged);
             }
+            BusEvent::ProjectRemoved(id) => self.forget_project(id, cx),
             BusEvent::TaskChanged(t) => {
                 let id = t.id;
                 self.tasks.insert(id, t);
@@ -361,6 +366,71 @@ impl AppModel {
 
     pub fn has_orchestrator(&self, project: ProjectId) -> bool {
         self.orchestrators.contains_key(&project)
+    }
+
+    // ----- removing a project -----
+
+    /// The project's task branches that still exist and were never merged (title, branch).
+    pub fn unmerged_branches(&self, project: ProjectId) -> Vec<(String, String)> {
+        self.rt.unmerged_branches(project).unwrap_or_default()
+    }
+
+    /// Remove a project from Halyard (see `Runtime::remove_project`). The caller makes
+    /// sure its orchestrator is not running. Returns what git cleanup could not do.
+    pub fn remove_project(
+        &mut self,
+        project: ProjectId,
+        clean_git: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<Vec<String>> {
+        let waiting: Vec<String> = self
+            .pending_merges
+            .keys()
+            .filter_map(|t| self.tasks.get(t))
+            .filter(|t| t.project_id == project)
+            .map(|t| t.title.clone())
+            .collect();
+        if !waiting.is_empty() {
+            return Err(anyhow!(
+                "a merge waits for your approval; approve or decline it first: {}",
+                waiting.join(", ")
+            ));
+        }
+        let problems = self.enter(|| self.rt.remove_project(project, clean_git))?;
+        self.forget_project(project, cx);
+        Ok(problems)
+    }
+
+    /// Drop a removed project and everything of it the model holds.
+    fn forget_project(&mut self, project: ProjectId, cx: &mut Context<Self>) {
+        let Some(ix) = self.projects.iter().position(|p| p.id == project) else {
+            return;
+        };
+        self.projects.remove(ix);
+        let gone: Vec<TaskId> = self
+            .tasks
+            .values()
+            .filter(|t| t.project_id == project)
+            .map(|t| t.id)
+            .collect();
+        for t in &gone {
+            self.tasks.remove(t);
+            self.clocks.remove(t);
+        }
+        if let Some(s) = self.orchestrators.remove(&project) {
+            s.server.shutdown();
+        }
+        if self.selected_task.is_some_and(|t| gone.contains(&t)) {
+            self.selected_task = None;
+        }
+        if self.selected_project == Some(project) {
+            self.selected_project = self.projects.first().map(|p| p.id);
+            self.selected_commit = None;
+            cx.emit(ModelEvent::SelectionChanged);
+        }
+        cx.emit(ModelEvent::ProjectRemoved(project));
+        cx.emit(ModelEvent::ProjectsChanged);
+        cx.notify();
     }
 
     // ----- selection -----

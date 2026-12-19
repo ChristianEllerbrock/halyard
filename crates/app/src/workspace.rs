@@ -16,7 +16,10 @@ use gpui_kit::base::dock::{
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::TitleBar;
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dock::{DockSkin, Panel, panel_handle};
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::gpui::{
@@ -24,6 +27,7 @@ use gpui_kit::gpui::{
     Styled as _, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 use orch_core::model::{ProjectId, TaskId};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -124,6 +128,8 @@ impl Workspace {
                             this.open_thread(task, window, cx);
                         }
                     }
+                    ModelEvent::AskRemoveProject(p) => this.ask_remove_project(*p, window, cx),
+                    ModelEvent::ProjectRemoved(p) => this.drop_project_tabs(*p, window, cx),
                     ModelEvent::Open(target) => this.open_target(target.clone(), window, cx),
                     ModelEvent::Preview(target) => this.preview(target.clone(), window, cx),
                     // The displayed tab changed (the dock does not always report that).
@@ -626,6 +632,170 @@ impl Workspace {
                 .unwrap_or(fallback);
             self.select_tab(active, window, cx);
         }
+        self.schedule_save(cx);
+    }
+
+    /// Whether the project's orchestrator CLI is still running.
+    fn orchestrator_alive(&self, project: ProjectId, cx: &gpui_kit::gpui::App) -> bool {
+        self.orchestrator_terms
+            .get(&project)
+            .and_then(|t| t.read(cx).session().cloned())
+            .is_some_and(|s| s.exit_status().is_none())
+    }
+
+    /// "Remove project…": confirm, then remove the project from Halyard.
+    fn ask_remove_project(
+        &mut self,
+        project: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let model = self.model.read(cx);
+        let Some(name) = model.project(project).map(|p| p.name.clone()) else {
+            return;
+        };
+        let tasks = model.tasks_of(project);
+        let count = tasks.len();
+        let running: Vec<String> = tasks
+            .iter()
+            .filter(|t| t.state == orch_core::model::TaskState::Running)
+            .map(|t| t.title.clone())
+            .collect();
+        let unmerged = model.unmerged_branches(project);
+        let orchestrator = self.orchestrator_alive(project, cx);
+        let mut blockers = Vec::new();
+        if orchestrator {
+            blockers.push(
+                "Its orchestrator is still running. Quit it in its terminal tab first.".to_string(),
+            );
+        }
+        if !running.is_empty() {
+            blockers.push(format!(
+                "These tasks are still running; cancel them first: {}.",
+                running.join(", ")
+            ));
+        }
+        let clean = Rc::new(Cell::new(true));
+        let this = cx.entity().downgrade();
+        let model = self.model.clone();
+        let tasks_text = match count {
+            0 => "It has no tasks.".to_string(),
+            1 => "Its task and the task's thread are deleted from Halyard.".to_string(),
+            n => format!("Its {n} tasks and their threads are deleted from Halyard."),
+        };
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let theme = cx.theme().clone();
+            let blocked = !blockers.is_empty();
+            let mut body = div().flex().flex_col().gap_2().text_sm().child(format!(
+                "{tasks_text} The folder, its files and its git history are not touched."
+            ));
+            if blocked {
+                for b in &blockers {
+                    body = body.child(div().text_color(theme.danger).child(b.clone()));
+                }
+            } else {
+                let c = clean.clone();
+                body = body.child(
+                    Checkbox::new("remove-clean-git")
+                        .checked(clean.get())
+                        .label("Also delete the task worktrees and their halyard/\u{2026} branches")
+                        .on_click(move |checked, window, _| {
+                            c.set(*checked);
+                            window.refresh();
+                        }),
+                );
+                if clean.get() && !unmerged.is_empty() {
+                    let mut list = div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .pl_6()
+                        .text_color(theme.warning)
+                        .child("These branches were never merged; their work is deleted:");
+                    for (title, branch) in &unmerged {
+                        list = list.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .child(branch.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(theme.muted_foreground)
+                                        .child(title.clone()),
+                                ),
+                        );
+                    }
+                    body = body.child(list);
+                }
+            }
+            let (this, model, clean) = (this.clone(), model.clone(), clean.clone());
+            let alert = alert
+                .title(format!("Remove {name} from Halyard?"))
+                .child(body)
+                .show_cancel(true);
+            if blocked {
+                alert.ok_text("Close").show_cancel(false)
+            } else {
+                alert
+                    .ok_text("Remove project")
+                    .ok_variant(ButtonVariant::Danger)
+                    .on_ok(move |_, window, cx| {
+                        let res =
+                            model.update(cx, |m, cx| m.remove_project(project, clean.get(), cx));
+                        let _ = this.update(cx, |this, cx| {
+                            this.error = match res {
+                                Ok(problems) if problems.is_empty() => None,
+                                Ok(problems) => Some(format!(
+                                    "Project removed, but cleanup was incomplete: {}",
+                                    problems.join("; ")
+                                )),
+                                Err(e) => Some(format!("{e:#}")),
+                            };
+                            cx.notify();
+                        });
+                        window.refresh();
+                        true
+                    })
+            }
+        });
+    }
+
+    /// Close every tab of a removed project, in the dock or stashed.
+    fn drop_project_tabs(
+        &mut self,
+        project: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.stashed.remove(&project);
+        let gone: Vec<PanelId> = self
+            .owned
+            .iter()
+            .filter(|(_, t)| t.project == project)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &gone {
+            if let Some(tab) = self.owned.remove(id)
+                && self.dock.read(cx).panel(*id).is_some()
+            {
+                self.dock
+                    .update(cx, |area, cx| (tab.remove)(area, window, cx));
+            }
+            self.closers.remove(id);
+        }
+        self.threads.retain(|_, id| !gone.contains(id));
+        self.tabs.retain(|_, id| !gone.contains(id));
+        self.preview.remove(&project);
+        self.orchestrator_terms.remove(&project);
+        if self.shown_project == Some(project) {
+            self.shown_project = None;
+        }
+        self.sync_project(window, cx);
         self.schedule_save(cx);
     }
 

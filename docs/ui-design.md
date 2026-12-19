@@ -62,6 +62,10 @@ Modeled on Zed's agent panel (`panels/thread.rs`, tool recognition in `panels/to
 - **Default model per AI** (AIs page): a menu of the models the CLI lists, or "CLI default". Stored in the database's `settings` table (`agent.<name>.default_model`). It is used for tasks that name no model (the task then records it, so the board shows it) and for that AI's orchestrator runs; `list_agents` tells the orchestrator. A model named for a task always wins.
 - **Project settings** are not in this window; they will belong to the project (planned).
 
+## Removing a project
+
+"Remove project…" in the project switcher menu removes the selected project from Halyard after a confirmation dialog: its tasks and their threads are deleted from the database, its tabs close, its orchestrator's MCP server stops. The folder and its git history are never touched. A checkbox, ticked by default, also deletes the tasks' worktrees and `halyard/…` branches; branches that were never merged are listed by name, since their work goes with them. The dialog refuses (and says why) while the project's orchestrator or one of its tasks runs; removal is also refused while a merge waits for approval. See `Runtime::remove_project` and `Workspace::ask_remove_project`.
+
 ## Tab menu
 
 Right-clicking a center tab's title opens Close, Close others, Close to the left, Close to the right and Close all (`crates/app/src/tab_menu.rs`). They act on the tab's group; tabs that cannot close (the Board) stay. A center panel draws its title with `tab_menu::tab_title` and returns no `tab_name`, because the dock's tab bar shows `tab_name` instead of the title when it has one.
