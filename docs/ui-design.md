@@ -37,6 +37,18 @@ These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (ag
 - Changed files are shown as a summary list above the diff. The diff is unified first; split view comes later.
 - Merge needs explicit approval. A request from the orchestrator shows as a "Needs you" card plus a dialog: Approve, Decline, or View diff.
 
+## Task threads
+
+Modeled on Zed's agent panel (`panels/thread.rs`, tool recognition in `panels/tool_view.rs`):
+
+- Your messages and the task prompt: a bordered box, rendered as Markdown. The agent's answers: plain Markdown, no card.
+- Each tool call is one line: chevron, icon, verb, target (`Read hello.js`, `Run git status`). A file target is relative to the worktree and opens the file on click (a merged task opens the project's copy). A spinner shows while it runs, a red mark when it failed.
+- Opened, a line shows what matters for that tool: Edit a red/green diff, Write the file (Markdown rendered, code highlighted), Run the output, a plan its checklist, unknown tools their pretty-printed input. Long content stops after a few lines with "Show all N lines".
+- Edits, writes and plans start open, failed tools too; the rest start closed. Two or more reads/searches/listings in a row fold into one line ("Read 3 files, searched once").
+- Thinking is one collapsed "Thinking" line, hidden when the CLI sent no text.
+- A run ends with a footer line: Finished/Failed · duration · tokens · cost. The header shows agent · model · branch · state.
+- The three CLIs name tools differently (claude `Bash/Read/Edit`, grok `grep/search_replace`, agy `run_command/edit_file`); `tool_view::classify` maps them. Add a name there when a new tool shows up as a wrench.
+
 ## Settings
 
 - **Global settings** (apply to every project) live in their own window, opened by the toolbar's gear button and by "Connect AIs…" in the Start orchestrator menu (`crates/app/src/settings_window.rs`). One window at a time: opening it again brings it to the front. A section list on the left (under "All projects") picks the page; today there is one, **AIs** (connect/disconnect the CLIs). New global settings get a `Section`.

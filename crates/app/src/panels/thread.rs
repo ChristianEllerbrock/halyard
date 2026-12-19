@@ -1,23 +1,43 @@
 //! Thread panel: one task's agent conversation, with a follow-up input.
-#![allow(dead_code)] // until the shell opens thread panels
+//!
+//! Drawn like Zed's agent panel: your messages in a bordered box, the agent's answers as
+//! plain Markdown, each tool call as one compact line (icon, verb, target) that opens to
+//! show what matters for that tool: an edit's diff, a written file, a command's output.
+//! Runs of reads and searches fold into one line. See docs/ui-design.md.
 
-use crate::state::{AppModel, CenterView, ModelEvent};
+use crate::format::fmt_tokens;
+use crate::panels::code::language_for_path;
+use crate::panels::tool_view::{
+    DiffLine, ToolInfo, ToolKind, classify, clean_output, diff_lines, group_summary, head, relative,
+};
+use crate::state::{AppModel, CenterView, ModelEvent, OpenTarget};
+use chrono::{DateTime, Utc};
+use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Disableable as _;
+use gpui_kit::component::Icon;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::Theme;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::dock::Panel;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::text::TextView;
 use gpui_kit::gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
+    Focusable, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px,
 };
-use orch_core::model::{AgentEvent, AgentEventKind, TaskId, TaskState};
+use orch_core::model::{AgentEvent, AgentEventKind, ProjectId, Task, TaskId, TaskState};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
-const TOOL_OUTPUT_MAX: usize = 4000;
-const SUMMARY_MAX: usize = 80;
+const TOOL_OUTPUT_MAX: usize = 20_000;
+/// Lines shown before "Show all".
+const OUTPUT_LINES: usize = 14;
+const CONTENT_LINES: usize = 20;
+const DIFF_LINES: usize = 40;
 
 enum Item {
     User(String),
@@ -28,20 +48,19 @@ enum Item {
     },
     Tool {
         id: String,
-        name: String,
-        summary: String,
-        input: String,
+        info: ToolInfo,
         output: Option<String>,
         done: bool,
         is_error: bool,
         open: bool,
+        /// Show every line instead of the first few.
+        full: bool,
     },
-    Session(String),
     Result {
         success: bool,
         cost_usd: Option<f64>,
-        input_tokens: Option<u64>,
-        output_tokens: Option<u64>,
+        tokens: Option<u64>,
+        duration: Option<chrono::Duration>,
     },
     Error(String),
 }
@@ -56,10 +75,40 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+fn fmt_duration(d: chrono::Duration) -> String {
+    let s = d.num_seconds().max(0);
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m {}s", s / 60, s % 60)
+    } else {
+        format!("{}h {}m", s / 3600, (s % 3600) / 60)
+    }
+}
+
+/// Whether a tool line opens to show anything.
+fn expandable(info: &ToolInfo, output: &Option<String>) -> bool {
+    let has_output = output.as_deref().is_some_and(|o| !o.trim().is_empty());
+    match info.kind {
+        ToolKind::Edit => info.old.is_some() || info.new.is_some() || has_output,
+        ToolKind::Write => info.content.is_some() || has_output,
+        ToolKind::Plan => !info.steps.is_empty(),
+        ToolKind::Other => info.raw.is_some() || has_output,
+        ToolKind::Run => true,
+        _ => has_output,
+    }
+}
+
 pub struct ThreadPanel {
     task: TaskId,
     items: Vec<Item>,
-    seen: std::collections::HashSet<u64>,
+    seen: HashSet<u64>,
+    /// Groups of reads/searches the user opened, by their first item.
+    open_groups: HashSet<usize>,
+    /// The model the CLI reported for the latest run.
+    run_model: Option<String>,
+    /// When the current run's first event came, for its duration.
+    run_start: Option<DateTime<Utc>>,
     scroll: ScrollHandle,
     input: Entity<InputState>,
     send_error: Option<String>,
@@ -73,11 +122,15 @@ impl ThreadPanel {
 
     pub fn new(task: TaskId, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = AppModel::global(cx);
-        let input = cx.new(|cx| InputState::new(window, cx));
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Send a follow-up\u{2026}"));
         let mut this = Self {
             task,
             items: Vec::new(),
             seen: Default::default(),
+            open_groups: Default::default(),
+            run_model: None,
+            run_start: None,
             scroll: ScrollHandle::new(),
             input: input.clone(),
             send_error: None,
@@ -162,36 +215,47 @@ impl ThreadPanel {
         if !self.seen.insert(e.seq) {
             return false;
         }
+        if self.run_start.is_none() {
+            self.run_start = Some(e.at);
+        }
         match e.kind {
-            AgentEventKind::SessionStarted { session_id, .. } => {
-                self.items
-                    .push(Item::Session(session_id.chars().take(8).collect()));
+            AgentEventKind::SessionStarted { model, .. } => {
+                if model.is_some() {
+                    self.run_model = model;
+                }
             }
             AgentEventKind::UserMessage { text } => self.items.push(Item::User(text)),
             AgentEventKind::Text { text, delta } => match self.items.last_mut() {
                 Some(Item::Assistant(prev)) if delta => prev.push_str(&text),
                 _ => self.items.push(Item::Assistant(text)),
             },
+            // Consecutive thinking reads as one block.
             AgentEventKind::Thinking { text, delta } => match self.items.last_mut() {
-                Some(Item::Thinking { text: prev, .. }) if delta => prev.push_str(&text),
+                Some(Item::Thinking { text: prev, .. }) => {
+                    if !delta && !prev.is_empty() && !text.is_empty() {
+                        prev.push_str("\n\n");
+                    }
+                    prev.push_str(&text);
+                }
                 _ => self.items.push(Item::Thinking { text, open: false }),
             },
             AgentEventKind::ToolStart { id, name, input } => {
-                let summary = input
-                    .as_object()
-                    .and_then(|o| o.values().find_map(|v| v.as_str()))
-                    .or_else(|| input.as_str())
-                    .map(|s| truncate(&s.replace('\n', " "), SUMMARY_MAX))
-                    .unwrap_or_default();
+                let info = classify(&name, &input);
+                // Changes are worth seeing right away; lookups stay folded.
+                let open = match info.kind {
+                    ToolKind::Edit => info.old.is_some() || info.new.is_some(),
+                    ToolKind::Write => info.content.is_some(),
+                    ToolKind::Plan => true,
+                    _ => false,
+                };
                 self.items.push(Item::Tool {
                     id,
-                    name,
-                    summary,
-                    input: format!("{input:#}"),
+                    info,
                     output: None,
                     done: false,
                     is_error: false,
-                    open: false,
+                    open,
+                    full: false,
                 });
             }
             AgentEventKind::ToolEnd {
@@ -206,13 +270,17 @@ impl ThreadPanel {
                         output: out,
                         done,
                         is_error,
+                        open,
                         ..
                     } = it
                         && *tid == id
                     {
-                        *out = output.map(|o| truncate(&o, TOOL_OUTPUT_MAX));
+                        *out = output.map(|o| truncate(&clean_output(&o), TOOL_OUTPUT_MAX));
                         *done = true;
                         *is_error = err;
+                        if err {
+                            *open = true;
+                        }
                         break;
                     }
                 }
@@ -223,12 +291,17 @@ impl ThreadPanel {
                 input_tokens,
                 output_tokens,
                 ..
-            } => self.items.push(Item::Result {
-                success,
-                cost_usd,
-                input_tokens,
-                output_tokens,
-            }),
+            } => {
+                let tokens = (input_tokens.is_some() || output_tokens.is_some())
+                    .then(|| input_tokens.unwrap_or(0) + output_tokens.unwrap_or(0));
+                let duration = self.run_start.take().map(|s| e.at - s);
+                self.items.push(Item::Result {
+                    success,
+                    cost_usd,
+                    tokens,
+                    duration,
+                });
+            }
             AgentEventKind::Error { message } => self.items.push(Item::Error(message)),
         }
         true
@@ -241,6 +314,20 @@ impl ThreadPanel {
         }
         cx.notify();
     }
+
+    fn toggle_full(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(Item::Tool { full, .. }) = self.items.get_mut(ix) {
+            *full = !*full;
+            cx.notify();
+        }
+    }
+
+    fn toggle_group(&mut self, first: usize, cx: &mut Context<Self>) {
+        if !self.open_groups.remove(&first) {
+            self.open_groups.insert(first);
+        }
+        cx.notify();
+    }
 }
 
 fn state_dot(s: TaskState) -> &'static str {
@@ -249,6 +336,17 @@ fn state_dot(s: TaskState) -> &'static str {
         TaskState::Review | TaskState::Done => "✓",
         TaskState::Failed => "✗",
         _ => "○",
+    }
+}
+
+fn state_label(s: TaskState) -> String {
+    match s {
+        TaskState::Backlog => "Queued".into(),
+        TaskState::Running => "Working".into(),
+        TaskState::Review => "In review".into(),
+        TaskState::Done => "Done".into(),
+        TaskState::Failed => "Failed".into(),
+        other => format!("{other:?}"),
     }
 }
 
@@ -292,185 +390,716 @@ impl Focusable for ThreadPanel {
     }
 }
 
+/// Where the task's files are, to show paths short and open them.
+struct Places {
+    worktree: Option<String>,
+    root: Option<PathBuf>,
+    project: Option<ProjectId>,
+}
+
+impl Places {
+    /// The file a tool touched as a project file to open (worktrees lie inside the
+    /// project, under `.halyard/`).
+    fn open_target(&self, path: &str) -> Option<OpenTarget> {
+        let abs = if Path::new(path).is_absolute() {
+            PathBuf::from(path)
+        } else {
+            PathBuf::from(self.worktree.as_ref()?).join(path)
+        };
+        let rel = abs.strip_prefix(self.root.as_ref()?).ok()?;
+        let mut path = rel.to_string_lossy().into_owned();
+        // A merged task's worktree is gone: open the project's copy of the file instead.
+        if !abs.exists() {
+            let short = relative(&path, None);
+            if short != path {
+                path = short.to_string();
+            }
+        }
+        Some(OpenTarget::File {
+            project: self.project?,
+            path,
+        })
+    }
+}
+
+fn mono_box(theme: &Theme) -> Div {
+    div()
+        .w_full()
+        .px_2()
+        .py_1p5()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.secondary)
+        .font_family(theme.mono_font_family.clone())
+        .text_xs()
+        .flex()
+        .flex_col()
+}
+
+fn chevron(open: bool, theme: &Theme) -> Div {
+    div().w(px(14.)).flex_none().child(
+        Icon::new(if open {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        })
+        .xsmall()
+        .text_color(theme.muted_foreground),
+    )
+}
+
+/// The clickable line of a tool, a group or thinking.
+fn line_row(
+    id: impl Into<gpui_kit::gpui::ElementId>,
+    theme: &Theme,
+) -> gpui_kit::gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .px_1()
+        .py_0p5()
+        .rounded_md()
+        .text_sm()
+        .text_color(theme.foreground)
+}
+
+impl ThreadPanel {
+    fn show_all_link(
+        &self,
+        ix: usize,
+        full: bool,
+        total: usize,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(("show-all", ix))
+            .mt_1()
+            .text_xs()
+            .text_color(theme.link)
+            .cursor_pointer()
+            .child(if full {
+                "Show less".to_string()
+            } else {
+                format!("Show all {total} lines")
+            })
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_full(ix, cx)))
+            .into_any_element()
+    }
+
+    /// Text in a mono box, cut to `max` lines unless shown in full.
+    #[allow(clippy::too_many_arguments)]
+    fn text_block(
+        &self,
+        ix: usize,
+        text: &str,
+        max: usize,
+        full: bool,
+        error: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (shown, total) = if full {
+            (text.trim_end().to_string(), text.lines().count())
+        } else {
+            head(text, max)
+        };
+        // A failure is marked by the box's border; its text stays readable.
+        let border = if error { theme.danger } else { theme.border };
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                mono_box(theme)
+                    .border_color(border)
+                    .text_color(theme.muted_foreground)
+                    .child(shown),
+            )
+            .when(total > max, |d| {
+                d.child(self.show_all_link(ix, full, total, theme, cx))
+            })
+            .into_any_element()
+    }
+
+    fn diff_block(
+        &self,
+        ix: usize,
+        info: &ToolInfo,
+        full: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let lines = diff_lines(
+            info.old.as_deref().unwrap_or(""),
+            info.new.as_deref().unwrap_or(""),
+        );
+        let total = lines.len();
+        let shown = if full { total } else { total.min(DIFF_LINES) };
+        let mut b = mono_box(theme).px_0().py_1();
+        for line in lines.into_iter().take(shown) {
+            let (sign, text, fg, bg) = match line {
+                DiffLine::Same(t) => (" ", t, theme.muted_foreground, None),
+                DiffLine::Removed(t) => ("-", t, theme.red, Some(theme.red.opacity(0.12))),
+                DiffLine::Added(t) => ("+", t, theme.green, Some(theme.green.opacity(0.12))),
+            };
+            b = b.child(
+                div()
+                    .px_2()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .text_color(fg)
+                    .when_some(bg, |d, bg| d.bg(bg))
+                    .child(div().flex_none().child(sign))
+                    .child(div().flex_1().min_w_0().child(text)),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .child(b)
+            .when(total > DIFF_LINES, |d| {
+                d.child(self.show_all_link(ix, full, total, theme, cx))
+            })
+            .into_any_element()
+    }
+
+    fn content_block(
+        &self,
+        ix: usize,
+        info: &ToolInfo,
+        full: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let content = info.content.as_deref().unwrap_or("");
+        let (shown, total) = if full {
+            (content.to_string(), content.lines().count())
+        } else {
+            head(content, CONTENT_LINES)
+        };
+        let path = info.path.as_deref().unwrap_or("");
+        let md = if path.ends_with(".md") || path.ends_with(".markdown") {
+            shown
+        } else {
+            let lang = match language_for_path(path) {
+                "text" => "",
+                l => l,
+            };
+            format!("```{lang}\n{shown}\n```")
+        };
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .w_full()
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_sm()
+                    .child(TextView::markdown(("write", ix), md)),
+            )
+            .when(total > CONTENT_LINES, |d| {
+                d.child(self.show_all_link(ix, full, total, theme, cx))
+            })
+            .into_any_element()
+    }
+
+    fn plan_block(info: &ToolInfo, theme: &Theme) -> AnyElement {
+        let mut list = div().flex().flex_col().gap_0p5().pl_1().text_sm();
+        for (title, status) in &info.steps {
+            let (mark, color, done) = match status.as_str() {
+                "completed" | "done" => ("\u{2713}", theme.green, true),
+                "in_progress" | "active" => ("\u{25cf}", theme.yellow, false),
+                _ => ("\u{25cb}", theme.muted_foreground, false),
+            };
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(div().flex_none().text_color(color).child(mark))
+                    .child(
+                        div()
+                            .text_color(if done {
+                                theme.muted_foreground
+                            } else {
+                                theme.foreground
+                            })
+                            .when(done, |d| d.line_through())
+                            .child(title.clone()),
+                    ),
+            );
+        }
+        list.into_any_element()
+    }
+
+    /// What an open tool line shows below it.
+    #[allow(clippy::too_many_arguments)]
+    fn tool_body(
+        &self,
+        ix: usize,
+        info: &ToolInfo,
+        output: Option<&str>,
+        is_error: bool,
+        full: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let output = output.filter(|o| !o.trim().is_empty());
+        // A failed change shows why it failed, under what it tried.
+        let failure = |this: &Self, cx: &mut Context<Self>| {
+            (is_error && output.is_some()).then(|| {
+                this.text_block(
+                    ix,
+                    output.unwrap_or(""),
+                    OUTPUT_LINES,
+                    true,
+                    true,
+                    theme,
+                    cx,
+                )
+            })
+        };
+        let body = match info.kind {
+            ToolKind::Edit if info.old.is_some() || info.new.is_some() => {
+                let diff = self.diff_block(ix, info, full, theme, cx);
+                let fail = failure(self, cx);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(diff)
+                    .children(fail)
+                    .into_any_element()
+            }
+            ToolKind::Write if info.content.is_some() => {
+                let content = self.content_block(ix, info, full, theme, cx);
+                let fail = failure(self, cx);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(content)
+                    .children(fail)
+                    .into_any_element()
+            }
+            ToolKind::Run => self.text_block(
+                ix,
+                output.unwrap_or(if is_error { "" } else { "(no output)" }),
+                OUTPUT_LINES,
+                full,
+                is_error,
+                theme,
+                cx,
+            ),
+            ToolKind::Plan => Self::plan_block(info, theme),
+            ToolKind::Other if info.raw.is_some() => {
+                let raw = self.text_block(
+                    ix,
+                    info.raw.as_deref().unwrap_or(""),
+                    OUTPUT_LINES,
+                    full,
+                    false,
+                    theme,
+                    cx,
+                );
+                let out =
+                    output.map(|o| self.text_block(ix, o, OUTPUT_LINES, full, is_error, theme, cx));
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(raw)
+                    .children(out)
+                    .into_any_element()
+            }
+            _ => self.text_block(ix, output?, OUTPUT_LINES, full, is_error, theme, cx),
+        };
+        Some(body)
+    }
+
+    /// One tool call: a compact line, and below it what it did when opened.
+    #[allow(clippy::too_many_arguments)]
+    fn tool_item(
+        &self,
+        ix: usize,
+        info: &ToolInfo,
+        output: Option<&str>,
+        done: bool,
+        is_error: bool,
+        open: bool,
+        full: bool,
+        places: &Places,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let can_open = expandable(info, &output.map(str::to_string));
+        let icon = match info.kind {
+            ToolKind::Read => IconName::FileText,
+            ToolKind::Write => IconName::FilePlus,
+            ToolKind::Edit => IconName::FilePen,
+            ToolKind::Run => IconName::SquareTerminal,
+            ToolKind::Search => IconName::Search,
+            ToolKind::List => IconName::FolderSearch,
+            ToolKind::Fetch => IconName::Globe,
+            ToolKind::Plan => IconName::ListTodo,
+            ToolKind::Other => IconName::Wrench,
+        };
+        let is_path = info.path.is_some() && info.target == info.path;
+        let target = info.target.as_deref().map(|t| {
+            if is_path {
+                relative(t, places.worktree.as_deref()).to_string()
+            } else {
+                t.to_string()
+            }
+        });
+        let file = is_path
+            .then(|| info.path.as_deref().and_then(|p| places.open_target(p)))
+            .flatten();
+        let hover = theme.list_hover;
+        let model = AppModel::global(cx);
+        let link = theme.link;
+        let row = line_row(("tool", ix), theme)
+            .when(can_open, |d| {
+                d.cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle(ix, cx)))
+            })
+            .child(if can_open {
+                chevron(open, theme)
+            } else {
+                div().w(px(14.)).flex_none()
+            })
+            .child(Icon::new(icon).small().text_color(if is_error {
+                theme.danger
+            } else {
+                theme.muted_foreground
+            }))
+            .child(div().flex_none().child(info.label.clone()))
+            .when_some(target, |d, t| {
+                let text = div()
+                    .id(("tool-target", ix))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(t);
+                d.child(match file {
+                    Some(target) => text
+                        .cursor_pointer()
+                        .hover(move |s| s.text_color(link).underline())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            model.update(cx, |m, cx| m.open(target.clone(), cx));
+                        })
+                        .into_any_element(),
+                    None => text.into_any_element(),
+                })
+            })
+            .child(div().flex_1())
+            .when(!done, |d| {
+                d.child(
+                    Icon::new(IconName::LoaderCircle)
+                        .xsmall()
+                        .text_color(theme.muted_foreground),
+                )
+            })
+            .when(is_error, |d| {
+                d.child(
+                    Icon::new(IconName::CircleX)
+                        .xsmall()
+                        .text_color(theme.danger),
+                )
+            });
+        let body = (open && can_open)
+            .then(|| self.tool_body(ix, info, output, is_error, full, theme, cx))
+            .flatten();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(row)
+            .when_some(body, |d, b| d.child(div().pl(px(22.)).child(b)))
+            .into_any_element()
+    }
+
+    fn item(
+        &self,
+        ix: usize,
+        places: &Places,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let red = theme.danger;
+        let el = match &self.items[ix] {
+            Item::User(text) => div()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.secondary)
+                .text_color(theme.foreground)
+                .child(TextView::markdown(("user", ix), text.clone()))
+                .into_any_element(),
+            Item::Assistant(text) => div()
+                .w_full()
+                .px_1()
+                .child(TextView::markdown(("md", ix), text.clone()))
+                .into_any_element(),
+            Item::Thinking { text, open } => {
+                if text.trim().is_empty() {
+                    return None;
+                }
+                let hover = theme.list_hover;
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        line_row(("think", ix), theme)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .text_color(theme.muted_foreground)
+                            .on_click(
+                                cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle(ix, cx)),
+                            )
+                            .child(chevron(*open, theme))
+                            .child(Icon::new(IconName::Brain).small())
+                            .child("Thinking"),
+                    )
+                    .when(*open, |d| {
+                        d.child(
+                            div()
+                                .ml(px(10.))
+                                .pl_3()
+                                .border_l_1()
+                                .border_color(theme.border)
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(text.clone()),
+                        )
+                    })
+                    .into_any_element()
+            }
+            Item::Tool {
+                info,
+                output,
+                done,
+                is_error,
+                open,
+                full,
+                ..
+            } => self.tool_item(
+                ix,
+                info,
+                output.as_deref(),
+                *done,
+                *is_error,
+                *open,
+                *full,
+                places,
+                theme,
+                cx,
+            ),
+            Item::Result {
+                success,
+                cost_usd,
+                tokens,
+                duration,
+            } => {
+                let mut parts = vec![if *success { "Finished" } else { "Failed" }.to_string()];
+                if let Some(d) = duration {
+                    parts.push(fmt_duration(*d));
+                }
+                if let Some(t) = tokens {
+                    parts.push(fmt_tokens(*t));
+                }
+                if let Some(c) = cost_usd {
+                    parts.push(format!("${c:.2}"));
+                }
+                div()
+                    .mt_1()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(if *success {
+                        theme.muted_foreground
+                    } else {
+                        red
+                    })
+                    .child(
+                        Icon::new(if *success {
+                            IconName::CircleCheck
+                        } else {
+                            IconName::CircleX
+                        })
+                        .xsmall()
+                        .text_color(if *success {
+                            theme.green
+                        } else {
+                            red
+                        }),
+                    )
+                    .child(parts.join(" \u{b7} "))
+                    .into_any_element()
+            }
+            Item::Error(msg) => div()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(red)
+                .text_color(red)
+                .text_sm()
+                .child(msg.clone())
+                .into_any_element(),
+        };
+        Some(el)
+    }
+
+    /// The kind of the tool at `ix`, if it only looks around and did not fail.
+    fn quiet(&self, ix: usize) -> Option<ToolKind> {
+        match self.items.get(ix) {
+            Some(Item::Tool {
+                info,
+                is_error: false,
+                ..
+            }) if info.kind.is_quiet() => Some(info.kind),
+            _ => None,
+        }
+    }
+
+    /// A run of two or more reads/searches from `first` to `end` as one line.
+    fn group(
+        &self,
+        first: usize,
+        end: usize,
+        places: &Places,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let kinds: Vec<ToolKind> = (first..end).filter_map(|i| self.quiet(i)).collect();
+        let open = self.open_groups.contains(&first);
+        let running =
+            (first..end).any(|i| matches!(&self.items[i], Item::Tool { done: false, .. }));
+        let hover = theme.list_hover;
+        let row = line_row(("group", first), theme)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_group(first, cx)))
+            .child(chevron(open, theme))
+            .child(
+                Icon::new(IconName::Search)
+                    .small()
+                    .text_color(theme.muted_foreground),
+            )
+            .child(group_summary(&kinds))
+            .child(div().flex_1())
+            .when(running, |d| {
+                d.child(
+                    Icon::new(IconName::LoaderCircle)
+                        .xsmall()
+                        .text_color(theme.muted_foreground),
+                )
+            });
+        let mut el = div().flex().flex_col().gap_1().child(row);
+        if open {
+            let mut inner = div().flex().flex_col().gap_1().pl(px(22.));
+            for i in first..end {
+                if let Some(item) = self.item(i, places, theme, cx) {
+                    inner = inner.child(item);
+                }
+            }
+            el = el.child(inner);
+        }
+        el.into_any_element()
+    }
+
+    fn header(&self, t: &Task, theme: &Theme) -> Div {
+        let mut meta = vec![t.agent.clone()];
+        if let Some(m) = t.model.clone().or_else(|| self.run_model.clone()) {
+            meta.push(m);
+        }
+        meta.push(t.branch.clone().unwrap_or_else(|| "no branch".into()));
+        meta.push(state_label(t.state));
+        div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
+                "{} {}",
+                state_dot(t.state),
+                t.title
+            )))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(meta.join(" \u{b7} ")),
+            )
+    }
+}
+
 impl Render for ThreadPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let model = AppModel::global(cx);
         let task = model.read(cx).task(self.task).cloned();
         let enabled = task.as_ref().is_some_and(|t| t.state == TaskState::Review);
-        let red = theme.danger;
+        let places = Places {
+            worktree: task
+                .as_ref()
+                .and_then(|t| t.worktree.as_ref())
+                .map(|w| w.to_string_lossy().into_owned()),
+            root: task
+                .as_ref()
+                .and_then(|t| model.read(cx).project_root(t.project_id)),
+            project: task.as_ref().map(|t| t.project_id),
+        };
 
-        let header = task.as_ref().map(|t| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .px_3()
-                .py_2()
-                .border_b_1()
-                .border_color(theme.border)
-                .child(
-                    div()
-                        .font_weight(gpui_kit::gpui::FontWeight::BOLD)
-                        .child(format!("{} {}", state_dot(t.state), t.title)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(format!(
-                            "{} · {} · {:?}",
-                            t.agent,
-                            t.branch.clone().unwrap_or_else(|| "no branch".into()),
-                            t.state
-                        )),
-                )
-        });
-
-        let mut list = div().flex().flex_col().gap_2().p_3();
-        for (ix, item) in self.items.iter().enumerate() {
-            let row: AnyElement = match item {
-                Item::User(text) => div()
-                    .flex()
-                    .flex_row()
-                    .justify_end()
-                    .child(
-                        div()
-                            .max_w(gpui_kit::gpui::relative(0.8))
-                            .px_3()
-                            .py_2()
-                            .rounded_lg()
-                            .bg(theme.secondary)
-                            .text_color(theme.secondary_foreground)
-                            .child(text.clone()),
-                    )
-                    .into_any_element(),
-                Item::Assistant(text) => div()
-                    .w_full()
-                    .child(TextView::markdown(("md", ix), text.clone()))
-                    .into_any_element(),
-                Item::Thinking { text, open } => div()
-                    .id(("think", ix))
-                    .cursor_pointer()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
-                    .child(if *open {
-                        "▾ Thinking…"
-                    } else {
-                        "▸ Thinking…"
-                    })
-                    .when(*open, |d| d.child(div().pl_4().child(text.clone())))
-                    .into_any_element(),
-                Item::Tool {
-                    name,
-                    summary,
-                    input,
-                    output,
-                    done,
-                    is_error,
-                    open,
-                    ..
-                } => {
-                    let color = if *is_error { red } else { theme.foreground };
-                    div()
-                        .id(("tool", ix))
-                        .cursor_pointer()
-                        .text_sm()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(if *is_error { red } else { theme.border })
-                        .text_color(color)
-                        .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap_2()
-                                .child(format!("⚙ {name}"))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_color(theme.muted_foreground)
-                                        .child(summary.clone()),
-                                )
-                                .when(!*done, |d| {
-                                    d.child(
-                                        div().text_color(theme.muted_foreground).child("running…"),
-                                    )
-                                }),
-                        )
-                        .when(*open, |d| {
-                            d.child(
-                                div()
-                                    .mt_1()
-                                    .font_family(theme.mono_font_family.clone())
-                                    .text_xs()
-                                    .child(input.clone())
-                                    .when_some(output.clone(), |d, o| {
-                                        d.child(
-                                            div()
-                                                .mt_1()
-                                                .pt_1()
-                                                .border_t_1()
-                                                .border_color(theme.border)
-                                                .child(o),
-                                        )
-                                    }),
-                            )
-                        })
-                        .into_any_element()
-                }
-                Item::Session(id) => div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("session {id}"))
-                    .into_any_element(),
-                Item::Result {
-                    success,
-                    cost_usd,
-                    input_tokens,
-                    output_tokens,
-                } => {
-                    let mut parts = vec![if *success { "Finished" } else { "Failed" }.to_string()];
-                    if let Some(c) = cost_usd {
-                        parts.push(format!("${c:.4}"));
-                    }
-                    if input_tokens.is_some() || output_tokens.is_some() {
-                        parts.push(format!(
-                            "tokens {} in / {} out",
-                            input_tokens.unwrap_or(0),
-                            output_tokens.unwrap_or(0)
-                        ));
-                    }
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(if *success { theme.border } else { red })
-                        .text_color(if *success { theme.foreground } else { red })
-                        .bg(theme.muted)
-                        .child(parts.join(" · "))
-                        .into_any_element()
-                }
-                Item::Error(msg) => div()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(red)
-                    .text_color(red)
-                    .child(msg.clone())
-                    .into_any_element(),
-            };
-            list = list.child(row);
+        let mut list = div().w_full().flex().flex_col().gap_2().px_3().py_3();
+        let mut ix = 0;
+        while ix < self.items.len() {
+            let mut end = ix;
+            while self.quiet(end).is_some() {
+                end += 1;
+            }
+            if end - ix >= 2 {
+                list = list.child(self.group(ix, end, &places, &theme, cx));
+                ix = end;
+                continue;
+            }
+            if let Some(el) = self.item(ix, &places, &theme, cx) {
+                list = list.child(el);
+            }
+            ix += 1;
         }
 
+        let red = theme.danger;
         let footer = div()
             .flex()
             .flex_col()
@@ -511,7 +1140,7 @@ impl Render for ThreadPanel {
             .size_full()
             .flex()
             .flex_col()
-            .children(header)
+            .when_some(task.as_ref(), |d, t| d.child(self.header(t, &theme)))
             .child(
                 div()
                     .id("thread-scroll")

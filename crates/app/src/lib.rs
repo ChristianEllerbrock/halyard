@@ -71,14 +71,20 @@ fn apply_theme(cx: &mut App) {
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
+        Brain,
         ChevronsUpDown,
         Columns2,
+        FilePen,
+        FilePlus,
+        FolderSearch,
         FolderPlus,
         GitBranch,
         GitGraph,
         GitMerge,
+        ListTodo,
         Rows2,
-        SquareKanban
+        SquareKanban,
+        Wrench
     ]
 );
 

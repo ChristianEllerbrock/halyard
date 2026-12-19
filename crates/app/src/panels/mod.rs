@@ -1,7 +1,7 @@
 //! Dock panels.
 
 mod board;
-mod code;
+pub(crate) mod code;
 mod commit_details;
 mod diff;
 mod files;
@@ -12,6 +12,7 @@ mod projects;
 mod settings;
 mod terminal;
 mod thread;
+pub(crate) mod tool_view;
 
 pub use board::BoardPanel;
 pub use code::CodePanel;

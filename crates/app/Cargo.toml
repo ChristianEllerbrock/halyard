@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+similar = "2"
 orch-core = { workspace = true }
 orch-pty = { workspace = true }
 orch-runtime = { workspace = true }
