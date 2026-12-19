@@ -19,7 +19,7 @@ use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::Theme;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::text::TextView;
@@ -38,9 +38,15 @@ const TOOL_OUTPUT_MAX: usize = 20_000;
 const OUTPUT_LINES: usize = 14;
 const CONTENT_LINES: usize = 20;
 const DIFF_LINES: usize = 40;
+/// Lines of a prompt shown before "Show more".
+const PROMPT_LINES: usize = 10;
 
 enum Item {
-    User(String),
+    /// A prompt or follow-up; `open` shows all of a long one.
+    User {
+        text: String,
+        open: bool,
+    },
     Assistant(String),
     Thinking {
         text: String,
@@ -224,7 +230,9 @@ impl ThreadPanel {
                     self.run_model = model;
                 }
             }
-            AgentEventKind::UserMessage { text } => self.items.push(Item::User(text)),
+            AgentEventKind::UserMessage { text } => {
+                self.items.push(Item::User { text, open: false })
+            }
             AgentEventKind::Text { text, delta } => match self.items.last_mut() {
                 Some(Item::Assistant(prev)) if delta => prev.push_str(&text),
                 _ => self.items.push(Item::Assistant(text)),
@@ -309,7 +317,9 @@ impl ThreadPanel {
 
     fn toggle(&mut self, ix: usize, cx: &mut Context<Self>) {
         match self.items.get_mut(ix) {
-            Some(Item::Thinking { open, .. }) | Some(Item::Tool { open, .. }) => *open = !*open,
+            Some(Item::Thinking { open, .. })
+            | Some(Item::Tool { open, .. })
+            | Some(Item::User { open, .. }) => *open = !*open,
             _ => return,
         }
         cx.notify();
@@ -841,19 +851,46 @@ impl ThreadPanel {
     ) -> Option<AnyElement> {
         let red = theme.danger;
         let el = match &self.items[ix] {
-            Item::User(text) => div()
-                .w_full()
-                .min_w_0()
-                .overflow_hidden()
-                .px_3()
-                .py_2()
-                .rounded_lg()
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.secondary)
-                .text_color(theme.foreground)
-                .child(TextView::markdown(("user", ix), text.clone()))
-                .into_any_element(),
+            Item::User { text, open } => {
+                // Long prompts stop after a few lines until opened.
+                let (shown, total) = if *open {
+                    (text.clone(), text.lines().count())
+                } else {
+                    head(text, PROMPT_LINES)
+                };
+                let link = theme.link;
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .text_color(theme.foreground)
+                    .child(TextView::markdown(("user", ix), shown))
+                    .when(total > PROMPT_LINES, |d| {
+                        d.child(
+                            div()
+                                .id(("user-more", ix))
+                                .mt_1()
+                                .text_xs()
+                                .text_color(link)
+                                .cursor_pointer()
+                                .child(if *open {
+                                    "Show less".to_string()
+                                } else {
+                                    format!("Show more ({total} lines)")
+                                })
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.toggle(ix, cx)
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            }
             Item::Assistant(text) => div()
                 .w_full()
                 .px_1()
@@ -1033,21 +1070,30 @@ impl ThreadPanel {
         el.into_any_element()
     }
 
-    fn header(&self, t: &Task, theme: &Theme) -> Div {
+    fn scroll_to_start(&mut self, cx: &mut Context<Self>) {
+        self.scroll
+            .set_offset(gpui_kit::gpui::point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    fn scroll_to_end(&mut self, cx: &mut Context<Self>) {
+        self.scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn header(&self, t: &Task, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let mut meta = vec![t.agent.clone()];
         if let Some(m) = t.model.clone().or_else(|| self.run_model.clone()) {
             meta.push(m);
         }
         meta.push(t.branch.clone().unwrap_or_else(|| "no branch".into()));
         meta.push(state_label(t.state));
-        div()
+        let title = div()
             .flex()
             .flex_col()
             .gap_0p5()
-            .px_3()
-            .py_2()
-            .border_b_1()
-            .border_color(theme.border)
+            .flex_1()
+            .min_w_0()
             .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
                 "{} {}",
                 state_dot(t.state),
@@ -1058,6 +1104,32 @@ impl ThreadPanel {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(meta.join(" \u{b7} ")),
+            );
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(title)
+            .child(
+                Button::new("scroll-start")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ArrowUp)
+                    .tooltip("Scroll to start")
+                    .on_click(cx.listener(|this, _, _, cx| this.scroll_to_start(cx))),
+            )
+            .child(
+                Button::new("scroll-end")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ArrowDown)
+                    .tooltip("Scroll to bottom")
+                    .on_click(cx.listener(|this, _, _, cx| this.scroll_to_end(cx))),
             )
     }
 }
@@ -1138,7 +1210,7 @@ impl Render for ThreadPanel {
             .size_full()
             .flex()
             .flex_col()
-            .when_some(task.as_ref(), |d, t| d.child(self.header(t, &theme)))
+            .when_some(task.as_ref(), |d, t| d.child(self.header(t, &theme, cx)))
             .child(
                 div()
                     .id("thread-scroll")
