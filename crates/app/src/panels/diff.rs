@@ -107,10 +107,6 @@ impl DiffPanel {
         cx.notify();
     }
 
-    pub fn target(&self) -> &OpenTarget {
-        &self.target
-    }
-
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         let generation = self.generation;

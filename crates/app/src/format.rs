@@ -48,7 +48,7 @@ pub fn lane_color(i: usize, theme: &Theme) -> Hsla {
 /// Initials for a graph dot: "Jane Doe" → "JD", "grok" → "G".
 pub fn initials(name: &str) -> String {
     let mut words = name.split_whitespace().filter_map(|w| w.chars().next());
-    match (words.next(), words.last()) {
+    match (words.next(), words.next_back()) {
         (Some(a), Some(b)) => format!("{}{}", a, b).to_uppercase(),
         (Some(a), None) => a.to_uppercase().to_string(),
         _ => "?".into(),
