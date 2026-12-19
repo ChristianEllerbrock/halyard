@@ -58,6 +58,9 @@ pub struct ProjectInfo {
 pub struct FileInfo {
     pub project: ProjectId,
     pub path: String,
+    /// A Markdown file shown rendered.
+    #[serde(default)]
+    pub preview: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -294,15 +297,24 @@ pub fn register(cx: &mut App) {
         panel_handle(cx.new(|cx| HistoryPanel::new(project, window, cx)))
     });
     register_panel(cx, "code", |ctx, window, cx| {
-        let FileInfo { project, path } = info(ctx.state()).unwrap_or(FileInfo {
+        let FileInfo {
+            project,
+            path,
+            preview,
+        } = info(ctx.state()).unwrap_or(FileInfo {
             project: ProjectId::default(),
             path: String::new(),
+            preview: false,
         });
         let root = AppModel::global(cx)
             .read(cx)
             .project_root(project)
             .unwrap_or_default();
-        panel_handle(cx.new(|cx| CodePanel::new(project, root, path, window, cx)))
+        panel_handle(cx.new(|cx| {
+            let mut panel = CodePanel::new(project, root, path, window, cx);
+            panel.set_preview(preview);
+            panel
+        }))
     });
     register_panel(cx, "diff", |ctx, window, cx| {
         let DiffInfo { target, preview } = info(ctx.state()).unwrap_or(DiffInfo {

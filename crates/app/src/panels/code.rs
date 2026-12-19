@@ -8,9 +8,12 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
 use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::text::TextView;
+use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Task, Window, div, px,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Task, Window, div, px,
 };
 use orch_core::model::ProjectId;
 use std::path::PathBuf;
@@ -27,6 +30,10 @@ pub struct CodePanel {
     editor: Entity<EditorState>,
     /// Shown instead of the editor (too large, binary, unreadable).
     message: Option<String>,
+    /// The file's text, for the Markdown preview.
+    text: SharedString,
+    /// Markdown shown rendered instead of as source.
+    preview: bool,
     load_task: Option<Task<()>>,
     focus_handle: FocusHandle,
 }
@@ -122,11 +129,23 @@ impl CodePanel {
             path,
             editor,
             message: None,
+            text: SharedString::default(),
+            preview: false,
             load_task: None,
             focus_handle: cx.focus_handle(),
         };
         this.reload(window, cx);
         this
+    }
+
+    /// Whether the file is Markdown, which can be previewed.
+    fn is_markdown(&self) -> bool {
+        language_for_path(&self.path) == "markdown"
+    }
+
+    /// Show a Markdown file rendered (`true`) or as source.
+    pub fn set_preview(&mut self, on: bool) {
+        self.preview = on && self.is_markdown();
     }
 
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -140,6 +159,7 @@ impl CodePanel {
                 match loaded {
                     Loaded::Text(text) => {
                         this.message = None;
+                        this.text = text.clone().into();
                         this.editor
                             .update(cx, |e, cx| e.set_value(text, window, cx));
                     }
@@ -162,6 +182,7 @@ impl gpui_kit::base::dock::Panel for CodePanel {
             &crate::layout::FileInfo {
                 project: self.project,
                 path: self.path.clone(),
+                preview: self.preview,
             },
         )
     }
@@ -214,12 +235,43 @@ impl Render for CodePanel {
                     .child(self.path.clone()),
             )
             .child(
-                Button::new("code-reload")
-                    .ghost()
-                    .icon(IconName::RefreshCw)
-                    .xsmall()
-                    .tooltip("Reload")
-                    .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .when(self.is_markdown(), |d| {
+                        let preview = self.preview;
+                        d.child(
+                            Button::new("code-preview")
+                                .ghost()
+                                .xsmall()
+                                .icon(if preview {
+                                    IconName::Code
+                                } else {
+                                    IconName::Eye
+                                })
+                                .label(if preview { "Source" } else { "Preview" })
+                                .tooltip(if preview {
+                                    "Show the Markdown source"
+                                } else {
+                                    "Show the Markdown rendered"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_preview(!preview);
+                                    AppModel::tab_state_changed(cx);
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("code-reload")
+                            .ghost()
+                            .icon(IconName::RefreshCw)
+                            .xsmall()
+                            .tooltip("Reload")
+                            .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
+                    ),
             );
         let body = match &self.message {
             Some(m) => div()
@@ -227,6 +279,20 @@ impl Render for CodePanel {
                 .text_sm()
                 .text_color(theme.muted_foreground)
                 .child(m.clone())
+                .into_any_element(),
+            None if self.preview => div()
+                .id("md-preview")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .max_w(px(860.))
+                        .px_6()
+                        .py_4()
+                        .text_color(theme.foreground)
+                        .child(TextView::markdown("md-preview-text", self.text.clone())),
+                )
                 .into_any_element(),
             None => div()
                 .flex_1()

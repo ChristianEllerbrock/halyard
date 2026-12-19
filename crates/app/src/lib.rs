@@ -74,6 +74,7 @@ gpui_kit::assets::icon_assets!(
     [
         Brain,
         ChevronsUpDown,
+        Code,
         Columns2,
         FilePen,
         FilePlus,

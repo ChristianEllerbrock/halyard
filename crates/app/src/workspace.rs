@@ -127,7 +127,9 @@ impl Workspace {
                     ModelEvent::Open(target) => this.open_target(target.clone(), window, cx),
                     ModelEvent::Preview(target) => this.preview(target.clone(), window, cx),
                     // The displayed tab changed (the dock does not always report that).
-                    ModelEvent::CenterViewChanged => this.schedule_save(cx),
+                    ModelEvent::CenterViewChanged | ModelEvent::TabStateChanged => {
+                        this.schedule_save(cx)
+                    }
                     ModelEvent::CloseTabs(panel, which) => {
                         this.close_tabs(*panel, *which, window, cx)
                     }

@@ -37,6 +37,10 @@ These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (ag
 - Changed files are shown as a summary list above the diff. The diff is unified first; split view comes later.
 - Merge needs explicit approval. A request from the orchestrator shows as a "Needs you" card plus a dialog: Approve, Decline, or View diff.
 
+## File view
+
+- A Markdown file (`.md`, `.markdown`) has a Preview button in the file header, as in Zed; it switches to the rendered file, and Source switches back. The choice is part of the saved layout. Reload reloads either view.
+
 ## Task threads
 
 Modeled on Zed's agent panel (`panels/thread.rs`, tool recognition in `panels/tool_view.rs`):

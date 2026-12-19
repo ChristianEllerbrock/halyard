@@ -46,6 +46,8 @@ pub enum ModelEvent {
     CenterViewChanged,
     /// A tab's right-click menu: close tabs of its group.
     CloseTabs(PanelId, CloseTabs),
+    /// A tab changed what it saves in the layout (e.g. a Markdown file's preview).
+    TabStateChanged,
 }
 
 /// What the displayed center tab shows. Sidebars highlight only the row whose view this
@@ -247,6 +249,11 @@ impl AppModel {
     }
 
     /// For a center panel's `set_active` / `on_removed`: report what it shows.
+    /// For a panel whose saved state changed: save the layout soon.
+    pub fn tab_state_changed(cx: &mut App) {
+        Self::global(cx).update(cx, |_, cx| cx.emit(ModelEvent::TabStateChanged));
+    }
+
     pub fn report_view(view: CenterView, shown: bool, cx: &mut App) {
         Self::global(cx).update(cx, |m, cx| m.set_center_view(view, shown, cx));
     }
