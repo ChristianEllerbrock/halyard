@@ -1,6 +1,7 @@
 //! The main window: toolbar on top, then a dock area with projects (left), board and task
 //! threads (center), inspector (right) and terminals (bottom). See docs/ui-design.md.
 
+use crate::format::fmt_tokens;
 use crate::panels::{
     BoardPanel, CodePanel, DiffPanel, FilesPanel, GitPanel, InspectorPanel, ProjectsPanel,
     TerminalPanel, ThreadPanel,
@@ -207,7 +208,7 @@ impl Workspace {
             .selected_project()
             .and_then(|id| model.project(id))
             .cloned();
-        let (mut working, mut needs_you, mut cost) = (0, 0, 0.0);
+        let (mut working, mut needs_you, mut cost, mut tokens) = (0, 0, 0.0, 0u64);
         if let Some(p) = &project {
             for t in model.tasks_of(p.id) {
                 match Lane::of(t, model.merge_pending(t.id)) {
@@ -216,7 +217,15 @@ impl Workspace {
                     _ => {}
                 }
                 cost += t.cost_usd.unwrap_or(0.0);
+                tokens += t.tokens.unwrap_or(0);
             }
+        }
+        let mut summary = format!("{working} working · {needs_you} need you");
+        if cost > 0.0 {
+            summary.push_str(&format!(" · ${cost:.2}"));
+        }
+        if tokens > 0 {
+            summary.push_str(&format!(" · {}", fmt_tokens(tokens)));
         }
         let started = project
             .as_ref()
@@ -249,9 +258,7 @@ impl Workspace {
                     div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child(format!(
-                            "{working} working · {needs_you} need you · ${cost:.2}"
-                        )),
+                        .child(summary),
                 )
             })
             .when_some(self.error.clone(), |el, e| {

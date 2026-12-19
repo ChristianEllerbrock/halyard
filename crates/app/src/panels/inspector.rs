@@ -1,5 +1,6 @@
 //! Right dock panel: details and actions for the selected task.
 
+use crate::format::fmt_tokens;
 use crate::state::{AppModel, ModelEvent, OpenTarget};
 use chrono::{DateTime, Utc};
 use gpui_kit::base::dock::PanelEvent;
@@ -287,6 +288,9 @@ impl InspectorPanel {
         }
         if let Some(c) = task.cost_usd {
             col = col.child(field("Cost", format!("${c:.4}"), muted));
+        }
+        if let Some(t) = task.tokens {
+            col = col.child(field("Tokens", fmt_tokens(t), muted));
         }
         details = details
             .child(field("Created", relative_time(task.created_at), muted))

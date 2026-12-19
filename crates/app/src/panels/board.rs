@@ -1,6 +1,7 @@
 //! Kanban board of the selected project's tasks.
 // Not wired into the workspace yet.
 
+use crate::format::fmt_tokens;
 use crate::state::{AppModel, Lane, ModelEvent};
 use chrono::Utc;
 use gpui_kit::base::dock::PanelEvent;
@@ -230,6 +231,9 @@ impl BoardPanel {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .when_some(task.cost_usd, |el, c| el.child(format!("${c:.2}")))
+                    .when(task.cost_usd.is_none() && task.tokens.is_some(), |el| {
+                        el.child(fmt_tokens(task.tokens.unwrap_or(0)))
+                    })
                     .child(elapsed(task)),
             );
         if merge_pending {

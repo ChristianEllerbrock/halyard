@@ -134,7 +134,16 @@ impl StreamParser for AgyParser {
                     text: str_of(body, "response"),
                     cost_usd: None,
                     input_tokens: body.pointer("/usage/input_tokens").and_then(Value::as_u64),
-                    output_tokens: body.pointer("/usage/output_tokens").and_then(Value::as_u64),
+                    output_tokens: {
+                        let out = body.pointer("/usage/output_tokens").and_then(Value::as_u64);
+                        let thinking = body
+                            .pointer("/usage/thinking_tokens")
+                            .and_then(Value::as_u64);
+                        match (out, thinking) {
+                            (None, None) => None,
+                            (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+                        }
+                    },
                 });
             }
             "error" => {

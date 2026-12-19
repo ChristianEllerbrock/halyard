@@ -33,6 +33,7 @@ fn task(p: &Project) -> Task {
         result: None,
         error: None,
         cost_usd: None,
+        tokens: None,
         merged_commit: None,
         created_at: now,
         updated_at: now,
@@ -53,6 +54,7 @@ fn legal_transitions() {
             Complete {
                 result: None,
                 cost_usd: None,
+                tokens: None,
             },
             Review,
         ),
@@ -79,6 +81,7 @@ fn illegal_transitions_are_rejected() {
         Complete {
             result: None,
             cost_usd: None,
+            tokens: None,
         },
         Fail { error: "e".into() },
         Cancel,
@@ -131,6 +134,7 @@ fn apply_updates_fields_and_is_atomic_on_error() {
         TaskAction::Complete {
             result: Some("ok".into()),
             cost_usd: Some(0.5),
+            tokens: Some(42),
         },
         t0,
     )
@@ -138,6 +142,7 @@ fn apply_updates_fields_and_is_atomic_on_error() {
     assert_eq!(t.state, TaskState::Review);
     assert_eq!(t.result.as_deref(), Some("ok"));
     assert_eq!(t.cost_usd, Some(0.5));
+    assert_eq!(t.tokens, Some(42));
 
     let before = t.clone();
     assert!(apply(&mut t, TaskAction::Retry, Utc::now()).is_err());
@@ -182,6 +187,7 @@ fn task_roundtrip_with_all_fields() {
     t.result = Some("done".into());
     t.error = Some("warn".into());
     t.cost_usd = Some(1.25);
+    t.tokens = Some(777);
     s.insert_task(&t).unwrap();
     assert_eq!(s.get_task(t.id).unwrap(), Some(t.clone()));
 

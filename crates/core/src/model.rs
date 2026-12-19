@@ -155,6 +155,9 @@ pub struct Task {
     pub result: Option<String>,
     pub error: Option<String>,
     pub cost_usd: Option<f64>,
+    /// Input + output tokens summed over all runs of the task, when reported.
+    #[serde(default)]
+    pub tokens: Option<u64>,
     /// The merge commit on the project branch, once the task is merged (its branch is
     /// deleted then, so this is how its changes stay viewable).
     #[serde(default)]
