@@ -4,9 +4,10 @@
 use crate::format::fmt_tokens;
 use crate::panels::{
     BoardPanel, CodePanel, DiffPanel, FilesPanel, GitPanel, InspectorPanel, ProjectsPanel,
-    TerminalPanel, ThreadPanel,
+    SettingsPanel, TerminalPanel, ThreadPanel,
 };
 use crate::state::{AppModel, Lane, ModelEvent, OpenTarget};
+use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::{DockArea, DockLayout, DockPlacement, PanelId, PanelView};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
@@ -132,6 +133,7 @@ impl Workspace {
                 let path = path.clone();
                 panel_handle(cx.new(|cx| CodePanel::new(root, path, window, cx)))
             }
+            OpenTarget::Settings => panel_handle(cx.new(|cx| SettingsPanel::new(window, cx))),
             _ => {
                 let t = target.clone();
                 panel_handle(cx.new(|cx| DiffPanel::new(t, window, cx)))
@@ -270,7 +272,18 @@ impl Workspace {
                             cx.listener(|this, _, window, cx| this.start_orchestrator(window, cx)),
                         ),
                 )
-            });
+            })
+            .child(
+                Button::new("open-settings")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Settings)
+                    .tooltip("Settings")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.model
+                            .update(cx, |m, cx| m.open(OpenTarget::Settings, cx));
+                    })),
+            );
         TitleBar::new()
             .bg(theme.title_bar)
             .border_color(theme.border)
