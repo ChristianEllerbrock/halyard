@@ -6,7 +6,9 @@ use crate::state::{AppModel, ModelEvent};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Sizable as _;
+use gpui_kit::component::Theme;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, Hsla, InteractiveElement as _,
@@ -14,6 +16,7 @@ use gpui_kit::gpui::{
     div, px,
 };
 use orch_agents::mcp_link::McpLink;
+use orch_agents::models::Models;
 use orch_core::model::{AgentKind, AgentMode, AgentSpec};
 use std::collections::HashMap;
 
@@ -78,6 +81,10 @@ struct Card {
     confirm: Option<Confirm>,
     /// Outcome of the last command: (text, ok).
     result: Option<(String, bool)>,
+    /// The models the CLI accepts; None while loading.
+    models: Option<Result<Models, String>>,
+    /// Why the default model could not be saved.
+    model_error: Option<String>,
 }
 
 pub struct SettingsPanel {
@@ -105,6 +112,7 @@ impl SettingsPanel {
             focus_handle: cx.focus_handle(),
         };
         for agent in this.model.read(cx).agents() {
+            this.load_models(agent.name.clone(), cx);
             this.reload(agent, cx);
         }
         this
@@ -124,6 +132,111 @@ impl SettingsPanel {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Read in the background which models an AI accepts, for its default-model menu.
+    fn load_models(&mut self, name: String, cx: &mut Context<Self>) {
+        let job = self.model.read(cx).models_async(name.clone());
+        cx.spawn(async move |this, cx| {
+            let models = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.cards.entry(name).or_default().models = Some(models);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_default_model(&mut self, agent: &str, model: Option<String>, cx: &mut Context<Self>) {
+        let res = self
+            .model
+            .update(cx, |m, _| m.set_default_model(agent, model.as_deref()));
+        self.cards.entry(agent.to_string()).or_default().model_error =
+            res.err().map(|e| e.to_string());
+        cx.notify();
+    }
+
+    /// "Default model" with a menu of the models the CLI lists.
+    fn model_row(
+        &self,
+        ix: usize,
+        agent: &AgentSpec,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let muted = theme.muted_foreground;
+        let card = self.cards.get(&agent.name);
+        let current = self.model.read(cx).default_model(&agent.name);
+        let label = current.clone().unwrap_or_else(|| "CLI default".into());
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .pt_1()
+            .child(div().text_sm().child("Default model"));
+        match card.and_then(|c| c.models.as_ref()) {
+            None => {
+                row = row.child(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(format!("{label} \u{b7} loading models\u{2026}")),
+                );
+            }
+            Some(Err(e)) => {
+                row = row.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.red)
+                        .child(format!("Cannot read the models: {e}")),
+                );
+            }
+            Some(Ok(models)) => {
+                let names = models.names.clone();
+                let this = cx.entity().downgrade();
+                let name = agent.name.clone();
+                row = row.child(
+                    Button::new(("default-model", ix))
+                        .small()
+                        .outline()
+                        .label(label)
+                        .dropdown_caret(true)
+                        .tooltip("The model this AI runs on when a task names none")
+                        .dropdown_menu(move |mut menu, _, _| {
+                            let options =
+                                std::iter::once(None).chain(names.iter().cloned().map(Some));
+                            for option in options {
+                                let (this, name) = (this.clone(), name.clone());
+                                let text = option.clone().unwrap_or_else(|| "CLI default".into());
+                                menu = menu.item(
+                                    PopupMenuItem::new(text)
+                                        .checked(option == current)
+                                        .on_click(move |_, _, cx| {
+                                            let option = option.clone();
+                                            let _ = this.update(cx, |this, cx| {
+                                                this.set_default_model(&name, option, cx)
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                );
+                if let Some(why) = &models.unknown {
+                    row = row.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("(model list unavailable: {why})")),
+                    );
+                }
+            }
+        }
+        if let Some(e) = card.and_then(|c| c.model_error.clone()) {
+            row = row.child(div().text_sm().text_color(theme.red).child(e));
+        }
+        row
     }
 
     fn ask(&mut self, agent: &AgentSpec, action: Action, cx: &mut Context<Self>) {
@@ -302,7 +415,8 @@ impl Render for SettingsPanel {
                         .font_family(theme.mono_font_family.clone())
                         .child(agent.command.clone()),
                 )
-                .child(div().text_sm().text_color(status_color).child(status));
+                .child(div().text_sm().text_color(status_color).child(status))
+                .child(self.model_row(ix, agent, &theme, cx));
 
             if let Some((text, ok)) = card.and_then(|c| c.result.clone()) {
                 el = el.child(

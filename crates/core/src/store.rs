@@ -68,6 +68,7 @@ CREATE TABLE events (
     "ALTER TABLE tasks ADD COLUMN merged_commit TEXT;",
     "ALTER TABLE tasks ADD COLUMN tokens INTEGER;",
     "ALTER TABLE tasks ADD COLUMN model TEXT;",
+    "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
 ];
 
 const TASK_COLUMNS: &str = "id, project_id, title, description, agent, mode, state, branch, \
@@ -210,6 +211,32 @@ impl Store {
 
     fn lock(&self) -> MutexGuard<'_, rusqlite::Connection> {
         self.conn.lock().expect("store mutex poisoned")
+    }
+
+    /// A global setting (`None` when never set).
+    pub fn setting(&self, key: &str) -> StoreResult<Option<String>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Set a global setting; `None` removes it.
+    pub fn set_setting(&self, key: &str, value: Option<&str>) -> StoreResult<()> {
+        let conn = self.lock();
+        match value {
+            Some(v) => conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, v],
+            )?,
+            None => conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?,
+        };
+        Ok(())
     }
 
     pub fn upsert_project(&self, project: &Project) -> StoreResult<()> {

@@ -59,6 +59,7 @@ Modeled on Zed's agent panel (`panels/thread.rs`, tool recognition in `panels/to
 ## Settings
 
 - **Global settings** (apply to every project) live in their own window, opened by the toolbar's gear button and by "Connect AIs…" in the Start orchestrator menu (`crates/app/src/settings_window.rs`). One window at a time: opening it again brings it to the front. A section list on the left (under "All projects") picks the page; today there is one, **AIs** (connect/disconnect the CLIs). New global settings get a `Section`.
+- **Default model per AI** (AIs page): a menu of the models the CLI lists, or "CLI default". Stored in the database's `settings` table (`agent.<name>.default_model`). It is used for tasks that name no model (the task then records it, so the board shows it) and for that AI's orchestrator runs; `list_agents` tells the orchestrator. A model named for a task always wins.
 - **Project settings** are not in this window; they will belong to the project (planned).
 
 ## Tab menu

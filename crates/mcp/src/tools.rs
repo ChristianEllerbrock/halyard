@@ -252,6 +252,9 @@ impl OrchestratorTools {
             description: String,
             /// Accepted values for create_task's `model`.
             models: String,
+            /// The model used when create_task names none (the user's setting).
+            #[serde(skip_serializing_if = "Option::is_none")]
+            default_model: Option<String>,
         }
         let rt = self.rt.clone();
         let agents = tokio::task::spawn_blocking(move || {
@@ -270,6 +273,7 @@ impl OrchestratorTools {
                         ),
                         Err(e) => format!("unknown ({e})"),
                     },
+                    default_model: rt.default_model(&a.name),
                     name: a.name,
                     mode: a.mode,
                     description: a.description,

@@ -122,7 +122,8 @@ pub async fn run(
         .unwrap_or_else(|| "run".into());
     let cfg_path = write_claude_mcp_config(&server, &run_dir)?;
 
-    let req = orchestrator_request(&project, &agents, cfg_path, goal, None);
+    let model = rt.default_model(&agent.name);
+    let req = orchestrator_request(&project, &agents, cfg_path, goal, None, model);
     let adapter = adapter_for(orchestrator_spec(&agent));
     let spec = adapter.headless_command(&req);
 

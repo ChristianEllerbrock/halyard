@@ -54,6 +54,11 @@ pub struct Runtime {
     state_lock: Mutex<()>,
 }
 
+/// Settings key of an AI's default model.
+fn default_model_key(agent: &str) -> String {
+    format!("agent.{agent}.default_model")
+}
+
 impl Runtime {
     pub fn new(store: Arc<Store>, bus: EventBus, agents: Vec<AgentSpec>) -> Arc<Self> {
         Arc::new(Self {
@@ -81,6 +86,27 @@ impl Runtime {
     pub fn set_agents(&self, agents: Vec<AgentSpec>) {
         *self.agents.write().expect("agents lock") = agents;
         self.models.lock().expect("models lock").clear();
+    }
+
+    /// The model an AI runs on when a task names none (set in Settings → AIs).
+    pub fn default_model(&self, agent: &str) -> Option<String> {
+        self.store.setting(&default_model_key(agent)).ok().flatten()
+    }
+
+    /// Set (or with `None` clear) an AI's default model. It must be one the CLI accepts.
+    pub fn set_default_model(&self, agent: &str, model: Option<&str>) -> Result<()> {
+        let model = model.map(str::trim).filter(|m| !m.is_empty());
+        if let Some(m) = model {
+            let models = self.models(agent)?;
+            if !models.accepts(m) {
+                bail!(
+                    "{agent} has no model \"{m}\". It accepts: {}",
+                    models.describe()
+                );
+            }
+        }
+        self.store.set_setting(&default_model_key(agent), model)?;
+        Ok(())
     }
 
     /// The models an agent's CLI accepts. The first call may run the CLI's list command
@@ -147,7 +173,14 @@ impl Runtime {
             .model
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
-        if let Some(m) = &model {
+        // No model named: the AI's default model from Settings, if one is set.
+        let (model, chosen) = match model {
+            Some(m) => (Some(m), true),
+            None => (self.default_model(&agent.name), false),
+        };
+        if let Some(m) = &model
+            && chosen
+        {
             let models = self.models(&agent.name)?;
             if !models.accepts(m) {
                 bail!(

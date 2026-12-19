@@ -304,3 +304,14 @@ fn short_ids_differ_for_ids_created_together() {
     assert_eq!(unique.len(), ids.len());
     assert!(ids.iter().all(|s| s.len() == 8));
 }
+
+#[test]
+fn settings_round_trip() {
+    let s = Store::open_in_memory().unwrap();
+    assert_eq!(s.setting("k").unwrap(), None);
+    s.set_setting("k", Some("a")).unwrap();
+    s.set_setting("k", Some("b")).unwrap();
+    assert_eq!(s.setting("k").unwrap().as_deref(), Some("b"));
+    s.set_setting("k", None).unwrap();
+    assert_eq!(s.setting("k").unwrap(), None);
+}

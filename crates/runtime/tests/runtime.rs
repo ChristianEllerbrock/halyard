@@ -344,6 +344,24 @@ async fn validation_errors() {
         Some("claude-opus-5-5")
     );
     assert_eq!(rt.create_task(p.id, with("  ")).unwrap().model, None);
+    // An AI's default model is used when a task names none; a task's own model wins.
+    assert!(rt.set_default_model("a", Some("gpt-6")).is_err());
+    rt.set_default_model("a", Some("sonnet")).unwrap();
+    assert_eq!(rt.default_model("a").as_deref(), Some("sonnet"));
+    let plain = rt.create_task(p.id, new_task("a", "x", vec![])).unwrap();
+    assert_eq!(plain.model.as_deref(), Some("sonnet"));
+    assert_eq!(
+        rt.create_task(p.id, with("opus")).unwrap().model.as_deref(),
+        Some("opus")
+    );
+    rt.set_default_model("a", None).unwrap();
+    assert_eq!(rt.default_model("a"), None);
+    assert_eq!(
+        rt.create_task(p.id, new_task("a", "x", vec![]))
+            .unwrap()
+            .model,
+        None
+    );
     let not_repo = tmpdir("plain");
     assert!(
         rt.add_project(Project {

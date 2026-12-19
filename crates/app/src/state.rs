@@ -532,7 +532,9 @@ impl AppModel {
             .map(|d| d.join("run"))
             .unwrap_or_else(|| "run".into());
         let cfg = write_claude_mcp_config(&server, &run_dir)?;
-        let req = orchestrator_request(&p, &agents, cfg, String::new(), None);
+        // The orchestrator runs on its AI's default model from Settings, if one is set.
+        let model = self.rt.default_model(&agent.name);
+        let req = orchestrator_request(&p, &agents, cfg, String::new(), None, model);
         let cmd = adapter_for(orchestrator_spec(&agent)).interactive_command(&req);
         let mut env = cmd.env;
         if bridged {
@@ -602,6 +604,28 @@ impl AppModel {
     }
 
     /// Whether `agent` can be the orchestrator (see [`mcp_link`]); runs the agent's CLI.
+    /// The models an AI's CLI accepts (the first call may run its list command).
+    pub fn models_async(
+        &self,
+        agent: String,
+    ) -> impl std::future::Future<Output = Result<orch_agents::models::Models, String>> + 'static
+    {
+        let rt = self.rt.clone();
+        let job = self
+            .tokio
+            .spawn_blocking(move || rt.models(&agent).map_err(|e| e.to_string()));
+        async move { job.await.map_err(|e| e.to_string()).and_then(|r| r) }
+    }
+
+    /// The model an AI runs on when a task names none; `None`: the CLI's default.
+    pub fn default_model(&self, agent: &str) -> Option<String> {
+        self.rt.default_model(agent)
+    }
+
+    pub fn set_default_model(&mut self, agent: &str, model: Option<&str>) -> Result<()> {
+        self.rt.set_default_model(agent, model)
+    }
+
     pub fn agent_link_async(
         &self,
         agent: AgentSpec,
