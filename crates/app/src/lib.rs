@@ -5,6 +5,7 @@ mod graph;
 mod layout;
 mod panels;
 pub mod state;
+mod tab_menu;
 mod workspace;
 
 use gpui_kit::gpui::{

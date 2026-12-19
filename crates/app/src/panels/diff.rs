@@ -283,28 +283,12 @@ impl gpui_kit::base::dock::Panel for DiffPanel {
 
 impl Panel for DiffPanel {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.tab_name(cx).unwrap_or_default()
-    }
-
-    fn tab_name(&self, cx: &App) -> Option<SharedString> {
-        let name = match &self.target {
-            OpenTarget::WorkingDiff { path: Some(p), .. } => {
-                format!("\u{394} {}", p.rsplit('/').next().unwrap_or(p))
-            }
-            OpenTarget::WorkingDiff { path: None, .. } => "\u{394} Changes".to_string(),
-            OpenTarget::CommitDiff { title, .. } => format!("\u{394} {}", truncate(title, 30)),
-            OpenTarget::TaskDiff { task } => {
-                let title = self
-                    .model
-                    .read(cx)
-                    .task(*task)
-                    .map(|t| t.title.clone())
-                    .unwrap_or_else(|| "task".into());
-                format!("\u{394} {}", truncate(&title, 30))
-            }
-            _ => "Diff".to_string(),
-        };
-        Some(name.into())
+        let closable = gpui_kit::base::dock::Panel::closable(self, cx);
+        crate::tab_menu::tab_title(
+            self.tab_label(cx).unwrap_or_default(),
+            cx.entity_id(),
+            closable,
+        )
     }
 }
 
@@ -402,6 +386,29 @@ impl Render for DiffPanel {
             .bg(theme.background)
             .child(toolbar)
             .child(body)
+    }
+}
+
+impl DiffPanel {
+    fn tab_label(&self, cx: &App) -> Option<SharedString> {
+        let name = match &self.target {
+            OpenTarget::WorkingDiff { path: Some(p), .. } => {
+                format!("\u{394} {}", p.rsplit('/').next().unwrap_or(p))
+            }
+            OpenTarget::WorkingDiff { path: None, .. } => "\u{394} Changes".to_string(),
+            OpenTarget::CommitDiff { title, .. } => format!("\u{394} {}", truncate(title, 30)),
+            OpenTarget::TaskDiff { task } => {
+                let title = self
+                    .model
+                    .read(cx)
+                    .task(*task)
+                    .map(|t| t.title.clone())
+                    .unwrap_or_else(|| "task".into());
+                format!("\u{394} {}", truncate(&title, 30))
+            }
+            _ => "Diff".to_string(),
+        };
+        Some(name.into())
     }
 }
 

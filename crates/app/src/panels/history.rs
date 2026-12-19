@@ -282,11 +282,12 @@ impl gpui_kit::base::dock::Panel for HistoryPanel {
 
 impl Panel for HistoryPanel {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.tab_name(cx).unwrap_or_default()
-    }
-
-    fn tab_name(&self, _: &App) -> Option<SharedString> {
-        Some("Graph".into())
+        let closable = gpui_kit::base::dock::Panel::closable(self, cx);
+        crate::tab_menu::tab_title(
+            self.tab_label(cx).unwrap_or_default(),
+            cx.entity_id(),
+            closable,
+        )
     }
 }
 
@@ -638,6 +639,12 @@ impl Render for HistoryPanel {
         .w_full();
 
         root.child(head).child(list)
+    }
+}
+
+impl HistoryPanel {
+    fn tab_label(&self, _: &App) -> Option<SharedString> {
+        Some("Graph".into())
     }
 }
 

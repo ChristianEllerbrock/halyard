@@ -37,6 +37,10 @@ These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (ag
 - Changed files are shown as a summary list above the diff. The diff is unified first; split view comes later.
 - Merge needs explicit approval. A request from the orchestrator shows as a "Needs you" card plus a dialog: Approve, Decline, or View diff.
 
+## Tab menu
+
+Right-clicking a center tab's title opens Close, Close others, Close to the left, Close to the right and Close all (`crates/app/src/tab_menu.rs`). They act on the tab's group; tabs that cannot close (the Board) stay. A center panel draws its title with `tab_menu::tab_title` and returns no `tab_name`, because the dock's tab bar shows `tab_name` instead of the title when it has one.
+
 ## Saved layout
 
 The tab layout is saved to `<data dir>/halyard/layout.json` (next to the database) whenever it changes and on quit, and restored on start: open tabs per project, their order and splits, active tabs, dock sizes and which dock is open, and the selected project. See `crates/app/src/layout.rs`.

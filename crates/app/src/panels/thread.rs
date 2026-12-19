@@ -275,16 +275,12 @@ impl gpui_kit::base::dock::Panel for ThreadPanel {
 
 impl Panel for ThreadPanel {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.tab_name(cx).unwrap_or_default()
-    }
-
-    fn tab_name(&self, cx: &App) -> Option<SharedString> {
-        let model = AppModel::global(cx);
-        let name = match model.read(cx).task(self.task) {
-            Some(t) => format!("{} {}", state_dot(t.state), truncate(&t.title, 30)),
-            None => "Thread".to_string(),
-        };
-        Some(name.into())
+        let closable = gpui_kit::base::dock::Panel::closable(self, cx);
+        crate::tab_menu::tab_title(
+            self.tab_label(cx).unwrap_or_default(),
+            cx.entity_id(),
+            closable,
+        )
     }
 }
 
@@ -526,5 +522,16 @@ impl Render for ThreadPanel {
                     .child(list),
             )
             .child(footer)
+    }
+}
+
+impl ThreadPanel {
+    fn tab_label(&self, cx: &App) -> Option<SharedString> {
+        let model = AppModel::global(cx);
+        let name = match model.read(cx).task(self.task) {
+            Some(t) => format!("{} {}", state_dot(t.state), truncate(&t.title, 30)),
+            None => "Thread".to_string(),
+        };
+        Some(name.into())
     }
 }

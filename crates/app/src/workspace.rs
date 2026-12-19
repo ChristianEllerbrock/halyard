@@ -8,6 +8,7 @@ use crate::panels::{
     ProjectsPanel, SettingsPanel, TerminalPanel, ThreadPanel,
 };
 use crate::state::{AppModel, Lane, ModelEvent, OpenTarget};
+use crate::tab_menu::CloseTabs;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::{
     DockArea, DockEvent, DockLayout, DockPlacement, PaneRef, PanelId, PanelView,
@@ -66,6 +67,8 @@ pub struct Workspace {
     error: Option<String>,
     /// The pending layout save (replacing it cancels the previous one).
     save_task: Option<Task<()>>,
+    /// How to take each closable tab out of the dock (removal needs the typed entity).
+    closers: HashMap<PanelId, RemoveTab>,
 }
 
 impl Workspace {
@@ -89,6 +92,7 @@ impl Workspace {
             orchestrator_terms: HashMap::new(),
             error: None,
             save_task: None,
+            closers: HashMap::new(),
         };
         if !this.restore(window, cx) {
             this.default_layout(window, cx);
@@ -124,6 +128,9 @@ impl Workspace {
                     ModelEvent::Preview(target) => this.preview(target.clone(), window, cx),
                     // The displayed tab changed (the dock does not always report that).
                     ModelEvent::CenterViewChanged => this.schedule_save(cx),
+                    ModelEvent::CloseTabs(panel, which) => {
+                        this.close_tabs(*panel, *which, window, cx)
+                    }
                     ModelEvent::Agent(_) => return,
                     _ => {}
                 }
@@ -293,6 +300,7 @@ impl Workspace {
     ) -> PanelId {
         let view = panel_handle(panel.clone());
         let id = view.panel_id(cx);
+        self.closers.insert(id, closer(panel.clone()));
         if let Some(project) = project {
             self.own(panel, view.clone(), project, placement);
         }
@@ -311,11 +319,7 @@ impl Workspace {
         placement: DockPlacement,
     ) {
         let id = PanelId::from(panel.entity_id());
-        let remove = Rc::new(
-            move |area: &mut DockArea, window: &mut Window, cx: &mut Context<DockArea>| {
-                area.remove_panel(panel.clone(), window, cx)
-            },
-        );
+        let remove = closer(panel);
         self.owned.insert(
             id,
             OwnedTab {
@@ -397,6 +401,44 @@ impl Workspace {
         true
     }
 
+    /// Close tabs of the group holding `panel` (its right-click menu). Tabs that may not be
+    /// closed stay.
+    fn close_tabs(
+        &mut self,
+        panel: PanelId,
+        which: CloseTabs,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut group = Vec::new();
+        {
+            let area = self.dock.read(cx);
+            for placement in [
+                DockPlacement::Center,
+                DockPlacement::Bottom,
+                DockPlacement::Left,
+                DockPlacement::Right,
+            ] {
+                if let Some(tree) = area.layout(placement) {
+                    tree.root().walk(&mut |node| {
+                        if let PaneRef::Tabs { panels, .. } = node.kind()
+                            && panels.contains(&panel)
+                        {
+                            group = panels.to_vec();
+                        }
+                    });
+                }
+            }
+        }
+        for id in which.select(&group, panel) {
+            let closable = self.dock.read(cx).panel(id).is_some_and(|v| v.closable(cx));
+            if let (true, Some(close)) = (closable, self.closers.get(&id).cloned()) {
+                self.dock.update(cx, |area, cx| close(area, window, cx));
+                self.closers.remove(&id);
+            }
+        }
+    }
+
     /// Fill in the bookkeeping for a tab the dock rebuilt.
     fn adopt(
         &mut self,
@@ -415,24 +457,29 @@ impl Workspace {
                 self.shell = id;
             }
         } else if let Ok(p) = any.clone().downcast::<ThreadPanel>() {
+            self.closers.insert(id, closer(p.clone()));
             let task = p.read(cx).task();
             self.threads.insert(task, id);
             if let Some(project) = task_project(task, cx) {
                 self.own(p, view, project, placement);
             }
         } else if let Ok(p) = any.clone().downcast::<CodePanel>() {
+            self.closers.insert(id, closer(p.clone()));
             let target = p.read(cx).target();
             if let Some(project) = self.target_project(&target, cx) {
                 self.own(p, view, project, placement);
             }
             self.tabs.insert(target, id);
         } else if let Ok(p) = any.clone().downcast::<HistoryPanel>() {
+            self.closers.insert(id, closer(p.clone()));
             let project = p.read(cx).project();
             self.own(p, view, project, placement);
             self.tabs.insert(OpenTarget::History { project }, id);
-        } else if any.clone().downcast::<SettingsPanel>().is_ok() {
+        } else if let Ok(p) = any.clone().downcast::<SettingsPanel>() {
+            self.closers.insert(id, closer(p));
             self.tabs.insert(OpenTarget::Settings, id);
         } else if let Ok(p) = any.downcast::<DiffPanel>() {
+            self.closers.insert(id, closer(p.clone()));
             let (target, preview) = {
                 let d = p.read(cx);
                 (d.target().clone(), d.is_preview())
@@ -817,4 +864,13 @@ pub(crate) fn shell_cwd() -> Option<std::path::PathBuf> {
         Some(p) if p != std::path::Path::new("/") => Some(p),
         _ => std::env::var_os("HOME").map(Into::into),
     }
+}
+
+/// Takes `panel` out of the dock.
+fn closer<P: Panel>(panel: Entity<P>) -> RemoveTab {
+    Rc::new(
+        move |area: &mut DockArea, window: &mut Window, cx: &mut Context<DockArea>| {
+            area.remove_panel(panel.clone(), window, cx)
+        },
+    )
 }

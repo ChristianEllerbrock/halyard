@@ -5,7 +5,9 @@
 //! [`ModelEvent`]s; they call its methods for actions. Core events arrive over the event bus
 //! and are forwarded onto the GPUI thread.
 
+use crate::tab_menu::CloseTabs;
 use anyhow::{Context as _, Result, anyhow};
+use gpui_kit::base::dock::PanelId;
 use gpui_kit::gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global};
 use orch_agents::adapter_for;
 use orch_agents::mcp_link::{self, McpLink};
@@ -41,6 +43,8 @@ pub enum ModelEvent {
     RepoChanged(ProjectId),
     /// The center tab on display changed between the Board, a Graph and anything else.
     CenterViewChanged,
+    /// A tab's right-click menu: close tabs of its group.
+    CloseTabs(PanelId, CloseTabs),
 }
 
 /// What the displayed center tab shows. Sidebars highlight only the row whose view this
@@ -412,6 +416,11 @@ impl AppModel {
     /// Show `target` in the preview tab (see [`ModelEvent::Preview`]).
     pub fn preview(&mut self, target: OpenTarget, cx: &mut Context<Self>) {
         cx.emit(ModelEvent::Preview(target));
+    }
+
+    /// Ask the workspace to close tabs around `panel` (from a tab's right-click menu).
+    pub fn close_tabs(&mut self, panel: PanelId, which: CloseTabs, cx: &mut Context<Self>) {
+        cx.emit(ModelEvent::CloseTabs(panel, which));
     }
 
     /// Ask the workspace to show `target` in a center tab.

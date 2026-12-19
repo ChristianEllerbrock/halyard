@@ -177,12 +177,12 @@ impl gpui_kit::base::dock::Panel for CodePanel {
 
 impl Panel for CodePanel {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.tab_name(cx).unwrap_or_default()
-    }
-
-    fn tab_name(&self, _: &App) -> Option<SharedString> {
-        let name = self.path.rsplit('/').next().unwrap_or(&self.path);
-        Some(name.to_string().into())
+        let closable = gpui_kit::base::dock::Panel::closable(self, cx);
+        crate::tab_menu::tab_title(
+            self.tab_label(cx).unwrap_or_default(),
+            cx.entity_id(),
+            closable,
+        )
     }
 }
 
@@ -246,6 +246,13 @@ impl Render for CodePanel {
             .bg(theme.background)
             .child(header)
             .child(body)
+    }
+}
+
+impl CodePanel {
+    fn tab_label(&self, _: &App) -> Option<SharedString> {
+        let name = self.path.rsplit('/').next().unwrap_or(&self.path);
+        Some(name.to_string().into())
     }
 }
 

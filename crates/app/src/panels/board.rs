@@ -125,11 +125,12 @@ impl gpui_kit::base::dock::Panel for BoardPanel {
 
 impl Panel for BoardPanel {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.tab_name(cx).unwrap_or_default()
-    }
-
-    fn tab_name(&self, _: &App) -> Option<SharedString> {
-        Some("Board".into())
+        let closable = gpui_kit::base::dock::Panel::closable(self, cx);
+        crate::tab_menu::tab_title(
+            self.tab_label(cx).unwrap_or_default(),
+            cx.entity_id(),
+            closable,
+        )
     }
 }
 
@@ -391,5 +392,11 @@ impl Render for BoardPanel {
                 )
             })
             .into_any_element()
+    }
+}
+
+impl BoardPanel {
+    fn tab_label(&self, _: &App) -> Option<SharedString> {
+        Some("Board".into())
     }
 }
