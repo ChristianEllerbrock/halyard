@@ -161,6 +161,10 @@ fn agy_status(exe: &Path) -> McpLink {
 
 /// agy's `~/.gemini/config/mcp_config.json`: `{"mcpServers": {name: {command, args, ...}}}`.
 fn agy_status_from_json(text: &str, exe: &Path) -> McpLink {
+    // agy creates the file empty before any server is added.
+    if text.trim().is_empty() {
+        return McpLink::NotConnected;
+    }
     let v: serde_json::Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(e) => return McpLink::Unknown(format!("unreadable agy MCP config: {e}")),
@@ -242,6 +246,7 @@ mod tests {
             agy_status_from_json(r#"{"mcpServers":{}}"#, exe),
             McpLink::NotConnected
         );
+        assert_eq!(agy_status_from_json(" \n", exe), McpLink::NotConnected);
         let ok =
             format!(r#"{{"mcpServers":{{"halyard":{{"command":"{EXE}","args":["mcp-stdio"]}}}}}}"#);
         assert_eq!(agy_status_from_json(&ok, exe), McpLink::Connected);
