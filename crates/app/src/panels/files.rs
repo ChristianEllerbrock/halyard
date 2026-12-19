@@ -1,5 +1,6 @@
 //! Left dock panel: the selected project's files as a tree (respects .gitignore); a click opens the file in a code tab.
 
+use crate::format::status_color;
 use crate::state::{AppModel, ModelEvent, OpenTarget};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::actions::Confirm;
@@ -11,13 +12,84 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::tree::{TreeItem, TreeState, tree};
+use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
     Task, Window, div, px,
 };
 use orch_core::model::ProjectId;
-use std::collections::BTreeMap;
+use orch_git::FileStatus;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The letter shown for a changed file: untracked `?` as `U`, else the index letter if
+/// set, else the worktree letter.
+fn badge_letter(s: &FileStatus) -> char {
+    if s.index == '?' {
+        'U'
+    } else if s.index != ' ' {
+        s.index
+    } else {
+        s.worktree
+    }
+}
+
+/// Uncommitted changes as the tree needs them.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Changes {
+    /// File path to badge letter.
+    files: HashMap<String, char>,
+    /// Untracked directories (git reports them as `dir/`), with the trailing slash.
+    untracked_dirs: Vec<String>,
+    /// Every folder (no trailing slash) that contains a change.
+    dirty_dirs: HashSet<String>,
+}
+
+impl Changes {
+    fn new(statuses: &[FileStatus]) -> Self {
+        let mut c = Changes::default();
+        for s in statuses {
+            let dir_path = if s.path.ends_with('/') {
+                c.untracked_dirs.push(s.path.clone());
+                s.path.trim_end_matches('/')
+            } else {
+                c.files.insert(s.path.clone(), badge_letter(s));
+                &s.path
+            };
+            // The folder itself (for an untracked dir) and all its ancestors.
+            let is_dir = s.path.ends_with('/');
+            let mut end = dir_path.len();
+            if is_dir {
+                c.dirty_dirs.insert(dir_path.to_string());
+            }
+            while let Some(i) = dir_path[..end].rfind('/') {
+                c.dirty_dirs.insert(dir_path[..i].to_string());
+                end = i;
+            }
+        }
+        c
+    }
+
+    /// The badge letter of a file (also for files inside an untracked directory).
+    fn letter(&self, path: &str) -> Option<char> {
+        self.files.get(path).copied().or_else(|| {
+            self.untracked_dirs
+                .iter()
+                .any(|d| path.starts_with(d.as_str()))
+                .then_some('U')
+        })
+    }
+
+    fn folder_dirty(&self, path: &str) -> bool {
+        self.dirty_dirs.contains(path)
+            || self
+                .untracked_dirs
+                .iter()
+                .any(|d| path.starts_with(d.as_str()))
+    }
+}
 
 pub struct FilesPanel {
     model: Entity<AppModel>,
@@ -27,6 +99,8 @@ pub struct FilesPanel {
     loading: bool,
     error: Option<String>,
     file_count: usize,
+    changes: Arc<Changes>,
+    status_task: Option<Task<()>>,
     load_task: Option<Task<()>>,
     focus_handle: FocusHandle,
 }
@@ -56,11 +130,49 @@ impl FilesPanel {
             loading: false,
             error: None,
             file_count: 0,
+            changes: Arc::new(Changes::default()),
+            status_task: None,
             load_task: None,
             focus_handle: cx.focus_handle(),
         };
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                if this.update(cx, |this, cx| this.poll_status(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         this.reload(cx);
         this
+    }
+
+    /// Re-read the git status; only notifies when it changed.
+    fn poll_status(&mut self, cx: &mut Context<Self>) {
+        let selected = self.project;
+        let Some(root) = selected.and_then(|id| self.model.read(cx).project_root(id)) else {
+            return;
+        };
+        self.status_task = Some(cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let repo = orch_git::Repo::open(&root)?;
+                    repo.status(&root)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.project != selected {
+                    return;
+                }
+                let new = Changes::new(&res.unwrap_or_default());
+                if *this.changes != new {
+                    this.changes = Arc::new(new);
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -80,6 +192,7 @@ impl FilesPanel {
             self.load_task = None;
             self.loading = false;
             self.file_count = 0;
+            self.changes = Arc::new(Changes::default());
             self.tree.update(cx, |t, cx| t.set_items(Vec::new(), cx));
             cx.notify();
             return;
@@ -89,7 +202,12 @@ impl FilesPanel {
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { orch_git::Repo::open(&root)?.list_files() })
+                .spawn(async move {
+                    let repo = orch_git::Repo::open(&root)?;
+                    let files = repo.list_files()?;
+                    let status = repo.status(&root).unwrap_or_default();
+                    Ok::<_, orch_git::GitError>((files, status))
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.project != selected {
@@ -97,13 +215,15 @@ impl FilesPanel {
                 }
                 this.loading = false;
                 match res {
-                    Ok(files) => {
+                    Ok((files, status)) => {
+                        this.changes = Arc::new(Changes::new(&status));
                         this.file_count = files.len();
                         let items = build_tree(&files);
                         this.tree.update(cx, |t, cx| t.set_items(items, cx));
                     }
                     Err(e) => {
                         this.file_count = 0;
+                        this.changes = Arc::new(Changes::default());
                         this.error = Some(format!("{e:#}"));
                         this.tree.update(cx, |t, cx| t.set_items(Vec::new(), cx));
                     }
@@ -233,7 +353,10 @@ impl Render for FilesPanel {
             let model = self.model.clone();
             let project = self.project;
             let fg = theme.foreground;
+            let dirty_color = theme.yellow;
+            let theme = theme.clone();
             let muted = theme.muted_foreground;
+            let changes = self.changes.clone();
             let confirm_model = self.model.clone();
             let confirm_tree = self.tree.clone();
             div()
@@ -276,17 +399,48 @@ impl Render for FilesPanel {
                     };
                     let id = item.id.to_string();
                     let model = model.clone();
+                    let letter = if is_folder { None } else { changes.letter(&id) };
+                    let dirty_folder = is_folder && changes.folder_dirty(&id);
+                    let tint = letter.map(|l| status_color(l, &theme));
                     let row = div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap_1()
+                        .w_full()
                         .pl(px(entry.depth() as f32 * 12.0))
                         .text_sm()
                         .text_color(fg)
                         .child(chevron)
                         .child(Icon::new(kind).xsmall().text_color(muted))
-                        .child(item.label.clone());
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .when_some(tint, |d, c| d.text_color(c))
+                                .child(item.label.clone()),
+                        )
+                        .when_some(letter.zip(tint), |d, (l, c)| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(c)
+                                    .child(l.to_string()),
+                            )
+                        })
+                        .when(dirty_folder, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(dirty_color),
+                            )
+                        });
                     let mut li = ListItem::new(ix).h(px(24.)).px_2().child(row);
                     if !is_folder && let Some(project) = project {
                         li = li.on_click(move |_, _, cx| {
@@ -346,5 +500,39 @@ mod tests {
         assert_eq!(ids(&t), ["foo", "foobar", "foo-bar.rs", "foo.rs"]);
         assert!(t[0].is_folder());
         assert_eq!(ids(&t[0].children), ["foo/bar.rs"]);
+    }
+
+    fn st(path: &str, index: char, worktree: char) -> FileStatus {
+        FileStatus {
+            path: path.into(),
+            index,
+            worktree,
+        }
+    }
+
+    #[test]
+    fn badge_letters() {
+        assert_eq!(badge_letter(&st("a", '?', '?')), 'U');
+        assert_eq!(badge_letter(&st("a", 'A', ' ')), 'A');
+        assert_eq!(badge_letter(&st("a", 'M', 'M')), 'M');
+        assert_eq!(badge_letter(&st("a", ' ', 'D')), 'D');
+    }
+
+    #[test]
+    fn dirty_folders_and_lookup() {
+        let c = Changes::new(&[
+            st("src/a/b.rs", ' ', 'M'),
+            st("README.md", '?', '?'),
+            st("new/", '?', '?'),
+        ]);
+        assert!(c.folder_dirty("src"));
+        assert!(c.folder_dirty("src/a"));
+        assert!(!c.folder_dirty("docs"));
+        assert!(c.folder_dirty("new"));
+        assert!(c.folder_dirty("new/sub"));
+        assert_eq!(c.letter("src/a/b.rs"), Some('M'));
+        assert_eq!(c.letter("README.md"), Some('U'));
+        assert_eq!(c.letter("new/x.rs"), Some('U'));
+        assert_eq!(c.letter("src/a/c.rs"), None);
     }
 }

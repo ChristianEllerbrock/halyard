@@ -188,6 +188,28 @@ impl Repo {
         Ok(map)
     }
 
+    /// Every ref with the commit it points at: current branch first, then local branches,
+    /// remote branches and tags, each group by name.
+    pub fn refs(&self) -> Result<Vec<(RefLabel, String)>> {
+        let mut out: Vec<(RefLabel, String)> = self
+            .ref_labels()?
+            .into_iter()
+            .flat_map(|(id, labels)| labels.into_iter().map(move |l| (l, id.clone())))
+            .collect();
+        let rank = |k: &RefKind| match k {
+            RefKind::Local { current: true } | RefKind::DetachedHead => 0,
+            RefKind::Local { current: false } => 1,
+            RefKind::Remote => 2,
+            RefKind::Tag => 3,
+        };
+        out.sort_by(|a, b| {
+            rank(&a.0.kind)
+                .cmp(&rank(&b.0.kind))
+                .then_with(|| a.0.name.cmp(&b.0.name))
+        });
+        Ok(out)
+    }
+
     /// Metadata and changed files of one commit.
     pub fn commit_details(&self, rev: &str) -> Result<CommitDetails> {
         let out = git(
