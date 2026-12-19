@@ -124,16 +124,8 @@ impl Panel for BoardPanel {
         self.tab_name(cx).unwrap_or_default()
     }
 
-    fn tab_name(&self, cx: &App) -> Option<SharedString> {
-        let m = self.model.read(cx);
-        let name = m
-            .selected_project()
-            .and_then(|id| m.project(id))
-            .map(|p| p.name.clone());
-        Some(match name {
-            Some(n) => format!("Board · {n}").into(),
-            None => "Board".into(),
-        })
+    fn tab_name(&self, _: &App) -> Option<SharedString> {
+        Some("Board".into())
     }
 }
 

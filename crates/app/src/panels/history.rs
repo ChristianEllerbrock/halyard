@@ -250,14 +250,8 @@ impl Panel for HistoryPanel {
         self.tab_name(cx).unwrap_or_default()
     }
 
-    fn tab_name(&self, cx: &App) -> Option<SharedString> {
-        let name = self
-            .model
-            .read(cx)
-            .project(self.project)
-            .map(|p| p.name.clone())
-            .unwrap_or_default();
-        Some(format!("History \u{b7} {name}").into())
+    fn tab_name(&self, _: &App) -> Option<SharedString> {
+        Some("Graph".into())
     }
 }
 
@@ -331,7 +325,7 @@ impl Render for HistoryPanel {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)));
 
         let status = match &self.load {
-            Load::Loading => Some(("Loading history\u{2026}", theme.muted_foreground)),
+            Load::Loading => Some(("Loading graph\u{2026}", theme.muted_foreground)),
             Load::Error(e) => {
                 return root.child(div().p_4().text_sm().text_color(theme.red).child(e.clone()));
             }

@@ -395,16 +395,9 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let name = self
-            .model
-            .read(cx)
-            .project(project)
-            .map(|p| p.name.clone())
-            .unwrap_or_default();
         match self.model.update(cx, |m, _| m.orchestrator_spawn(project)) {
             Ok(spawn) => {
-                let term =
-                    cx.new(|cx| TerminalPanel::new(format!("Orchestrator · {name}"), spawn, cx));
+                let term = cx.new(|cx| TerminalPanel::new("Orchestrator", spawn, cx));
                 self.orchestrator_terms.insert(project, term.clone());
                 self.add_tab(
                     term.clone(),
