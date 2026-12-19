@@ -1,6 +1,6 @@
 //! Center tab: the project's commit graph across all branches (GitKraken-style).
 
-use crate::format::{initials, lane_color, relative_time, status_color};
+use crate::format::{initials, lane_color, relative_time, selection_bg, status_color};
 use crate::graph::{self, Row};
 use crate::state::{AppModel, CenterView, CommitSelection, HistoryRev, ModelEvent};
 use gpui_kit::assets::IconName;
@@ -599,7 +599,7 @@ impl Render for HistoryPanel {
                             .w_full()
                             .text_sm()
                             .cursor_pointer()
-                            .when(selected == Some(ix), |e| e.bg(theme.list_active))
+                            .when(selected == Some(ix), |e| e.bg(selection_bg(&theme)))
                             .when(selected != Some(ix), |e| e.hover(move |s| s.bg(hover)))
                             .child(pills)
                             .child(graph_col)
