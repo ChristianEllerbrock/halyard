@@ -1,8 +1,10 @@
 //! Center tab: one project file, read-only, with line numbers and syntax highlighting.
 
 use crate::state::AppModel;
+use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
 use gpui_kit::component::input::{Editor, EditorState};
@@ -173,7 +175,9 @@ impl Render for CodePanel {
             .child(
                 Button::new("code-reload")
                     .ghost()
-                    .label("Reload")
+                    .icon(IconName::RefreshCw)
+                    .xsmall()
+                    .tooltip("Reload")
                     .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
             );
         let body = match &self.message {

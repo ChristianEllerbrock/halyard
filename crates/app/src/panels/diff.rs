@@ -1,6 +1,7 @@
 //! Center tab: a diff (working changes, a commit, or a task) in the kit's virtualized diff view.
 
-use crate::state::{AppModel, OpenTarget};
+use crate::state::{AppModel, ModelEvent, OpenTarget};
+use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
@@ -13,6 +14,7 @@ use gpui_kit::gpui::{
     Task, Window, div,
 };
 use orch_git::Repo;
+use std::time::Duration;
 
 pub struct DiffPanel {
     model: Entity<AppModel>,
@@ -21,7 +23,10 @@ pub struct DiffPanel {
     /// `None` until the first load finishes.
     loaded: Option<Result<Summary, String>>,
     generation: u64,
+    /// Raw patch text behind the shown files, to skip no-op reloads.
+    last_text: Option<String>,
     _load: Option<Task<()>>,
+    _poll: Option<Task<()>>,
     focus_handle: FocusHandle,
 }
 
@@ -46,13 +51,39 @@ impl DiffPanel {
     /// `target` is one of the diff variants of [`OpenTarget`]; the diff loads in the background.
     pub fn new(target: OpenTarget, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let _ = window;
+        let model = AppModel::global(cx);
+        let mut _poll = None;
+        match &target {
+            OpenTarget::TaskDiff { task } => {
+                let task = *task;
+                cx.subscribe(&model, move |this, _, ev: &ModelEvent, cx| {
+                    if matches!(ev, ModelEvent::TaskChanged(id) if *id == task) {
+                        this.reload(cx);
+                    }
+                })
+                .detach();
+            }
+            OpenTarget::WorkingDiff { .. } => {
+                _poll = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(Duration::from_secs(5)).await;
+                        if this.update(cx, |this, cx| this.reload(cx)).is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+            _ => {}
+        }
         let mut this = Self {
-            model: AppModel::global(cx),
+            model,
             target,
             state: cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx)),
             loaded: None,
             generation: 0,
+            last_text: None,
             _load: None,
+            _poll,
             focus_handle: cx.focus_handle(),
         };
         this.reload(cx);
@@ -92,22 +123,42 @@ impl DiffPanel {
                         }
                         _ => return Err("not a diff target".to_string()),
                     };
-                    DiffFile::parse(&text).map_err(|e| e.to_string())
+                    Ok::<_, String>(text)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
                 }
-                this.loaded = Some(res.map(|files| {
-                    let summary = Summary {
-                        files: files.len(),
-                        added: files.iter().map(|f| f.additions()).sum(),
-                        removed: files.iter().map(|f| f.deletions()).sum(),
-                    };
-                    this.state.update(cx, |s, cx| s.set_files(files, cx));
-                    summary
-                }));
+                match res {
+                    Ok(text) => {
+                        if this.last_text.as_deref() == Some(text.as_str())
+                            && matches!(this.loaded, Some(Ok(_)))
+                        {
+                            return;
+                        }
+                        match DiffFile::parse(&text) {
+                            Ok(files) => {
+                                let summary = Summary {
+                                    files: files.len(),
+                                    added: files.iter().map(|f| f.additions()).sum(),
+                                    removed: files.iter().map(|f| f.deletions()).sum(),
+                                };
+                                this.state.update(cx, |s, cx| s.set_files(files, cx));
+                                this.last_text = Some(text);
+                                this.loaded = Some(Ok(summary));
+                            }
+                            Err(e) => {
+                                this.last_text = None;
+                                this.loaded = Some(Err(e.to_string()));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        this.last_text = None;
+                        this.loaded = Some(Err(e));
+                    }
+                }
                 cx.notify();
             });
         }));
@@ -195,7 +246,12 @@ impl Render for DiffPanel {
                         Button::new("diff-mode")
                             .ghost()
                             .xsmall()
-                            .label(if split { "Unified" } else { "Split" })
+                            .icon(if split {
+                                IconName::Rows2
+                            } else {
+                                IconName::Columns2
+                            })
+                            .tooltip(if split { "Unified" } else { "Side by side" })
                             .on_click(
                                 cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_mode(cx)),
                             ),
@@ -204,7 +260,8 @@ impl Render for DiffPanel {
                         Button::new("diff-refresh")
                             .ghost()
                             .xsmall()
-                            .label("Refresh")
+                            .icon(IconName::RefreshCw)
+                            .tooltip("Refresh")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reload(cx))),
                     ),
             );

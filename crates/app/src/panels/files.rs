@@ -1,15 +1,20 @@
 //! Left dock panel: the selected project's files as a tree (respects .gitignore); a click opens the file in a code tab.
 
 use crate::state::{AppModel, ModelEvent, OpenTarget};
+use gpui_kit::assets::IconName;
+use gpui_kit::base::actions::Confirm;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Icon;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::tree::{TreeItem, TreeState, tree};
 use gpui_kit::gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Task, Window, div, px,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    Task, Window, div, px,
 };
 use orch_core::model::ProjectId;
 use std::collections::BTreeMap;
@@ -198,7 +203,9 @@ impl Render for FilesPanel {
             .child(
                 Button::new("files-refresh")
                     .ghost()
-                    .label("Refresh")
+                    .xsmall()
+                    .icon(IconName::RefreshCw)
+                    .tooltip("Refresh")
                     .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
             );
         let body = if self.project.is_none() {
@@ -227,16 +234,45 @@ impl Render for FilesPanel {
             let project = self.project;
             let fg = theme.foreground;
             let muted = theme.muted_foreground;
+            let confirm_model = self.model.clone();
+            let confirm_tree = self.tree.clone();
             div()
                 .flex_1()
                 .min_h_0()
+                .capture_action(move |_: &Confirm, _, cx| {
+                    let Some(project) = project else { return };
+                    let picked = confirm_tree
+                        .read(cx)
+                        .selected_entry()
+                        .filter(|e| !e.is_folder())
+                        .map(|e| e.item().id.to_string());
+                    if let Some(path) = picked {
+                        confirm_model
+                            .update(cx, |m, cx| m.open(OpenTarget::File { project, path }, cx));
+                    }
+                })
                 .child(tree(&self.tree, move |ix, entry, _selected, _, _| {
                     let item = entry.item();
                     let is_folder = entry.is_folder();
-                    let chevron = if is_folder {
-                        if entry.is_expanded() { "▾" } else { "▸" }
+                    let chevron = if !is_folder {
+                        div().w(px(12.)).into_any_element()
+                    } else if entry.is_expanded() {
+                        Icon::new(IconName::ChevronDown)
+                            .xsmall()
+                            .text_color(muted)
+                            .into_any_element()
                     } else {
-                        " "
+                        Icon::new(IconName::ChevronRight)
+                            .xsmall()
+                            .text_color(muted)
+                            .into_any_element()
+                    };
+                    let kind = if !is_folder {
+                        IconName::File
+                    } else if entry.is_expanded() {
+                        IconName::FolderOpen
+                    } else {
+                        IconName::Folder
                     };
                     let id = item.id.to_string();
                     let model = model.clone();
@@ -248,7 +284,8 @@ impl Render for FilesPanel {
                         .pl(px(entry.depth() as f32 * 12.0))
                         .text_sm()
                         .text_color(fg)
-                        .child(div().w(px(12.)).text_color(muted).child(chevron))
+                        .child(chevron)
+                        .child(Icon::new(kind).xsmall().text_color(muted))
                         .child(item.label.clone());
                     let mut li = ListItem::new(ix).h(px(24.)).px_2().child(row);
                     if !is_folder && let Some(project) = project {
