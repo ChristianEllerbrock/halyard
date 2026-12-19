@@ -144,6 +144,7 @@ pub(crate) struct TaskView {
     result: Option<String>,
     error: Option<String>,
     cost_usd: Option<f64>,
+    tokens: Option<u64>,
 }
 
 impl From<&Task> for TaskView {
@@ -161,6 +162,7 @@ impl From<&Task> for TaskView {
             result: t.result.clone(),
             error: t.error.clone(),
             cost_usd: t.cost_usd,
+            tokens: t.tokens,
         }
     }
 }

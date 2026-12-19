@@ -66,11 +66,12 @@ CREATE TABLE events (
 );
 "#,
     "ALTER TABLE tasks ADD COLUMN merged_commit TEXT;",
+    "ALTER TABLE tasks ADD COLUMN tokens INTEGER;",
 ];
 
 const TASK_COLUMNS: &str = "id, project_id, title, description, agent, mode, state, branch, \
     worktree, session_id, depends_on, result, error, cost_usd, created_at, updated_at, \
-    merged_commit";
+    merged_commit, tokens";
 
 fn conv_err<E>(idx: usize, e: E) -> rusqlite::Error
 where
@@ -148,6 +149,7 @@ fn task_from_row(r: &Row<'_>) -> rusqlite::Result<Task> {
         created_at: parse_ts(14, &created)?,
         updated_at: parse_ts(15, &updated)?,
         merged_commit: r.get(16)?,
+        tokens: r.get::<_, Option<i64>>(17)?.map(|n| n as u64),
     })
 }
 
@@ -262,7 +264,7 @@ impl Store {
     pub fn insert_task(&self, task: &Task) -> StoreResult<()> {
         let sql = format!(
             "INSERT INTO tasks ({TASK_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, \
-             ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
+             ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)"
         );
         let mode = enum_to_string(&task.mode)?;
         let state = enum_to_string(&task.state)?;
@@ -287,6 +289,7 @@ impl Store {
                 ts(&task.created_at),
                 ts(&task.updated_at),
                 task.merged_commit,
+                task.tokens.map(|n| n as i64),
             ],
         )?;
         Ok(())
@@ -301,7 +304,7 @@ impl Store {
             "UPDATE tasks SET project_id = ?2, title = ?3, description = ?4, agent = ?5,
                 mode = ?6, state = ?7, branch = ?8, worktree = ?9, session_id = ?10,
                 depends_on = ?11, result = ?12, error = ?13, cost_usd = ?14,
-                created_at = ?15, updated_at = ?16, merged_commit = ?17
+                created_at = ?15, updated_at = ?16, merged_commit = ?17, tokens = ?18
              WHERE id = ?1",
             params![
                 task.id.to_string(),
@@ -321,6 +324,7 @@ impl Store {
                 ts(&task.created_at),
                 ts(&task.updated_at),
                 task.merged_commit,
+                task.tokens.map(|n| n as i64),
             ],
         )?;
         if n == 0 {

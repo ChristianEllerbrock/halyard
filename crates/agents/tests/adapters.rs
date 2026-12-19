@@ -106,8 +106,16 @@ fn claude_fixture() {
     }
     tool_ids_match(&ev);
     assert_eq!(final_result(&ev), (true, Some("DONE".into())));
-    if let Some(K::Result { cost_usd, .. }) = ev.last() {
+    if let Some(K::Result {
+        cost_usd,
+        input_tokens,
+        output_tokens,
+        ..
+    }) = ev.last()
+    {
         assert!(cost_usd.unwrap() > 0.0);
+        assert_eq!(*input_tokens, Some(4));
+        assert_eq!(*output_tokens, Some(112));
     }
 }
 
@@ -143,6 +151,17 @@ fn grok_fixture() {
     let (ok, text) = final_result(&ev);
     assert!(ok);
     assert!(text.unwrap().ends_with("DONE"));
+    match ev.last() {
+        Some(K::Result {
+            input_tokens,
+            output_tokens,
+            ..
+        }) => {
+            assert_eq!(*input_tokens, Some(12462));
+            assert_eq!(*output_tokens, Some(189));
+        }
+        e => panic!("{e:?}"),
+    }
 }
 
 #[test]
@@ -168,6 +187,17 @@ fn agy_fixture() {
     }
     tool_ids_match(&ev);
     assert_eq!(final_result(&ev), (true, Some("DONE\n".into())));
+    match ev.last() {
+        Some(K::Result {
+            input_tokens,
+            output_tokens,
+            ..
+        }) => {
+            assert_eq!(*input_tokens, Some(11666));
+            assert_eq!(*output_tokens, Some(316));
+        }
+        e => panic!("{e:?}"),
+    }
 }
 
 #[test]

@@ -18,6 +18,7 @@ pub enum TaskAction {
     Complete {
         result: Option<String>,
         cost_usd: Option<f64>,
+        tokens: Option<u64>,
     },
     Fail {
         error: String,
@@ -76,9 +77,14 @@ pub fn apply(
     task.state = next;
     task.updated_at = now;
     match action {
-        TaskAction::Complete { result, cost_usd } => {
+        TaskAction::Complete {
+            result,
+            cost_usd,
+            tokens,
+        } => {
             task.result = result;
             task.cost_usd = cost_usd;
+            task.tokens = tokens;
             task.error = None;
         }
         TaskAction::Fail { error } => task.error = Some(error),

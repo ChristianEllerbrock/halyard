@@ -157,7 +157,14 @@ impl StreamParser for GrokParser {
                     text: str_of(&v, "result"),
                     cost_usd: None,
                     input_tokens: v.pointer("/usage/inputTokens").and_then(Value::as_u64),
-                    output_tokens: v.pointer("/usage/outputTokens").and_then(Value::as_u64),
+                    output_tokens: {
+                        let out = v.pointer("/usage/outputTokens").and_then(Value::as_u64);
+                        let reasoning = v.pointer("/usage/reasoningTokens").and_then(Value::as_u64);
+                        match (out, reasoning) {
+                            (None, None) => None,
+                            (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+                        }
+                    },
                 });
             }
             _ => {}

@@ -136,6 +136,7 @@ impl Runtime {
             result: None,
             error: None,
             cost_usd: None,
+            tokens: None,
             merged_commit: None,
             created_at: now,
             updated_at: now,
@@ -289,7 +290,7 @@ impl Runtime {
 
         let mut parser = adapter.new_parser();
         let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
-        let mut result: Option<(bool, Option<String>, Option<f64>)> = None;
+        let mut result: Option<FinalResult> = None;
         loop {
             tokio::select! {
                 _ = &mut cancel => {
@@ -303,8 +304,12 @@ impl Runtime {
                                 AgentEventKind::SessionStarted { session_id, .. } => {
                                     let _ = self.set_session(id, session_id.clone());
                                 }
-                                AgentEventKind::Result { success, text, cost_usd, .. } => {
-                                    result = Some((*success, text.clone(), *cost_usd));
+                                AgentEventKind::Result { success, text, cost_usd, input_tokens, output_tokens } => {
+                                    let tokens = match (input_tokens, output_tokens) {
+                                        (None, None) => None,
+                                        (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+                                    };
+                                    result = Some((*success, text.clone(), *cost_usd, tokens));
                                 }
                                 _ => {}
                             }
@@ -330,8 +335,8 @@ impl Runtime {
         };
         let tail = stderr_tail.await.unwrap_or_default();
         match (result, status) {
-            (Some((true, text, cost)), _) => RunOutcome::Succeeded { text, cost },
-            (Some((false, text, _)), _) => {
+            (Some((true, text, cost, tokens)), _) => RunOutcome::Succeeded { text, cost, tokens },
+            (Some((false, text, _, _)), _) => {
                 RunOutcome::Failed(text.filter(|t| !t.is_empty()).unwrap_or(tail))
             }
             (None, Ok(s)) => RunOutcome::Failed(format!(
@@ -353,7 +358,7 @@ impl Runtime {
                 // cancel_task already moved the task; nothing else to do.
                 return Ok(());
             }
-            RunOutcome::Succeeded { text, cost } => {
+            RunOutcome::Succeeded { text, cost, tokens } => {
                 // Commit whatever the agent changed so review and merge see a clean branch.
                 if let Some(wt) = &task.worktree {
                     let repo = Repo::open(wt)?;
@@ -363,11 +368,13 @@ impl Runtime {
                     }
                 }
                 let cost = sum_cost(task.cost_usd, cost);
+                let tokens = sum_tokens(task.tokens, tokens);
                 self.transition(
                     &mut task,
                     TaskAction::Complete {
                         result: text,
                         cost_usd: cost,
+                        tokens,
                     },
                 )?;
             }
@@ -556,6 +563,7 @@ enum RunOutcome {
     Succeeded {
         text: Option<String>,
         cost: Option<f64>,
+        tokens: Option<u64>,
     },
     Failed(String),
     Cancelled,
@@ -565,6 +573,16 @@ fn sum_cost(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     match (a, b) {
         (None, None) => None,
         (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
+    }
+}
+
+/// (success, text, cost, tokens) from the final result event.
+type FinalResult = (bool, Option<String>, Option<f64>, Option<u64>);
+
+fn sum_tokens(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (None, None) => None,
+        (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
     }
 }
 
