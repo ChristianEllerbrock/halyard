@@ -12,6 +12,7 @@ These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (ag
 
 ## Visual conventions
 - **Selection highlight:** every selected or active row uses `format::selection_bg(theme)`, the theme's primary color at 25 % opacity. That covers sidebar entries (Board, Graph), tasks, files in the Files tree, Git navigator rows, the selected Graph row and files in the commit details. Do not use `theme.list_active`/`list_hover` or `theme.muted` for selection: they are too faint on the dark panels. A selected row shows no hover effect, so the hover color cannot hide the selection.
+- **One highlight per sidebar, tied to the middle:** a sidebar or list row that opens a center tab is highlighted only while that tab is the one displayed (`AppModel::shows(&target)` / `center_view()`). Each center panel reports what it shows from its `set_active` and `on_removed` via `AppModel::report_view`. So with the Graph displayed, only "Graph" and the Git row that selected the Graph row are highlighted; a task lights up only while its thread is shown, a file only while it or its diff is shown. Rows inside the displayed view itself (the Graph's selected row) keep their own selection.
 
 ## Board
 - Lanes are **derived** from task state rather than stored separately (as orchestrator.inc does):

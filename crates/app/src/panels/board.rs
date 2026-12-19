@@ -2,7 +2,7 @@
 // Not wired into the workspace yet.
 
 use crate::format::fmt_tokens;
-use crate::state::{AppModel, CenterView, Lane, ModelEvent};
+use crate::state::{AppModel, CenterView, Lane, ModelEvent, OpenTarget};
 use chrono::Utc;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
@@ -119,8 +119,7 @@ impl gpui_kit::base::dock::Panel for BoardPanel {
     }
 
     fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
-        self.model
-            .update(cx, |m, cx| m.set_center_view(CenterView::Board, active, cx));
+        AppModel::report_view(CenterView::Target(OpenTarget::Board), active, cx);
     }
 }
 

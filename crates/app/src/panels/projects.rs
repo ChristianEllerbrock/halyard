@@ -128,11 +128,10 @@ impl ProjectsPanel {
         icon: IconName,
         label: &'static str,
         target: OpenTarget,
-        view: CenterView,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
-        let active = self.model.read(cx).center_view() == Some(view);
+        let active = self.model.read(cx).shows(&target);
         div()
             .id(id)
             .flex()
@@ -159,7 +158,11 @@ impl ProjectsPanel {
         let model = self.model.clone();
         let m = model.read(cx);
         let selected_project = m.selected_project();
-        let selected_task = m.selected_task();
+        // A task is highlighted while its thread is the displayed tab.
+        let shown_thread = match m.center_view() {
+            Some(CenterView::Thread(t)) => Some(*t),
+            _ => None,
+        };
         let projects: Vec<(ProjectId, String)> = m
             .projects()
             .iter()
@@ -270,7 +273,6 @@ impl ProjectsPanel {
                 IconName::SquareKanban,
                 "Board",
                 OpenTarget::Board,
-                CenterView::Board,
                 cx,
             ))
             .when_some(selected_project, |d, project| {
@@ -279,7 +281,6 @@ impl ProjectsPanel {
                     IconName::GitGraph,
                     "Graph",
                     OpenTarget::History { project },
-                    CenterView::Graph(project),
                     cx,
                 ))
             });
@@ -310,7 +311,7 @@ impl ProjectsPanel {
         }
         for t in tasks {
             let tid = t.id;
-            let sel = selected_task == Some(tid);
+            let sel = shown_thread == Some(tid);
             list = list.child(
                 div()
                     .id(SharedString::from(format!("task-{tid}")))

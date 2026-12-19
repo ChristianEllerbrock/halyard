@@ -181,7 +181,7 @@ impl Workspace {
                     return;
                 };
                 let path = path.clone();
-                let panel = cx.new(|cx| CodePanel::new(root, path, window, cx));
+                let panel = cx.new(|cx| CodePanel::new(*p, root, path, window, cx));
                 self.add_center(panel, project, window, cx)
             }
             OpenTarget::Settings => {

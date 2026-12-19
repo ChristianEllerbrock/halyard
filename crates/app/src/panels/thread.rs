@@ -1,7 +1,7 @@
 //! Thread panel: one task's agent conversation, with a follow-up input.
 #![allow(dead_code)] // until the shell opens thread panels
 
-use crate::state::{AppModel, ModelEvent};
+use crate::state::{AppModel, CenterView, ModelEvent};
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Disableable as _;
@@ -251,6 +251,14 @@ fn state_dot(s: TaskState) -> &'static str {
 impl gpui_kit::base::dock::Panel for ThreadPanel {
     fn panel_name(&self) -> &'static str {
         "thread"
+    }
+
+    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        AppModel::report_view(CenterView::Thread(self.task), active, cx);
+    }
+
+    fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        AppModel::report_view(CenterView::Thread(self.task), false, cx);
     }
 }
 

@@ -118,6 +118,7 @@ impl FilesPanel {
                 }
             }
             ModelEvent::TaskChanged(_) => this.reload(cx),
+            ModelEvent::CenterViewChanged => cx.notify(),
             _ => {}
         })
         .detach();
@@ -378,7 +379,7 @@ impl Render for FilesPanel {
                             .update(cx, |m, cx| m.open(OpenTarget::File { project, path }, cx));
                     }
                 })
-                .child(tree(&self.tree, move |ix, entry, selected, _, _| {
+                .child(tree(&self.tree, move |ix, entry, _, _, cx| {
                     let item = entry.item();
                     let is_folder = entry.is_folder();
                     let chevron = if !is_folder {
@@ -446,12 +447,27 @@ impl Render for FilesPanel {
                                     .bg(dirty_color),
                             )
                         });
-                    // The highlight sits on the row, which fills the item: ListItem paints
-                    // its own (faint) selection color over any background given to it.
+                    // Highlighted while this file is the displayed center tab. The row fills
+                    // the item and always has a background, which hides ListItem's own
+                    // (faint) selection and hover colors; the row brings its own hover.
+                    let shown = !is_folder
+                        && project.is_some_and(|project| {
+                            model.read(cx).shows(&OpenTarget::File {
+                                project,
+                                path: id.clone(),
+                            })
+                        });
+                    let hover_bg = theme.list_hover;
                     let row = row
+                        .id(("file-row", ix))
                         .h(px(24.))
                         .pr_2()
-                        .when(selected, |d| d.bg(selection_bg(&theme)));
+                        .bg(if shown {
+                            selection_bg(&theme)
+                        } else {
+                            theme.sidebar
+                        })
+                        .when(!shown, |d| d.hover(move |s| s.bg(hover_bg)));
                     let mut li = ListItem::new(ix).h(px(24.)).px_0().py_0().child(row);
                     if !is_folder && let Some(project) = project {
                         li = li.on_click(move |_, _, cx| {

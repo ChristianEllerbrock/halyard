@@ -43,11 +43,14 @@ pub enum ModelEvent {
     CenterViewChanged,
 }
 
-/// A center view the sidebar links to, while it is the displayed tab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the displayed center tab shows. Sidebars highlight only the row whose view this
+/// is, so one highlight per sidebar matches what the user sees in the middle.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CenterView {
-    Board,
-    Graph(ProjectId),
+    /// A task's thread.
+    Thread(TaskId),
+    /// Board, Graph, a file, a diff or Settings.
+    Target(OpenTarget),
 }
 
 /// A row of the History view: the uncommitted changes, or a commit.
@@ -232,6 +235,11 @@ impl AppModel {
         cx.global::<GlobalModel>().0.clone()
     }
 
+    /// For a center panel's `set_active` / `on_removed`: report what it shows.
+    pub fn report_view(view: CenterView, shown: bool, cx: &mut App) {
+        Self::global(cx).update(cx, |m, cx| m.set_center_view(view, shown, cx));
+    }
+
     fn apply_bus_event(&mut self, ev: BusEvent, cx: &mut Context<Self>) {
         match ev {
             BusEvent::ProjectChanged(p) => {
@@ -352,16 +360,21 @@ impl AppModel {
         }
     }
 
-    pub fn center_view(&self) -> Option<CenterView> {
-        self.center_view
+    pub fn center_view(&self) -> Option<&CenterView> {
+        self.center_view.as_ref()
     }
 
-    /// A Board or Graph tab reports that it is (`shown`) or stopped being the displayed tab.
+    /// Whether the displayed center tab shows `target`.
+    pub fn shows(&self, target: &OpenTarget) -> bool {
+        matches!(&self.center_view, Some(CenterView::Target(t)) if t == target)
+    }
+
+    /// A center tab reports that it is (`shown`) or stopped being the displayed tab.
     /// Stopping clears only that view, so the order of the two reports does not matter.
     pub fn set_center_view(&mut self, view: CenterView, shown: bool, cx: &mut Context<Self>) {
         let next = if shown {
             Some(view)
-        } else if self.center_view == Some(view) {
+        } else if self.center_view.as_ref() == Some(&view) {
             None
         } else {
             return;

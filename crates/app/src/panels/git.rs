@@ -154,6 +154,8 @@ impl GitPanel {
             {
                 this.refresh(cx);
                 cx.notify();
+            } else if matches!(ev, ModelEvent::CenterViewChanged) {
+                cx.notify();
             }
         })
         .detach();
@@ -229,10 +231,16 @@ impl GitPanel {
         .detach();
     }
 
-    /// The Graph row selected in this panel's project, if any.
+    /// The Graph row selected in this panel's project, while that Graph is the displayed
+    /// tab (rows that point into the Graph are highlighted only then).
     fn selected_rev(&self, cx: &App) -> Option<HistoryRev> {
-        let sel = self.model.read(cx).selected_commit()?;
-        (Some(sel.project) == self.project).then(|| sel.rev.clone())
+        let project = self.project?;
+        let m = self.model.read(cx);
+        if !m.shows(&OpenTarget::History { project }) {
+            return None;
+        }
+        let sel = m.selected_commit()?;
+        (sel.project == project).then(|| sel.rev.clone())
     }
 
     /// Open the History tab and select a row in it.
@@ -405,7 +413,6 @@ impl Render for GitPanel {
             Some(Ok(snap)) => {
                 let n = snap.changes;
                 let wip_active = self.selected_rev(cx) == Some(HistoryRev::Wip);
-                let selected_task = self.model.read(cx).selected_task();
                 let branch_rows = self.ref_rows("git-branch", &snap.refs.branches, cx);
                 let remote_entries: Vec<(RefEntry, bool)> = snap
                     .refs
@@ -507,7 +514,11 @@ impl Render for GitPanel {
                         _ => theme.red,
                     };
                     let review = t.state == TaskState::Review;
-                    let task_active = selected_task == Some(id);
+                    // Highlighted while its diff (what a click opens) is the displayed tab.
+                    let task_active = self
+                        .model
+                        .read(cx)
+                        .shows(&OpenTarget::TaskDiff { task: id });
                     let model = self.model.clone();
                     let mut row = div()
                         .id(("git-task", i))

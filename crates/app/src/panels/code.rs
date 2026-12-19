@@ -1,6 +1,6 @@
 //! Center tab: one project file, read-only, with line numbers and syntax highlighting.
 
-use crate::state::AppModel;
+use crate::state::{AppModel, CenterView, OpenTarget};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
@@ -12,6 +12,7 @@ use gpui_kit::gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Task, Window, div, px,
 };
+use orch_core::model::ProjectId;
 use std::path::PathBuf;
 
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
@@ -19,6 +20,7 @@ const MAX_BYTES: u64 = 2 * 1024 * 1024;
 pub struct CodePanel {
     #[allow(dead_code)]
     model: Entity<AppModel>,
+    project: ProjectId,
     root: PathBuf,
     /// Relative to `root`, with `/` separators.
     path: String,
@@ -84,8 +86,21 @@ pub fn language_for_path(path: &str) -> &'static str {
 }
 
 impl CodePanel {
+    fn view(&self) -> CenterView {
+        CenterView::Target(OpenTarget::File {
+            project: self.project,
+            path: self.path.clone(),
+        })
+    }
+
     /// Show `root/path`. The file is read in the background.
-    pub fn new(root: PathBuf, path: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        project: ProjectId,
+        root: PathBuf,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let lang = language_for_path(&path);
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
@@ -95,6 +110,7 @@ impl CodePanel {
         });
         let mut this = Self {
             model: AppModel::global(cx),
+            project,
             root,
             path,
             editor,
@@ -131,6 +147,14 @@ impl CodePanel {
 impl gpui_kit::base::dock::Panel for CodePanel {
     fn panel_name(&self) -> &'static str {
         "code"
+    }
+
+    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        AppModel::report_view(self.view(), active, cx);
+    }
+
+    fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        AppModel::report_view(self.view(), false, cx);
     }
 }
 

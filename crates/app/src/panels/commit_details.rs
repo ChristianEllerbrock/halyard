@@ -48,8 +48,6 @@ pub struct CommitDetailsView {
     data: Option<Result<Data, String>>,
     generation: u64,
     mode: ListMode,
-    /// Path of the last clicked file.
-    clicked: Option<String>,
     /// A stage/unstage/commit operation is running.
     busy: bool,
     op_error: Option<String>,
@@ -68,6 +66,8 @@ impl CommitDetailsView {
         cx.subscribe(&model, |this, _, ev: &ModelEvent, cx| {
             if matches!(ev, ModelEvent::SelectionChanged) {
                 this.sync(cx);
+            } else if matches!(ev, ModelEvent::CenterViewChanged) {
+                cx.notify();
             }
         })
         .detach();
@@ -96,7 +96,6 @@ impl CommitDetailsView {
             data: None,
             generation: 0,
             mode: ListMode::Path,
-            clicked: None,
             busy: false,
             op_error: None,
             summary: None,
@@ -118,7 +117,6 @@ impl CommitDetailsView {
         }
         self.shown = sel;
         self.data = None;
-        self.clicked = None;
         self.op_error = None;
         self.generation += 1;
         self._load = None;
@@ -328,7 +326,6 @@ impl CommitDetailsView {
                 .text_color(theme.muted_foreground)
                 .child("bin".to_string()),
         };
-        let selected = self.clicked.as_deref() == Some(f.path.as_str());
         let target = match (&self.shown, commit) {
             (Some(sel), Some(c)) => Some(OpenTarget::CommitDiff {
                 project: sel.project,
@@ -343,7 +340,10 @@ impl CommitDetailsView {
             }),
             _ => None,
         };
-        let path = f.path.clone();
+        // Highlighted while its diff is the displayed tab.
+        let selected = target
+            .as_ref()
+            .is_some_and(|t| self.model.read(cx).shows(t));
         let hover_bg = theme.list_active.opacity(0.5);
         let busy = self.busy;
         let (row_id, btn_id) = match kind {
@@ -419,7 +419,6 @@ impl CommitDetailsView {
             .child(div().flex_none().text_xs().child(counts))
             .children(action)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.clicked = Some(path.clone());
                 if let Some(t) = target.clone() {
                     this.model.update(cx, |m, cx| m.preview(t, cx));
                 }

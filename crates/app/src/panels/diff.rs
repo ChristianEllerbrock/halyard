@@ -1,6 +1,6 @@
 //! Center tab: a diff (working changes, a commit, or a task) in the kit's virtualized diff view.
 
-use crate::state::{AppModel, ModelEvent, OpenTarget};
+use crate::state::{AppModel, CenterView, ModelEvent, OpenTarget};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
@@ -19,6 +19,8 @@ use std::time::Duration;
 pub struct DiffPanel {
     model: Entity<AppModel>,
     target: OpenTarget,
+    /// Whether this is the displayed tab (it reports its target as the center view).
+    active: bool,
     state: Entity<DiffState>,
     /// `None` until the first load finishes.
     loaded: Option<Result<Summary, String>>,
@@ -97,6 +99,7 @@ impl DiffPanel {
         let mut this = Self {
             model,
             target,
+            active: false,
             state: cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx)),
             loaded: None,
             relayout: false,
@@ -127,6 +130,10 @@ impl DiffPanel {
     pub fn set_target(&mut self, target: OpenTarget, cx: &mut Context<Self>) {
         if self.target == target {
             return;
+        }
+        if self.active {
+            AppModel::report_view(CenterView::Target(self.target.clone()), false, cx);
+            AppModel::report_view(CenterView::Target(target.clone()), true, cx);
         }
         self._poll = matches!(target, OpenTarget::WorkingDiff { .. }).then(|| Self::poll(cx));
         self.target = target;
@@ -236,6 +243,16 @@ impl DiffPanel {
 impl gpui_kit::base::dock::Panel for DiffPanel {
     fn panel_name(&self) -> &'static str {
         "diff"
+    }
+
+    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.active = active;
+        AppModel::report_view(CenterView::Target(self.target.clone()), active, cx);
+    }
+
+    fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.active = false;
+        AppModel::report_view(CenterView::Target(self.target.clone()), false, cx);
     }
 }
 

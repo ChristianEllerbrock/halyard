@@ -1,7 +1,7 @@
 //! Center tab: configured agents (can they be the orchestrator? connect/disconnect them).
 //! The orchestrator agent is chosen on the toolbar's Start orchestrator button.
 
-use crate::state::{AppModel, ModelEvent};
+use crate::state::{AppModel, CenterView, ModelEvent, OpenTarget};
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Disableable as _;
@@ -223,6 +223,14 @@ fn section_title(text: String, color: Hsla) -> Div {
 impl gpui_kit::base::dock::Panel for SettingsPanel {
     fn panel_name(&self) -> &'static str {
         "settings"
+    }
+
+    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        AppModel::report_view(CenterView::Target(OpenTarget::Settings), active, cx);
+    }
+
+    fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        AppModel::report_view(CenterView::Target(OpenTarget::Settings), false, cx);
     }
 }
 
