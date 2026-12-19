@@ -381,7 +381,7 @@ impl Repo {
 
 impl Repo {
     /// Add `pattern` to the repository's `info/exclude` (shared by all worktrees) if absent.
-    /// Used to keep `.orchestrator/` out of `git status` without touching `.gitignore`.
+    /// Used to keep `.halyard/` out of `git status` without touching `.gitignore`.
     pub fn ensure_excluded(&self, pattern: &str) -> Result<()> {
         let rel = git(&self.root, &["rev-parse", "--git-path", "info/exclude"])?;
         let path = self.root.join(rel.trim());

@@ -6,13 +6,13 @@ use std::process::ExitCode;
 
 const USAGE: &str = "\
 Usage:
-  orchestrator                     open the GUI
-  orchestrator <repo-path>         open the GUI with that repository added and selected
-  orchestrator --version           print the version
-  orchestrator --help              print this help
-  orchestrator run <repo-path> <goal...> [--orchestrator <agent-name>] [--auto-merge]
-                                   run an orchestration headless from the terminal
-  orchestrator mcp-stdio           MCP stdio bridge to the app (used by orchestrator CLIs)";
+  halyard                     open the GUI
+  halyard <repo-path>         open the GUI with that repository added and selected
+  halyard --version           print the version
+  halyard --help              print this help
+  halyard run <repo-path> <goal...> [--orchestrator <agent-name>] [--auto-merge]
+                              run an orchestration headless from the terminal
+  halyard mcp-stdio           MCP stdio bridge to the app (used by orchestrator CLIs)";
 
 fn main() -> ExitCode {
     // Agents we start (also inside terminal panes, which inherit our environment) must not
@@ -31,7 +31,7 @@ fn main() -> ExitCode {
     };
     match command {
         Command::Version => {
-            println!("orchestrator {}", env!("CARGO_PKG_VERSION"));
+            println!("halyard {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Command::Help => {

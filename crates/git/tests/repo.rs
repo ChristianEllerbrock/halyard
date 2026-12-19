@@ -75,13 +75,16 @@ fn open_non_repo_fails() {
 #[test]
 fn worktree_lifecycle_commit_diff_merge() {
     let (_t, repo) = temp_repo();
-    let wt = repo.root().join(".orchestrator/worktrees/t1");
-    repo.create_worktree("orch/t1", &wt, "main").unwrap();
+    let wt = repo.root().join(".halyard/worktrees/t1");
+    repo.create_worktree("halyard/t1", &wt, "main").unwrap();
     assert!(wt.join("a.txt").exists());
 
     let wts = repo.list_worktrees().unwrap();
     assert_eq!(wts.len(), 2);
-    assert!(wts.iter().any(|w| w.branch.as_deref() == Some("orch/t1")));
+    assert!(
+        wts.iter()
+            .any(|w| w.branch.as_deref() == Some("halyard/t1"))
+    );
     assert!(wts.iter().any(|w| w.branch.as_deref() == Some("main")));
 
     // nothing to commit yet
@@ -97,14 +100,14 @@ fn worktree_lifecycle_commit_diff_merge() {
     assert_eq!(sha.len(), 40);
     assert!(repo.status(&wt).unwrap().is_empty());
 
-    let diff = repo.diff("main", "orch/t1").unwrap();
+    let diff = repo.diff("main", "halyard/t1").unwrap();
     assert!(diff.contains("+two"));
-    let mut stat = repo.diff_stat("main", "orch/t1").unwrap();
+    let mut stat = repo.diff_stat("main", "halyard/t1").unwrap();
     stat.sort_by(|a, b| a.path.cmp(&b.path));
     assert_eq!(stat.len(), 2);
     assert_eq!((stat[0].added, stat[0].removed), (Some(1), Some(0)));
 
-    match repo.merge("orch/t1", "merge t1").unwrap() {
+    match repo.merge("halyard/t1", "merge t1").unwrap() {
         MergeOutcome::Merged { commit } => assert_eq!(commit, repo.head_commit().unwrap()),
         other => panic!("{other:?}"),
     }
@@ -113,29 +116,29 @@ fn worktree_lifecycle_commit_diff_merge() {
         "one\ntwo\n"
     );
     assert_eq!(
-        repo.merge("orch/t1", "again").unwrap(),
+        repo.merge("halyard/t1", "again").unwrap(),
         MergeOutcome::UpToDate
     );
 
     repo.remove_worktree(&wt, false).unwrap();
     assert!(!wt.exists());
     assert_eq!(repo.list_worktrees().unwrap().len(), 1);
-    repo.delete_branch("orch/t1", false).unwrap();
+    repo.delete_branch("halyard/t1", false).unwrap();
 }
 
 #[test]
 fn merge_conflict_is_reported_and_aborted() {
     let (_t, repo) = temp_repo();
-    let wt = repo.root().join(".orchestrator/worktrees/c");
-    repo.create_worktree("orch/c", &wt, "main").unwrap();
+    let wt = repo.root().join(".halyard/worktrees/c");
+    repo.create_worktree("halyard/c", &wt, "main").unwrap();
     fs::write(wt.join("a.txt"), "branch\n").unwrap();
     repo.commit_all(&wt, "branch change").unwrap();
     fs::write(repo.root().join("a.txt"), "main\n").unwrap();
-    // .orchestrator is untracked in the root; ignore it so commit_all stays focused
-    fs::write(repo.root().join(".gitignore"), ".orchestrator/\n").unwrap();
+    // .halyard is untracked in the root; ignore it so commit_all stays focused
+    fs::write(repo.root().join(".gitignore"), ".halyard/\n").unwrap();
     repo.commit_all(repo.root(), "main change").unwrap();
 
-    let out = repo.merge("orch/c", "m").unwrap();
+    let out = repo.merge("halyard/c", "m").unwrap();
     assert_eq!(
         out,
         MergeOutcome::Conflict {
@@ -160,10 +163,10 @@ fn status_handles_renames_and_binary_numstat() {
     assert_eq!(st[0].index, 'R');
 
     let wt = repo.root().join("wt-bin");
-    repo.create_worktree("orch/bin", &wt, "main").unwrap();
+    repo.create_worktree("halyard/bin", &wt, "main").unwrap();
     fs::write(wt.join("x.bin"), [0u8, 1, 2, 0, 255]).unwrap();
     repo.commit_all(&wt, "bin").unwrap();
-    let stat = repo.diff_stat("main", "orch/bin").unwrap();
+    let stat = repo.diff_stat("main", "halyard/bin").unwrap();
     assert_eq!(stat[0].added, None);
     assert_eq!(stat[0].removed, None);
 }
@@ -180,14 +183,14 @@ fn command_errors_carry_stderr() {
 #[test]
 fn ensure_excluded_is_idempotent_and_hides_files() {
     let (_t, repo) = temp_repo();
-    fs::create_dir_all(repo.root().join(".orchestrator/x")).unwrap();
-    fs::write(repo.root().join(".orchestrator/x/f"), "1").unwrap();
+    fs::create_dir_all(repo.root().join(".halyard/x")).unwrap();
+    fs::write(repo.root().join(".halyard/x/f"), "1").unwrap();
     assert!(!repo.status(repo.root()).unwrap().is_empty());
-    repo.ensure_excluded(".orchestrator/").unwrap();
-    repo.ensure_excluded(".orchestrator/").unwrap();
+    repo.ensure_excluded(".halyard/").unwrap();
+    repo.ensure_excluded(".halyard/").unwrap();
     assert!(repo.status(repo.root()).unwrap().is_empty());
     let ex = fs::read_to_string(repo.root().join(".git/info/exclude")).unwrap();
-    assert_eq!(ex.lines().filter(|l| *l == ".orchestrator/").count(), 1);
+    assert_eq!(ex.lines().filter(|l| *l == ".halyard/").count(), 1);
 }
 
 #[test]

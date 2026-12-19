@@ -70,7 +70,7 @@ pub fn kind_binary(kind: AgentKind) -> &'static str {
     }
 }
 
-/// `~/.config/orchestrator/agents.toml` (XDG_CONFIG_HOME respected).
+/// `~/.config/halyard/agents.toml` (XDG_CONFIG_HOME respected).
 pub fn default_config_path() -> PathBuf {
     let base = match std::env::var_os("XDG_CONFIG_HOME") {
         Some(v) if !v.is_empty() => PathBuf::from(v),
@@ -81,7 +81,7 @@ pub fn default_config_path() -> PathBuf {
             home.join(".config")
         }
     };
-    base.join("orchestrator").join("agents.toml")
+    base.join("halyard").join("agents.toml")
 }
 
 /// Built-in agents used when no config file exists: claude, grok and agy, headless, auto_approve.

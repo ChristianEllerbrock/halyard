@@ -12,7 +12,7 @@ use orch_core::store::Store;
 use orch_core::task_engine::{self, TaskAction};
 use orch_git::{MergeOutcome, Repo};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -21,7 +21,7 @@ use tokio::process::Command;
 use tokio::sync::oneshot;
 
 /// Folder inside each project repo holding task worktrees. Kept out of git via info/exclude.
-pub const WORK_DIR: &str = ".orchestrator";
+pub const WORK_DIR: &str = ".halyard";
 const STDERR_TAIL_LINES: usize = 20;
 
 /// Parameters for a new task.
@@ -206,7 +206,7 @@ impl Runtime {
         let repo = Repo::open(&project.root)?;
 
         if task.worktree.is_none() {
-            let branch = format!("orch/{}", task.id.short());
+            let branch = format!("halyard/{}", task.id.short());
             let path = project
                 .root
                 .join(WORK_DIR)
@@ -362,7 +362,7 @@ impl Runtime {
                 // Commit whatever the agent changed so review and merge see a clean branch.
                 if let Some(wt) = &task.worktree {
                     let repo = Repo::open(wt)?;
-                    let msg = format!("{} [orchestrator task {}]", task.title, task.id.short());
+                    let msg = format!("{} [halyard task {}]", task.title, task.id.short());
                     if let Err(e) = repo.commit_all(wt, &msg) {
                         tracing::warn!(task = %id, "auto-commit failed: {e}");
                     }
@@ -450,10 +450,10 @@ impl Runtime {
         if let Some(wt) = &task.worktree {
             repo.commit_all(
                 wt,
-                &format!("{} [orchestrator task {}]", task.title, task.id.short()),
+                &format!("{} [halyard task {}]", task.title, task.id.short()),
             )?;
         }
-        let outcome = repo.merge(&branch, &format!("Merge orchestrator task: {}", task.title))?;
+        let outcome = repo.merge(&branch, &format!("Merge Halyard task: {}", task.title))?;
         if matches!(outcome, MergeOutcome::Conflict { .. }) {
             return Ok(outcome);
         }
@@ -586,9 +586,9 @@ fn sum_tokens(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
-/// Default location of the app database: `<data dir>/orchestrator/orchestrator.db`.
-pub fn default_db_path() -> PathBuf {
-    let base = std::env::var_os("XDG_DATA_HOME")
+/// The per-user data directory of the app (`<data dir>`).
+fn data_base_dir() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -600,6 +600,69 @@ pub fn default_db_path() -> PathBuf {
             } else {
                 home.join(".local/share")
             }
-        });
-    base.join("orchestrator").join("orchestrator.db")
+        })
+}
+
+/// Default location of the app database: `<data dir>/halyard/halyard.db`.
+pub fn default_db_path() -> PathBuf {
+    data_base_dir().join("halyard").join("halyard.db")
+}
+
+/// One-time migration from the app's old name: copies the database (and its WAL files) from
+/// `<data dir>/orchestrator/orchestrator.db` to the new location. Never moves or deletes.
+/// Returns true if anything was copied.
+pub fn migrate_legacy_data() -> std::io::Result<bool> {
+    migrate_legacy_data_in(&data_base_dir())
+}
+
+fn migrate_legacy_data_in(data_dir: &Path) -> std::io::Result<bool> {
+    let old = data_dir.join("orchestrator");
+    let new = data_dir.join("halyard");
+    if new.join("halyard.db").exists() || !old.join("orchestrator.db").exists() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(&new)?;
+    for suffix in ["", "-wal", "-shm"] {
+        let from = old.join(format!("orchestrator.db{suffix}"));
+        if from.exists() {
+            std::fs::copy(&from, new.join(format!("halyard.db{suffix}")))?;
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod migrate_tests {
+    use super::*;
+
+    #[test]
+    fn copies_legacy_db_only_when_new_is_missing() {
+        let root =
+            std::env::temp_dir().join(format!("halyard-migrate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let root = root.as_path();
+        assert!(!migrate_legacy_data_in(root).unwrap());
+
+        let old = root.join("orchestrator");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("orchestrator.db"), "db").unwrap();
+        std::fs::write(old.join("orchestrator.db-wal"), "wal").unwrap();
+        assert!(migrate_legacy_data_in(root).unwrap());
+        let new = root.join("halyard");
+        assert_eq!(
+            std::fs::read_to_string(new.join("halyard.db")).unwrap(),
+            "db"
+        );
+        assert_eq!(
+            std::fs::read_to_string(new.join("halyard.db-wal")).unwrap(),
+            "wal"
+        );
+        assert!(!new.join("halyard.db-shm").exists());
+        assert!(old.join("orchestrator.db").exists());
+        assert!(old.join("orchestrator.db-wal").exists());
+
+        // The new db now exists: nothing more to do.
+        assert!(!migrate_legacy_data_in(root).unwrap());
+        std::fs::remove_dir_all(root).ok();
+    }
 }

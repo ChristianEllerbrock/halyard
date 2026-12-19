@@ -606,11 +606,11 @@ mod tests {
 
     #[test]
     fn filters_open_branches() {
-        let a = task(TaskState::Review, Some("orch/a"), None);
+        let a = task(TaskState::Review, Some("halyard/a"), None);
         let b = task(TaskState::Review, None, None);
-        let c = task(TaskState::Review, Some("orch/c"), Some("abc"));
-        let d = task(TaskState::Running, Some("orch/d"), None);
-        let e = task(TaskState::Failed, Some("orch/e"), None);
+        let c = task(TaskState::Review, Some("halyard/c"), Some("abc"));
+        let d = task(TaskState::Running, Some("halyard/d"), None);
+        let e = task(TaskState::Failed, Some("halyard/e"), None);
         let all = [&a, &b, &c, &d, &e];
         let got = open_branches(&all);
         let ids: Vec<_> = got.iter().map(|t| t.id).collect();

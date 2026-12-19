@@ -14,7 +14,7 @@ use orch_core::store::Store;
 use orch_mcp::launcher::{orchestrator_request, orchestrator_spec, write_claude_mcp_config};
 use orch_mcp::{McpServer, MergeApprover};
 use orch_pty::SpawnOptions;
-use orch_runtime::{Runtime, default_db_path};
+use orch_runtime::{Runtime, default_db_path, migrate_legacy_data};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -112,6 +112,9 @@ impl AppModel {
             .build()?;
         let agents = orch_agents::config::load(&orch_agents::config::default_config_path())
             .context("loading agents.toml")?;
+        if let Err(e) = migrate_legacy_data() {
+            eprintln!("halyard: could not copy data from the old location: {e}");
+        }
         let store = Arc::new(Store::open(&default_db_path()).context("opening database")?);
         let rt = Runtime::new(store.clone(), EventBus::default(), agents);
 

@@ -190,8 +190,8 @@ async fn rejects_missing_or_wrong_token() {
 fn claude_config_shape() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (_r, _p, server) = rt.block_on(start());
-    let cfg = server.claude_config_json("orchestrator");
-    let s = &cfg["mcpServers"]["orchestrator"];
+    let cfg = server.claude_config_json("halyard");
+    let s = &cfg["mcpServers"]["halyard"];
     assert_eq!(s["type"], "http");
     assert_eq!(s["url"], server.url());
     assert_eq!(

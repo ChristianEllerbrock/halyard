@@ -128,7 +128,7 @@ async fn task_runs_commits_and_merges() {
     assert_eq!(t.session_id.as_deref(), Some("sess-writer"));
     assert_eq!(t.result.as_deref(), Some("finished"));
     assert_eq!(t.cost_usd, Some(0.5));
-    assert!(t.branch.as_deref().unwrap().starts_with("orch/"));
+    assert!(t.branch.as_deref().unwrap().starts_with("halyard/"));
 
     // events: user prompt, session, text, result
     let kinds: Vec<_> = rt
@@ -150,7 +150,7 @@ async fn task_runs_commits_and_merges() {
     let repo = Repo::open(&p.root).unwrap();
     assert!(
         repo.status(&p.root).unwrap().is_empty(),
-        ".orchestrator must be excluded"
+        ".halyard must be excluded"
     );
 
     let wt = t.worktree.clone().unwrap();

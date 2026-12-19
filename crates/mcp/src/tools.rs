@@ -562,7 +562,7 @@ fn tail_chars(s: &str, max: usize) -> String {
 }
 
 #[tool_handler(
-    name = "orchestrator",
+    name = "halyard",
     instructions = "Tools to delegate coding work to worker AI agents and track it. Plan the work, \
         create tasks with complete instructions, wait_for_tasks, review results and diffs, send \
         follow-ups, and merge finished tasks (merges need the user's approval)."
