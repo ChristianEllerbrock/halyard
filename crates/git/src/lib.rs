@@ -47,6 +47,16 @@ pub enum MergeOutcome {
     Conflict { files: Vec<String> },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commit {
+    pub id: String,
+    pub short: String,
+    pub author: String,
+    /// ISO 8601 as git prints it.
+    pub date: String,
+    pub subject: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Repo {
     root: PathBuf,
@@ -61,6 +71,24 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
         .env("LC_ALL", "C")
         .output()?;
     if !out.status.success() {
+        return Err(GitError::Command {
+            args: args.join(" "),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Like [`git`], but exit status 1 also counts as success (`git diff --no-index` with differences).
+fn git_allow_1(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .output()?;
+    if !matches!(out.status.code(), Some(0 | 1)) {
         return Err(GitError::Command {
             args: args.join(" "),
             stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -208,6 +236,81 @@ impl Repo {
     pub fn diff(&self, base: &str, branch: &str) -> Result<String> {
         let range = format!("{base}...{branch}");
         git(&self.root, &["diff", &range])
+    }
+
+    /// Up to `max` commits reachable from `rev`, newest first. No commits yet gives an empty list.
+    pub fn log(&self, rev: &str, max: usize) -> Result<Vec<Commit>> {
+        if git(&self.root, &["rev-parse", "--verify", "--quiet", rev]).is_err() {
+            return Ok(Vec::new());
+        }
+        let n = max.to_string();
+        let out = git(
+            &self.root,
+            &[
+                "log",
+                "-n",
+                &n,
+                "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1e",
+                rev,
+            ],
+        )?;
+        let mut res = Vec::new();
+        for rec in out.split('\x1e') {
+            let rec = rec.trim_matches(['\n', '\r']);
+            if rec.is_empty() {
+                continue;
+            }
+            let f: Vec<&str> = rec.split('\x1f').collect();
+            let [id, short, author, date, subject] = f[..] else {
+                return Err(GitError::Parse(rec.to_string()));
+            };
+            res.push(Commit {
+                id: id.into(),
+                short: short.into(),
+                author: author.into(),
+                date: date.into(),
+                subject: subject.into(),
+            });
+        }
+        Ok(res)
+    }
+
+    /// The patch a commit introduces (works for a root commit).
+    pub fn show(&self, commit: &str) -> Result<String> {
+        git(
+            &self.root,
+            &["show", "--format=", "--patch", "--no-color", commit],
+        )
+    }
+
+    /// Everything not yet committed: staged and unstaged changes against HEAD plus untracked
+    /// (not ignored) files as new-file patches. `path` restricts it to one file.
+    pub fn diff_working(&self, path: Option<&str>) -> Result<String> {
+        let has_head = git(&self.root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
+        let mut out = String::new();
+        if has_head {
+            let mut args = vec!["diff", "HEAD", "--no-color"];
+            if let Some(p) = path {
+                args.extend(["--", p]);
+            }
+            out.push_str(&git(&self.root, &args)?);
+        }
+        let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z"];
+        if let Some(p) = path {
+            args.extend(["--", p]);
+        }
+        let untracked = git(&self.root, &args)?;
+        for file in untracked.split('\0').filter(|f| !f.is_empty()) {
+            let patch = git_allow_1(
+                &self.root,
+                &["diff", "--no-index", "--no-color", "--", "/dev/null", file],
+            )?;
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&patch);
+        }
+        Ok(out)
     }
 
     pub fn diff_stat(&self, base: &str, branch: &str) -> Result<Vec<DiffStat>> {
