@@ -103,6 +103,10 @@ pub struct HistoryPanel {
 }
 
 impl HistoryPanel {
+    pub fn project(&self) -> ProjectId {
+        self.project
+    }
+
     pub fn new(project: ProjectId, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = AppModel::global(cx);
         cx.subscribe(&model, |this, _, ev: &ModelEvent, cx| match ev {
@@ -244,6 +248,15 @@ impl HistoryPanel {
 impl gpui_kit::base::dock::Panel for HistoryPanel {
     fn panel_name(&self) -> &'static str {
         "history"
+    }
+
+    fn dump(&self, _: &gpui_kit::gpui::App) -> gpui_kit::base::dock::PanelState {
+        crate::layout::panel_state(
+            self.panel_name(),
+            &crate::layout::ProjectInfo {
+                project: self.project,
+            },
+        )
     }
 
     fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {

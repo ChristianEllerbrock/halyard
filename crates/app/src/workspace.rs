@@ -2,13 +2,16 @@
 //! threads (center), inspector (right) and terminals (bottom). See docs/ui-design.md.
 
 use crate::format::fmt_tokens;
+use crate::layout;
 use crate::panels::{
     BoardPanel, CodePanel, DiffPanel, FilesPanel, GitPanel, HistoryPanel, InspectorPanel,
     ProjectsPanel, SettingsPanel, TerminalPanel, ThreadPanel,
 };
 use crate::state::{AppModel, Lane, ModelEvent, OpenTarget};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::dock::{DockArea, DockLayout, DockPlacement, PaneRef, PanelId, PanelView};
+use gpui_kit::base::dock::{
+    DockArea, DockEvent, DockLayout, DockPlacement, PaneRef, PanelId, PanelView,
+};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::TitleBar;
@@ -17,7 +20,7 @@ use gpui_kit::component::dock::{DockSkin, Panel, panel_handle};
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render,
-    Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    Styled as _, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 use orch_core::model::{ProjectId, TaskId};
 use std::collections::HashMap;
@@ -61,6 +64,8 @@ pub struct Workspace {
     shell: PanelId,
     orchestrator_terms: HashMap<ProjectId, Entity<TerminalPanel>>,
     error: Option<String>,
+    /// The pending layout save (replacing it cancels the previous one).
+    save_task: Option<Task<()>>,
 }
 
 impl Workspace {
@@ -68,14 +73,80 @@ impl Workspace {
         let model = AppModel::global(cx);
         let (dock, skin) = DockSkin::dock_area("halyard", Some(1), window, cx);
         skin.set_close_button_visible(true, cx);
+        // Placeholders until the layout is built or restored.
+        let placeholder = PanelId::from(cx.entity_id());
+        let mut this = Self {
+            model: model.clone(),
+            dock: dock.clone(),
+            threads: HashMap::new(),
+            tabs: HashMap::new(),
+            preview: HashMap::new(),
+            owned: HashMap::new(),
+            stashed: HashMap::new(),
+            shown_project: None,
+            board: placeholder,
+            shell: placeholder,
+            orchestrator_terms: HashMap::new(),
+            error: None,
+            save_task: None,
+        };
+        if !this.restore(window, cx) {
+            this.default_layout(window, cx);
+        }
+
+        cx.subscribe_in(&dock, window, |this, _, ev: &DockEvent, _, cx| {
+            if matches!(ev, DockEvent::LayoutChanged) {
+                this.schedule_save(cx);
+            }
+        })
+        .detach();
+        cx.on_app_quit(|this, cx| {
+            this.save(cx);
+            async {}
+        })
+        .detach();
+
+        cx.subscribe_in(
+            &model,
+            window,
+            |this, model, event: &ModelEvent, window, cx| {
+                if matches!(event, ModelEvent::Agent(_)) {
+                    return;
+                }
+                this.sync_project(window, cx);
+                match event {
+                    ModelEvent::SelectionChanged => {
+                        if let Some(task) = model.read(cx).selected_task() {
+                            this.open_thread(task, window, cx);
+                        }
+                    }
+                    ModelEvent::Open(target) => this.open_target(target.clone(), window, cx),
+                    ModelEvent::Preview(target) => this.preview(target.clone(), window, cx),
+                    // The displayed tab changed (the dock does not always report that).
+                    ModelEvent::CenterViewChanged => this.schedule_save(cx),
+                    ModelEvent::Agent(_) => return,
+                    _ => {}
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+        this.sync_project(window, cx);
+        this
+    }
+
+    /// The layout of a first start: sidebar tabs left, board center, inspector right, shell
+    /// below.
+    fn default_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dock = self.dock.clone();
         let projects = cx.new(ProjectsPanel::new);
         let files = cx.new(|cx| FilesPanel::new(window, cx));
         let git = cx.new(|cx| GitPanel::new(window, cx));
         let board = cx.new(BoardPanel::new);
-        let board_id = PanelId::from(board.entity_id());
+        self.board = PanelId::from(board.entity_id());
         let inspector = cx.new(InspectorPanel::new);
         let shell = cx.new(|cx| TerminalPanel::shell("Shell", shell_cwd(), cx));
-        let shell_id = PanelId::from(shell.entity_id());
+        self.shell = PanelId::from(shell.entity_id());
 
         dock.update(cx, |area, cx| {
             area.set_center(
@@ -108,45 +179,6 @@ impl Workspace {
             area.set_dock_size(DockPlacement::Right, px(340.), window, cx);
             area.set_dock_size(DockPlacement::Bottom, px(300.), window, cx);
         });
-
-        cx.subscribe_in(
-            &model,
-            window,
-            |this, model, event: &ModelEvent, window, cx| {
-                if matches!(event, ModelEvent::Agent(_)) {
-                    return;
-                }
-                this.sync_project(window, cx);
-                match event {
-                    ModelEvent::SelectionChanged => {
-                        if let Some(task) = model.read(cx).selected_task() {
-                            this.open_thread(task, window, cx);
-                        }
-                    }
-                    ModelEvent::Open(target) => this.open_target(target.clone(), window, cx),
-                    ModelEvent::Preview(target) => this.preview(target.clone(), window, cx),
-                    ModelEvent::Agent(_) => return,
-                    _ => {}
-                }
-                cx.notify();
-            },
-        )
-        .detach();
-
-        Self {
-            model,
-            dock,
-            threads: HashMap::new(),
-            tabs: HashMap::new(),
-            preview: HashMap::new(),
-            owned: HashMap::new(),
-            stashed: HashMap::new(),
-            shown_project: None,
-            board: board_id,
-            shell: shell_id,
-            orchestrator_terms: HashMap::new(),
-            error: None,
-        }
     }
 
     /// Show the thread tab of `task`, opening it if it is not open.
@@ -218,7 +250,11 @@ impl Workspace {
             panel.update(cx, |p, cx| p.set_target(target, cx));
             return;
         }
-        let panel = cx.new(|cx| DiffPanel::new(target, window, cx));
+        let panel = cx.new(|cx| {
+            let mut p = DiffPanel::new(target, window, cx);
+            p.mark_preview();
+            p
+        });
         let id = self.add_center(panel.clone(), project, window, cx);
         if let Some(p) = project {
             self.preview.insert(p, (id, panel));
@@ -258,25 +294,194 @@ impl Workspace {
         let view = panel_handle(panel.clone());
         let id = view.panel_id(cx);
         if let Some(project) = project {
-            let remove = Rc::new(
-                move |area: &mut DockArea, window: &mut Window, cx: &mut Context<DockArea>| {
-                    area.remove_panel(panel.clone(), window, cx)
-                },
-            );
-            self.owned.insert(
-                id,
-                OwnedTab {
-                    project,
-                    placement,
-                    view: view.clone(),
-                    remove,
-                },
-            );
+            self.own(panel, view.clone(), project, placement);
         }
         self.dock.update(cx, |area, cx| {
             area.add_panel_view(view, placement, None, window, cx);
         });
         id
+    }
+
+    /// Record `panel` as a tab of `project`, so it is hidden while another project is shown.
+    fn own<P: Panel>(
+        &mut self,
+        panel: Entity<P>,
+        view: Arc<dyn PanelView>,
+        project: ProjectId,
+        placement: DockPlacement,
+    ) {
+        let id = PanelId::from(panel.entity_id());
+        let remove = Rc::new(
+            move |area: &mut DockArea, window: &mut Window, cx: &mut Context<DockArea>| {
+                area.remove_panel(panel.clone(), window, cx)
+            },
+        );
+        self.owned.insert(
+            id,
+            OwnedTab {
+                project,
+                placement,
+                view,
+                remove,
+            },
+        );
+    }
+
+    /// Bring back the layout of the last run. False when there is none (or it is unusable),
+    /// and the default layout should be built.
+    fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(saved) = layout::read() else {
+            return false;
+        };
+        let model = self.model.clone();
+        let Some(state) = ({
+            let m = model.read(cx);
+            layout::prune_dock(&saved.dock, &|s| layout::restorable(s, m))
+        }) else {
+            return false;
+        };
+        if let Err(e) = self
+            .dock
+            .update(cx, |area, cx| area.load(state, window, cx))
+        {
+            tracing::warn!("could not restore the layout: {e:#}");
+            return false;
+        }
+        // Learn what the rebuilt tabs show.
+        let placed: Vec<(Arc<dyn PanelView>, DockPlacement)> = {
+            let area = self.dock.read(cx);
+            [
+                DockPlacement::Center,
+                DockPlacement::Left,
+                DockPlacement::Right,
+                DockPlacement::Bottom,
+            ]
+            .into_iter()
+            .flat_map(|placement| {
+                area.layout(placement)
+                    .map(|tree| tree.panels().collect::<Vec<_>>())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(move |id| Some((area.panel(id)?.clone(), placement)))
+            })
+            .collect()
+        };
+        for (view, placement) in placed {
+            self.adopt(view, placement, cx);
+        }
+        // The other projects' tabs wait outside the dock.
+        let weak = self.dock.downgrade();
+        for tab in &saved.stashed {
+            if !layout::restorable(&tab.state, model.read(cx)) {
+                continue;
+            }
+            let Some(view) = layout::build(&tab.state, weak.clone(), window, cx) else {
+                continue;
+            };
+            let id = view.panel_id(cx);
+            self.adopt(view, tab.placement, cx);
+            if let Some(project) = self.owned.get(&id).map(|t| t.project) {
+                let stash = self.stashed.entry(project).or_default();
+                stash.tabs.push(id);
+                if tab.active {
+                    stash.active.push(id);
+                }
+            }
+        }
+        self.shown_project = saved
+            .shown_project
+            .filter(|p| model.read(cx).project(*p).is_some());
+        if let Some(p) = self.shown_project {
+            model.update(cx, |m, cx| m.select_project(p, cx));
+        }
+        true
+    }
+
+    /// Fill in the bookkeeping for a tab the dock rebuilt.
+    fn adopt(
+        &mut self,
+        view: Arc<dyn PanelView>,
+        placement: DockPlacement,
+        cx: &mut Context<Self>,
+    ) {
+        let id = view.panel_id(cx);
+        let any = view.view();
+        let task_project =
+            |t: TaskId, cx: &Context<Self>| self.model.read(cx).task(t).map(|t| t.project_id);
+        if any.clone().downcast::<BoardPanel>().is_ok() {
+            self.board = id;
+        } else if let Ok(term) = any.clone().downcast::<TerminalPanel>() {
+            if term.read(cx).is_shell() {
+                self.shell = id;
+            }
+        } else if let Ok(p) = any.clone().downcast::<ThreadPanel>() {
+            let task = p.read(cx).task();
+            self.threads.insert(task, id);
+            if let Some(project) = task_project(task, cx) {
+                self.own(p, view, project, placement);
+            }
+        } else if let Ok(p) = any.clone().downcast::<CodePanel>() {
+            let target = p.read(cx).target();
+            if let Some(project) = self.target_project(&target, cx) {
+                self.own(p, view, project, placement);
+            }
+            self.tabs.insert(target, id);
+        } else if let Ok(p) = any.clone().downcast::<HistoryPanel>() {
+            let project = p.read(cx).project();
+            self.own(p, view, project, placement);
+            self.tabs.insert(OpenTarget::History { project }, id);
+        } else if any.clone().downcast::<SettingsPanel>().is_ok() {
+            self.tabs.insert(OpenTarget::Settings, id);
+        } else if let Ok(p) = any.downcast::<DiffPanel>() {
+            let (target, preview) = {
+                let d = p.read(cx);
+                (d.target().clone(), d.is_preview())
+            };
+            let project = self.target_project(&target, cx);
+            if preview && let Some(project) = project {
+                self.preview.insert(project, (id, p.clone()));
+            } else if !preview {
+                self.tabs.insert(target, id);
+            }
+            if let Some(project) = project {
+                self.own(p, view, project, placement);
+            }
+        }
+    }
+
+    /// Save the layout shortly (several changes in a row are saved once).
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        self.save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(500))
+                .await;
+            let _ = this.update(cx, |this, cx| this.save(cx));
+        }));
+    }
+
+    /// Write the current layout: the dock as it is, plus the other projects' hidden tabs.
+    fn save(&mut self, cx: &mut Context<Self>) {
+        self.save_task = None;
+        let Some(dock) = layout::prune_dock(&self.dock.read(cx).dump(cx), &layout::savable) else {
+            return;
+        };
+        let mut stashed = Vec::new();
+        for stash in self.stashed.values() {
+            for id in &stash.tabs {
+                let Some(tab) = self.owned.get(id) else {
+                    continue;
+                };
+                let state = tab.view.dump(cx);
+                if layout::savable(&state) {
+                    stashed.push(layout::SavedTab {
+                        state,
+                        placement: tab.placement,
+                        active: stash.active.contains(id),
+                    });
+                }
+            }
+        }
+        layout::write(&layout::new_layout(dock, self.shown_project, stashed));
     }
 
     /// The project a center tab for `target` belongs to.
@@ -379,6 +584,7 @@ impl Workspace {
                 .unwrap_or(fallback);
             self.select_tab(active, window, cx);
         }
+        self.schedule_save(cx);
     }
 
     /// Start the selected project's orchestrator in a bottom terminal tab.
@@ -605,7 +811,7 @@ impl Render for Workspace {
 
 /// Where the bottom shell starts: the launch directory, unless the app was
 /// started from Finder or a launcher (cwd `/`), then the home directory.
-fn shell_cwd() -> Option<std::path::PathBuf> {
+pub(crate) fn shell_cwd() -> Option<std::path::PathBuf> {
     let cwd = std::env::current_dir().ok();
     match cwd {
         Some(p) if p != std::path::Path::new("/") => Some(p),

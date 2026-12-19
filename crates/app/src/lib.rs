@@ -2,6 +2,7 @@
 
 mod format;
 mod graph;
+mod layout;
 mod panels;
 pub mod state;
 mod workspace;
@@ -21,6 +22,7 @@ pub fn run(open: Option<std::path::PathBuf>) {
             gpui_kit::init(cx);
             apply_theme(cx);
             panels::init_terminal(cx);
+            layout::register(cx);
             let model = match state::AppModel::init(cx) {
                 Ok(m) => m,
                 Err(e) => {

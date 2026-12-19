@@ -67,8 +67,8 @@ pub struct CommitSelection {
     pub rev: HistoryRev,
 }
 
-/// What a center tab shows. Equal targets share one tab.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// What a center tab shows. Equal targets share one tab. Saved with the window layout.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum OpenTarget {
     /// A project file, read-only with syntax highlighting. `path` is relative to the root.
     File { project: ProjectId, path: String },

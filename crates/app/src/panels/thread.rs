@@ -67,6 +67,10 @@ pub struct ThreadPanel {
 }
 
 impl ThreadPanel {
+    pub fn task(&self) -> TaskId {
+        self.task
+    }
+
     pub fn new(task: TaskId, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = AppModel::global(cx);
         let input = cx.new(|cx| InputState::new(window, cx));
@@ -251,6 +255,13 @@ fn state_dot(s: TaskState) -> &'static str {
 impl gpui_kit::base::dock::Panel for ThreadPanel {
     fn panel_name(&self) -> &'static str {
         "thread"
+    }
+
+    fn dump(&self, _: &gpui_kit::gpui::App) -> gpui_kit::base::dock::PanelState {
+        crate::layout::panel_state(
+            self.panel_name(),
+            &crate::layout::ThreadInfo { task: self.task },
+        )
     }
 
     fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {

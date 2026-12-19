@@ -21,6 +21,8 @@ pub struct DiffPanel {
     target: OpenTarget,
     /// Whether this is the displayed tab (it reports its target as the center view).
     active: bool,
+    /// The project's preview tab, which file clicks in the details retarget.
+    preview: bool,
     state: Entity<DiffState>,
     /// `None` until the first load finishes.
     loaded: Option<Result<Summary, String>>,
@@ -100,6 +102,7 @@ impl DiffPanel {
             model,
             target,
             active: false,
+            preview: false,
             state: cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx)),
             loaded: None,
             relayout: false,
@@ -127,6 +130,18 @@ impl DiffPanel {
 
     /// Show another working or commit diff in this tab (the preview tab). Task diffs keep
     /// their own tab and are not shown here.
+    pub fn target(&self) -> &OpenTarget {
+        &self.target
+    }
+
+    pub fn is_preview(&self) -> bool {
+        self.preview
+    }
+
+    pub fn mark_preview(&mut self) {
+        self.preview = true;
+    }
+
     pub fn set_target(&mut self, target: OpenTarget, cx: &mut Context<Self>) {
         if self.target == target {
             return;
@@ -243,6 +258,16 @@ impl DiffPanel {
 impl gpui_kit::base::dock::Panel for DiffPanel {
     fn panel_name(&self) -> &'static str {
         "diff"
+    }
+
+    fn dump(&self, _: &gpui_kit::gpui::App) -> gpui_kit::base::dock::PanelState {
+        crate::layout::panel_state(
+            self.panel_name(),
+            &crate::layout::DiffInfo {
+                target: self.target.clone(),
+                preview: self.preview,
+            },
+        )
     }
 
     fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {

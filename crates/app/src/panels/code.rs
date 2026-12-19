@@ -86,6 +86,13 @@ pub fn language_for_path(path: &str) -> &'static str {
 }
 
 impl CodePanel {
+    pub fn target(&self) -> OpenTarget {
+        OpenTarget::File {
+            project: self.project,
+            path: self.path.clone(),
+        }
+    }
+
     fn view(&self) -> CenterView {
         CenterView::Target(OpenTarget::File {
             project: self.project,
@@ -147,6 +154,16 @@ impl CodePanel {
 impl gpui_kit::base::dock::Panel for CodePanel {
     fn panel_name(&self) -> &'static str {
         "code"
+    }
+
+    fn dump(&self, _: &gpui_kit::gpui::App) -> gpui_kit::base::dock::PanelState {
+        crate::layout::panel_state(
+            self.panel_name(),
+            &crate::layout::FileInfo {
+                project: self.project,
+                path: self.path.clone(),
+            },
+        )
     }
 
     fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {

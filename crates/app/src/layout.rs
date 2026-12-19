@@ -1,0 +1,457 @@
+//! Saving the window's tab layout and restoring it on the next start: which tabs are open
+//! (per project), their order and splits, the active tabs and the dock sizes.
+//!
+//! The dock writes its tree with [`DockArea::dump`]; each panel adds what it shows (a task, a
+//! file, a diff target) through its `dump`, and the builders registered here rebuild it.
+//! Tabs that cannot come back (an orchestrator terminal, a removed task or project) are
+//! pruned from the tree instead of becoming empty placeholders.
+
+use crate::panels::{
+    BoardPanel, CodePanel, DiffPanel, FilesPanel, GitPanel, HistoryPanel, InspectorPanel,
+    ProjectsPanel, SettingsPanel, TerminalPanel, ThreadPanel,
+};
+use crate::state::{AppModel, OpenTarget};
+use gpui_kit::base::dock::{
+    DockAreaState, DockPlacement, DockState, PanelInfo, PanelState, PanelView, register_panel,
+};
+use gpui_kit::component::dock::panel_handle;
+use gpui_kit::gpui::{App, AppContext as _};
+use orch_core::model::{ProjectId, TaskId};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Bump when saved layouts can no longer be read; an old file is then ignored.
+const LAYOUT_VERSION: u32 = 1;
+
+/// The file written next to the database.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedLayout {
+    pub version: u32,
+    pub dock: DockAreaState,
+    /// The project whose tabs are in `dock`; selected again on start.
+    pub shown_project: Option<ProjectId>,
+    /// Tabs of the other projects, out of the dock until their project is selected.
+    #[serde(default)]
+    pub stashed: Vec<SavedTab>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedTab {
+    pub state: PanelState,
+    pub placement: DockPlacement,
+    /// Whether it was the active tab of its group.
+    pub active: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ThreadInfo {
+    pub task: TaskId,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ProjectInfo {
+    pub project: ProjectId,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct FileInfo {
+    pub project: ProjectId,
+    pub path: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct DiffInfo {
+    pub target: OpenTarget,
+    #[serde(default)]
+    pub preview: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct TerminalInfo {
+    pub shell: bool,
+}
+
+/// A panel's saved state: its name and what it shows.
+pub fn panel_state(name: &str, info: &impl Serialize) -> PanelState {
+    PanelState {
+        info: PanelInfo::panel(serde_json::to_value(info).unwrap_or_default()),
+        ..PanelState::new(name)
+    }
+}
+
+fn info<T: DeserializeOwned>(state: &PanelState) -> Option<T> {
+    match &state.info {
+        PanelInfo::Panel(v) => serde_json::from_value(v.clone()).ok(),
+        _ => None,
+    }
+}
+
+/// Panels that are always there, exactly once; a layout missing one is not used.
+const FIXED: [&str; 5] = ["projects", "files", "git", "inspector", "board"];
+
+fn is_leaf(state: &PanelState) -> bool {
+    matches!(state.info, PanelInfo::Panel(_))
+}
+
+/// Whether a saved tab can be rebuilt now.
+pub fn restorable(state: &PanelState, model: &AppModel) -> bool {
+    let has_project = |p: ProjectId| model.project(p).is_some();
+    let has_task = |t: TaskId| model.task(t).is_some();
+    match state.panel_name.as_str() {
+        "projects" | "files" | "git" | "inspector" | "board" | "settings" => true,
+        "terminal" => info::<TerminalInfo>(state).is_some_and(|i| i.shell),
+        "thread" => info::<ThreadInfo>(state).is_some_and(|i| has_task(i.task)),
+        "history" => info::<ProjectInfo>(state).is_some_and(|i| has_project(i.project)),
+        "code" => info::<FileInfo>(state).is_some_and(|i| has_project(i.project)),
+        "diff" => info::<DiffInfo>(state).is_some_and(|i| match i.target {
+            OpenTarget::File { project, .. }
+            | OpenTarget::WorkingDiff { project, .. }
+            | OpenTarget::CommitDiff { project, .. }
+            | OpenTarget::History { project } => has_project(project),
+            OpenTarget::TaskDiff { task } => has_task(task),
+            OpenTarget::Settings | OpenTarget::Board => true,
+        }),
+        _ => false,
+    }
+}
+
+/// Whether a tab is worth saving: an orchestrator terminal's process does not survive.
+pub fn savable(state: &PanelState) -> bool {
+    state.panel_name != "terminal" || info::<TerminalInfo>(state).is_some_and(|i| i.shell)
+}
+
+/// `state` without the panels `keep` rejects. Empty tab groups and splits go too; a tab
+/// group's active tab stays active, or its neighbor takes over.
+pub fn prune(state: &PanelState, keep: &dyn Fn(&PanelState) -> bool) -> Option<PanelState> {
+    match &state.info {
+        PanelInfo::Panel(_) => keep(state).then(|| state.clone()),
+        PanelInfo::Tabs { active_index } => {
+            let mut children = Vec::new();
+            let mut active = None;
+            for (ix, child) in state.children.iter().enumerate() {
+                if let Some(c) = prune(child, keep) {
+                    if ix == *active_index {
+                        active = Some(children.len());
+                    }
+                    children.push(c);
+                }
+                if ix == *active_index && active.is_none() {
+                    // Removed: the tab after it (or the last one) becomes active.
+                    active = Some(children.len());
+                }
+            }
+            if children.is_empty() {
+                return None;
+            }
+            let active_index = active.unwrap_or(0).min(children.len() - 1);
+            Some(PanelState {
+                panel_name: state.panel_name.clone(),
+                children,
+                info: PanelInfo::tabs(active_index),
+            })
+        }
+        PanelInfo::Stack { sizes, axis } => {
+            let mut children = Vec::new();
+            let mut kept_sizes = Vec::new();
+            for (ix, child) in state.children.iter().enumerate() {
+                if let Some(c) = prune(child, keep) {
+                    children.push(c);
+                    kept_sizes.push(sizes.get(ix).copied().unwrap_or_default());
+                }
+            }
+            if children.is_empty() {
+                return None;
+            }
+            Some(PanelState {
+                panel_name: state.panel_name.clone(),
+                children,
+                info: PanelInfo::Stack {
+                    sizes: kept_sizes,
+                    axis: *axis,
+                },
+            })
+        }
+    }
+}
+
+fn leaves<'a>(state: &'a PanelState, out: &mut Vec<&'a PanelState>) {
+    if is_leaf(state) {
+        out.push(state);
+    }
+    for c in &state.children {
+        leaves(c, out);
+    }
+}
+
+/// The dock layout with `keep` applied everywhere, or `None` when the result lacks one of the
+/// fixed panels or the shell (then the default layout is used).
+pub fn prune_dock(
+    state: &DockAreaState,
+    keep: &dyn Fn(&PanelState) -> bool,
+) -> Option<DockAreaState> {
+    let dock = |d: &Option<DockState>| {
+        d.as_ref().and_then(|d| {
+            prune(d.panel(), keep).map(|p| DockState::new(p, d.placement(), d.size(), d.open()))
+        })
+    };
+    let pruned = DockAreaState {
+        version: state.version,
+        center: prune(&state.center, keep)?,
+        left_dock: dock(&state.left_dock),
+        right_dock: dock(&state.right_dock),
+        bottom_dock: dock(&state.bottom_dock),
+    };
+    let mut all = Vec::new();
+    for s in [Some(&pruned.center)]
+        .into_iter()
+        .chain(
+            [&pruned.left_dock, &pruned.right_dock, &pruned.bottom_dock]
+                .map(|d| d.as_ref().map(|d| d.panel())),
+        )
+        .flatten()
+    {
+        leaves(s, &mut all);
+    }
+    let count = |name: &str| all.iter().filter(|s| s.panel_name == name).count();
+    let shells = all
+        .iter()
+        .filter(|s| s.panel_name == "terminal" && info::<TerminalInfo>(s).is_some_and(|i| i.shell))
+        .count();
+    (FIXED.iter().all(|n| count(n) == 1) && shells == 1).then_some(pruned)
+}
+
+fn path() -> PathBuf {
+    orch_runtime::default_db_path().with_file_name("layout.json")
+}
+
+/// The saved layout, if there is a readable one of this version.
+pub fn read() -> Option<SavedLayout> {
+    let text = std::fs::read_to_string(path()).ok()?;
+    let saved: SavedLayout = serde_json::from_str(&text)
+        .map_err(|e| tracing::warn!("ignoring saved layout: {e}"))
+        .ok()?;
+    (saved.version == LAYOUT_VERSION).then_some(saved)
+}
+
+/// Write the layout (through a temporary file, so a crash never leaves half a file).
+pub fn write(layout: &SavedLayout) {
+    let path = path();
+    let tmp = path.with_extension("json.tmp");
+    let result = serde_json::to_vec_pretty(layout)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| std::fs::write(&tmp, bytes))
+        .and_then(|()| std::fs::rename(&tmp, &path));
+    if let Err(e) = result {
+        tracing::warn!("could not save the layout to {}: {e}", path.display());
+    }
+}
+
+pub fn new_layout(
+    dock: DockAreaState,
+    shown_project: Option<ProjectId>,
+    stashed: Vec<SavedTab>,
+) -> SavedLayout {
+    SavedLayout {
+        version: LAYOUT_VERSION,
+        dock,
+        shown_project,
+        stashed,
+    }
+}
+
+/// Register a builder for every panel, so [`DockArea::load`] can rebuild them.
+/// Callers check [`restorable`] first; a builder given bad data makes an empty panel.
+pub fn register(cx: &mut App) {
+    register_panel(cx, "projects", |_, _, cx| {
+        panel_handle(cx.new(ProjectsPanel::new))
+    });
+    register_panel(cx, "files", |_, window, cx| {
+        panel_handle(cx.new(|cx| FilesPanel::new(window, cx)))
+    });
+    register_panel(cx, "git", |_, window, cx| {
+        panel_handle(cx.new(|cx| GitPanel::new(window, cx)))
+    });
+    register_panel(cx, "inspector", |_, _, cx| {
+        panel_handle(cx.new(InspectorPanel::new))
+    });
+    register_panel(cx, "board", |_, _, cx| {
+        panel_handle(cx.new(BoardPanel::new))
+    });
+    register_panel(cx, "settings", |_, window, cx| {
+        panel_handle(cx.new(|cx| SettingsPanel::new(window, cx)))
+    });
+    register_panel(cx, "terminal", |_, _, cx| {
+        panel_handle(cx.new(|cx| TerminalPanel::shell("Shell", crate::workspace::shell_cwd(), cx)))
+    });
+    register_panel(cx, "thread", |ctx, window, cx| {
+        let task = info::<ThreadInfo>(ctx.state())
+            .map(|i| i.task)
+            .unwrap_or_default();
+        panel_handle(cx.new(|cx| ThreadPanel::new(task, window, cx)))
+    });
+    register_panel(cx, "history", |ctx, window, cx| {
+        let project = info::<ProjectInfo>(ctx.state())
+            .map(|i| i.project)
+            .unwrap_or_default();
+        panel_handle(cx.new(|cx| HistoryPanel::new(project, window, cx)))
+    });
+    register_panel(cx, "code", |ctx, window, cx| {
+        let FileInfo { project, path } = info(ctx.state()).unwrap_or(FileInfo {
+            project: ProjectId::default(),
+            path: String::new(),
+        });
+        let root = AppModel::global(cx)
+            .read(cx)
+            .project_root(project)
+            .unwrap_or_default();
+        panel_handle(cx.new(|cx| CodePanel::new(project, root, path, window, cx)))
+    });
+    register_panel(cx, "diff", |ctx, window, cx| {
+        let DiffInfo { target, preview } = info(ctx.state()).unwrap_or(DiffInfo {
+            target: OpenTarget::Settings,
+            preview: false,
+        });
+        let panel = cx.new(|cx| {
+            let mut p = DiffPanel::new(target, window, cx);
+            if preview {
+                p.mark_preview();
+            }
+            p
+        });
+        panel_handle(panel)
+    });
+}
+
+/// Rebuild one saved tab outside the dock (a stashed tab of another project).
+pub fn build(
+    state: &PanelState,
+    dock: gpui_kit::gpui::WeakEntity<gpui_kit::base::dock::DockArea>,
+    window: &mut gpui_kit::gpui::Window,
+    cx: &mut App,
+) -> Option<Arc<dyn PanelView>> {
+    let ctx = gpui_kit::base::dock::PanelBuildContext::new(dock, state, &state.info);
+    gpui_kit::base::dock::PanelRegistry::build_panel(&state.panel_name, ctx, window, cx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::gpui::px;
+
+    fn leaf(name: &str) -> PanelState {
+        PanelState::new(name)
+    }
+
+    fn tabs(active: usize, children: Vec<PanelState>) -> PanelState {
+        PanelState {
+            panel_name: "TabPanel".into(),
+            children,
+            info: PanelInfo::tabs(active),
+        }
+    }
+
+    fn names(s: &PanelState) -> Vec<String> {
+        s.children.iter().map(|c| c.panel_name.clone()).collect()
+    }
+
+    #[test]
+    fn pruning_keeps_the_active_tab_active() {
+        let t = tabs(2, vec![leaf("a"), leaf("x"), leaf("b")]);
+        let p = prune(&t, &|s| s.panel_name != "x").unwrap();
+        assert_eq!(names(&p), ["a", "b"]);
+        assert_eq!(p.info.active_index(), Some(1));
+    }
+
+    #[test]
+    fn a_pruned_active_tab_hands_over_to_its_neighbor() {
+        let t = tabs(1, vec![leaf("a"), leaf("x"), leaf("b")]);
+        let p = prune(&t, &|s| s.panel_name != "x").unwrap();
+        assert_eq!(p.info.active_index(), Some(1));
+        let t = tabs(1, vec![leaf("a"), leaf("x")]);
+        let p = prune(&t, &|s| s.panel_name != "x").unwrap();
+        assert_eq!(p.info.active_index(), Some(0));
+    }
+
+    #[test]
+    fn empty_groups_and_their_split_slots_disappear() {
+        let split = PanelState {
+            panel_name: "StackPanel".into(),
+            children: vec![tabs(0, vec![leaf("a")]), tabs(0, vec![leaf("x")])],
+            info: PanelInfo::Stack {
+                sizes: vec![px(100.), px(200.)],
+                axis: 0,
+            },
+        };
+        let p = prune(&split, &|s| s.panel_name != "x").unwrap();
+        assert_eq!(p.children.len(), 1);
+        assert_eq!(p.info.sizes(), Some(&vec![px(100.)]));
+        assert!(prune(&tabs(0, vec![leaf("x")]), &|s| s.panel_name != "x").is_none());
+    }
+
+    #[test]
+    fn orchestrator_terminals_are_not_saved() {
+        let shell = panel_state("terminal", &TerminalInfo { shell: true });
+        let orch = panel_state("terminal", &TerminalInfo { shell: false });
+        assert!(savable(&shell));
+        assert!(!savable(&orch));
+        assert!(savable(&leaf("board")));
+    }
+
+    #[test]
+    fn a_layout_without_a_fixed_panel_is_not_used() {
+        let shell = panel_state("terminal", &TerminalInfo { shell: true });
+        let full = DockAreaState {
+            version: Some(1),
+            center: tabs(0, vec![leaf("board"), leaf("thread")]),
+            left_dock: Some(DockState::new(
+                tabs(0, vec![leaf("projects"), leaf("files"), leaf("git")]),
+                DockPlacement::Left,
+                px(260.),
+                true,
+            )),
+            right_dock: Some(DockState::new(
+                tabs(0, vec![leaf("inspector")]),
+                DockPlacement::Right,
+                px(340.),
+                true,
+            )),
+            bottom_dock: Some(DockState::new(
+                tabs(0, vec![shell]),
+                DockPlacement::Bottom,
+                px(300.),
+                true,
+            )),
+        };
+        let kept = prune_dock(&full, &|s| s.panel_name != "thread").unwrap();
+        assert_eq!(names(&kept.center), ["board"]);
+        assert!(prune_dock(&full, &|s| s.panel_name != "git").is_none());
+        assert!(prune_dock(&full, &|s| s.panel_name != "terminal").is_none());
+    }
+
+    #[test]
+    fn layouts_survive_a_round_trip_through_json() {
+        let saved = new_layout(
+            DockAreaState {
+                center: tabs(
+                    0,
+                    vec![panel_state(
+                        "diff",
+                        &DiffInfo {
+                            target: OpenTarget::Settings,
+                            preview: true,
+                        },
+                    )],
+                ),
+                ..Default::default()
+            },
+            None,
+            vec![],
+        );
+        let text = serde_json::to_string(&saved).unwrap();
+        let back: SavedLayout = serde_json::from_str(&text).unwrap();
+        let d: DiffInfo = info(&back.dock.center.children[0]).unwrap();
+        assert!(d.preview);
+        assert_eq!(d.target, OpenTarget::Settings);
+    }
+}

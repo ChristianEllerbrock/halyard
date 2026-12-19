@@ -13,6 +13,7 @@ orch-agents = { workspace = true }
 orch-git = { workspace = true }
 gpui-kit = { workspace = true }
 anyhow = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 tokio = { workspace = true }

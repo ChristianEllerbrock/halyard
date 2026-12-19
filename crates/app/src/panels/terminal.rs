@@ -99,6 +99,11 @@ impl TerminalPanel {
         this
     }
 
+    /// The shared shell (not an orchestrator terminal): the one a restored layout restarts.
+    pub fn is_shell(&self) -> bool {
+        !self.closable
+    }
+
     pub fn focus_handle_clone(&self) -> FocusHandle {
         self.focus_handle.clone()
     }
@@ -406,6 +411,15 @@ impl gpui_kit::base::dock::Panel for TerminalPanel {
 
     fn panel_name(&self) -> &'static str {
         "terminal"
+    }
+
+    fn dump(&self, _: &gpui_kit::gpui::App) -> gpui_kit::base::dock::PanelState {
+        crate::layout::panel_state(
+            self.panel_name(),
+            &crate::layout::TerminalInfo {
+                shell: self.is_shell(),
+            },
+        )
     }
 }
 

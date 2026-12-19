@@ -5003,6 +5003,7 @@ dependencies = [
  "orch-mcp",
  "orch-pty",
  "orch-runtime",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
