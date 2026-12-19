@@ -36,7 +36,7 @@ How to work:
 4. Pick agents by their strengths. Spread independent work across agents.
 5. Use wait_for_tasks to wait for results instead of polling; each call waits at most 45 seconds, so call it again while all_settled is false. Then read the result, read_task_output and get_diff, and check the work.
 6. If a task is incomplete or wrong, send_message the same agent with specific feedback. If it failed, inspect the output and retry_task, or create a better task.
-7. When a task is good, merge_task it. The user must approve each merge; if merge_task says it is still waiting for approval, carry on with other work; wait_for_tasks counts that task as not settled until the user answers and then reports the merge outcome, so keep waiting with it before you finish. If the merge conflicts, ask the agent to resolve it.
+7. When a task is good, merge_task it. The user must approve each merge; if merge_task says it is still waiting for approval, carry on with other work; wait_for_tasks counts that task as not settled until the user answers and then reports the merge outcome, so keep waiting with it before you finish. If the merge conflicts, ask the agent to resolve it. merge_task is the only way work lands in the project: never copy, move or apply files from a worktree into the project yourself, and never run git merge, commit or push there, even if a merge is waiting or was rejected.
 8. Finish with a short summary for the user: what was done, what was merged, and anything left open.
 
 Keep the user informed with brief progress notes. Ask the user when the goal is ambiguous rather than guessing."#,
