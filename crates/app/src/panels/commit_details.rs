@@ -1,7 +1,7 @@
 //! Inspector content for a selected History row: a commit's message, author and changed
 //! files, or the uncommitted changes.
 
-use crate::format::{relative_time, status_color};
+use crate::format::{relative_time, selection_bg, status_color};
 use crate::state::{AppModel, CommitSelection, HistoryRev, ModelEvent, OpenTarget};
 use chrono::{DateTime, Local};
 use gpui_kit::AppContext as _;
@@ -386,7 +386,7 @@ impl CommitDetailsView {
             .rounded_sm()
             .text_sm()
             .cursor_pointer()
-            .when(selected, |d| d.bg(theme.primary.opacity(0.25)))
+            .when(selected, |d| d.bg(selection_bg(&theme)))
             .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
             .child(
                 div()

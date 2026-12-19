@@ -1,6 +1,7 @@
 //! Left dock panel: the selected project (a switcher to change or add one), its Board and
 //! Graph, and its tasks.
 
+use crate::format::selection_bg;
 use crate::state::{AppModel, CenterView, ModelEvent, OpenTarget};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
@@ -141,7 +142,7 @@ impl ProjectsPanel {
             .px_3()
             .py_1()
             .cursor_pointer()
-            .when(active, |d| d.bg(theme.list_active))
+            .when(active, |d| d.bg(selection_bg(&theme)))
             .when(!active, |d| {
                 d.hover(|d| d.bg(theme.list_active.opacity(0.5)))
             })
@@ -320,8 +321,8 @@ impl ProjectsPanel {
                     .px_3()
                     .py_0p5()
                     .cursor_pointer()
-                    .when(sel, |d| d.bg(theme.list_active))
-                    .hover(|d| d.bg(theme.list_active.opacity(0.5)))
+                    .when(sel, |d| d.bg(selection_bg(&theme)))
+                    .when(!sel, |d| d.hover(|d| d.bg(theme.list_active.opacity(0.5))))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.model.update(cx, |m, cx| m.select_task(Some(tid), cx));
                     }))

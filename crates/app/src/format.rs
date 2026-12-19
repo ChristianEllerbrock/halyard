@@ -20,6 +20,12 @@ pub fn relative_time(iso: &str) -> String {
     }
 }
 
+/// Background of a selected or active row in lists and the sidebar: a blue tint that
+/// stands out on the dark panels (the theme's list colors are too faint there).
+pub fn selection_bg(theme: &Theme) -> Hsla {
+    theme.primary.opacity(0.25)
+}
+
 /// Color for a git file status letter (A/M/D/R/C/T/?/U).
 pub fn status_color(status: char, theme: &Theme) -> Hsla {
     match status {
