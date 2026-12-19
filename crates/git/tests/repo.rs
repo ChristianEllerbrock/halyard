@@ -446,3 +446,32 @@ fn commit_details_and_working_changes_list_files() {
     let m = &wip[2];
     assert_eq!((m.added, m.removed), (Some(0), Some(1)));
 }
+
+#[test]
+fn refs_lists_all_refs_sorted() {
+    use orch_git::RefKind;
+    let (_t, repo) = temp_repo();
+    let root = repo.root().to_path_buf();
+    sh(&root, &["branch", "zeta"]);
+    sh(&root, &["branch", "alpha"]);
+    sh(&root, &["tag", "v2"]);
+    sh(&root, &["tag", "v1"]);
+    let head = repo.graph_log(5).unwrap()[0].id.clone();
+
+    let refs = repo.refs().unwrap();
+    let got: Vec<(&str, &RefKind)> = refs
+        .iter()
+        .map(|(l, _)| (l.name.as_str(), &l.kind))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("main", &RefKind::Local { current: true }),
+            ("alpha", &RefKind::Local { current: false }),
+            ("zeta", &RefKind::Local { current: false }),
+            ("v1", &RefKind::Tag),
+            ("v2", &RefKind::Tag),
+        ]
+    );
+    assert!(refs.iter().all(|(_, id)| *id == head));
+}
