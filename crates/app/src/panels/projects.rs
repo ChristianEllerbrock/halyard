@@ -38,6 +38,27 @@ impl ProjectsPanel {
             }
         })
         .detach();
+        // While a task works, its time counts up: redraw once a second.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    let m = this.model.read(cx);
+                    let busy = m.selected_project().is_some_and(|p| {
+                        m.tasks_of(p).iter().any(|t| t.state == TaskState::Running)
+                    });
+                    if busy {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         Self {
             model,
             error: None,
@@ -312,6 +333,10 @@ impl ProjectsPanel {
         for t in tasks {
             let tid = t.id;
             let sel = shown_thread == Some(tid);
+            let time = model
+                .read(cx)
+                .run_time(tid)
+                .map(|(secs, _)| crate::run_clock::fmt_duration(secs));
             list = list.child(
                 div()
                     .id(SharedString::from(format!("task-{tid}")))
@@ -341,7 +366,16 @@ impl ProjectsPanel {
                             .text_color(theme.muted_foreground)
                             .child(t.agent),
                     )
-                    .child(div().flex_1().truncate().text_sm().child(t.title)),
+                    .child(div().flex_1().truncate().text_sm().child(t.title))
+                    .when_some(time, |d, time| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(time),
+                        )
+                    }),
             );
         }
 

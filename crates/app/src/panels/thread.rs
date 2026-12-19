@@ -11,7 +11,6 @@ use crate::panels::tool_view::{
     DiffLine, ToolInfo, ToolKind, classify, clean_output, diff_lines, group_summary, head, relative,
 };
 use crate::state::{AppModel, CenterView, ModelEvent, OpenTarget};
-use chrono::{DateTime, Utc};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
@@ -54,7 +53,7 @@ enum Item {
     },
     Tool {
         id: String,
-        info: ToolInfo,
+        info: Box<ToolInfo>,
         output: Option<String>,
         done: bool,
         is_error: bool,
@@ -66,7 +65,6 @@ enum Item {
         success: bool,
         cost_usd: Option<f64>,
         tokens: Option<u64>,
-        duration: Option<chrono::Duration>,
     },
     Error(String),
 }
@@ -78,17 +76,6 @@ fn truncate(s: &str, max: usize) -> String {
         let mut t: String = s.chars().take(max).collect();
         t.push('…');
         t
-    }
-}
-
-fn fmt_duration(d: chrono::Duration) -> String {
-    let s = d.num_seconds().max(0);
-    if s < 60 {
-        format!("{s}s")
-    } else if s < 3600 {
-        format!("{}m {}s", s / 60, s % 60)
-    } else {
-        format!("{}h {}m", s / 3600, (s % 3600) / 60)
     }
 }
 
@@ -113,8 +100,6 @@ pub struct ThreadPanel {
     open_groups: HashSet<usize>,
     /// The model the CLI reported for the latest run.
     run_model: Option<String>,
-    /// When the current run's first event came, for its duration.
-    run_start: Option<DateTime<Utc>>,
     scroll: ScrollHandle,
     input: Entity<InputState>,
     send_error: Option<String>,
@@ -136,7 +121,6 @@ impl ThreadPanel {
             seen: Default::default(),
             open_groups: Default::default(),
             run_model: None,
-            run_start: None,
             scroll: ScrollHandle::new(),
             input: input.clone(),
             send_error: None,
@@ -147,6 +131,27 @@ impl ThreadPanel {
         }
         this.scroll.scroll_to_bottom();
         this.sync_enabled(window, cx);
+        // While the agent works, the header's time counts up: redraw once a second.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    let m = AppModel::global(cx);
+                    if m.read(cx)
+                        .task(this.task)
+                        .is_some_and(|t| t.state == TaskState::Running)
+                    {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         cx.subscribe_in(
             &model,
@@ -221,9 +226,6 @@ impl ThreadPanel {
         if !self.seen.insert(e.seq) {
             return false;
         }
-        if self.run_start.is_none() {
-            self.run_start = Some(e.at);
-        }
         match e.kind {
             AgentEventKind::SessionStarted { model, .. } => {
                 if model.is_some() {
@@ -258,7 +260,7 @@ impl ThreadPanel {
                 };
                 self.items.push(Item::Tool {
                     id,
-                    info,
+                    info: Box::new(info),
                     output: None,
                     done: false,
                     is_error: false,
@@ -302,12 +304,10 @@ impl ThreadPanel {
             } => {
                 let tokens = (input_tokens.is_some() || output_tokens.is_some())
                     .then(|| input_tokens.unwrap_or(0) + output_tokens.unwrap_or(0));
-                let duration = self.run_start.take().map(|s| e.at - s);
                 self.items.push(Item::Result {
                     success,
                     cost_usd,
                     tokens,
-                    duration,
                 });
             }
             AgentEventKind::Error { message } => self.items.push(Item::Error(message)),
@@ -1054,18 +1054,17 @@ impl ThreadPanel {
         }
         meta.push(t.branch.clone().unwrap_or_else(|| "no branch".into()));
         meta.push(state_label(t.state));
-        // Totals over all runs (the first one and each follow-up).
-        let (mut secs, mut tokens, mut cost, mut runs) = (0i64, None::<u64>, None::<f64>, 0);
+        // Totals over all runs (the first one and each follow-up). The time is the same
+        // clock as in the Project tab, counting up while the agent works.
+        let (mut tokens, mut cost) = (None::<u64>, None::<f64>);
+        let time = AppModel::global(cx).read(cx).run_time(t.id);
         for it in &self.items {
             if let Item::Result {
                 cost_usd,
                 tokens: tok,
-                duration,
                 ..
             } = it
             {
-                runs += 1;
-                secs += duration.map_or(0, |d| d.num_seconds());
                 if let Some(t) = tok {
                     tokens = Some(tokens.unwrap_or(0) + t);
                 }
@@ -1074,8 +1073,8 @@ impl ThreadPanel {
                 }
             }
         }
-        if runs > 0 {
-            meta.push(fmt_duration(chrono::Duration::seconds(secs)));
+        if let Some((secs, _)) = time {
+            meta.push(crate::run_clock::fmt_duration(secs));
         }
         if let Some(t) = tokens {
             meta.push(fmt_tokens(t));
@@ -1083,7 +1082,7 @@ impl ThreadPanel {
         if let Some(c) = cost {
             meta.push(format!("${c:.2}"));
         }
-        if runs > 1 {
+        if let Some((_, runs @ 2..)) = time {
             meta.push(format!("{runs} runs"));
         }
         let title = div()

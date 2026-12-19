@@ -48,6 +48,7 @@ Modeled on Zed's agent panel (`panels/thread.rs`, tool recognition in `panels/to
 - Opened, a line shows what matters for that tool: Edit a red/green diff, Write the file (Markdown rendered, code highlighted), Run the output, a plan its checklist, unknown tools their pretty-printed input. Long content stops after a few lines with "Show all N lines".
 - Edits, writes and plans start open, failed tools too; the rest start closed. Two or more reads/searches/listings in a row fold into one line ("Read 3 files, searched once").
 - Thinking is one collapsed "Thinking" line, hidden when the CLI sent no text.
+- The Project tab's task rows show the same time on the right. Time counts each run from its first event to its result, and counts up live while the agent works (`run_clock.rs`).
 - The header shows agent · model · branch · state · time · tokens · cost, totaled over all runs (the first and each follow-up), plus "N runs" when there are several. A failed run leaves a red "Failed" line where it ended; a successful one leaves nothing.
 - The three CLIs name tools differently (claude `Bash/Read/Edit`, grok `grep/search_replace`, agy `run_command/edit_file`); `tool_view::classify` maps them. Add a name there when a new tool shows up as a wrench.
 

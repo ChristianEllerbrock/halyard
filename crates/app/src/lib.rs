@@ -4,6 +4,7 @@ mod format;
 mod graph;
 mod layout;
 mod panels;
+mod run_clock;
 mod settings_window;
 pub mod state;
 mod tab_menu;

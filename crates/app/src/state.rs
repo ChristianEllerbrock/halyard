@@ -5,6 +5,7 @@
 //! [`ModelEvent`]s; they call its methods for actions. Core events arrive over the event bus
 //! and are forwarded onto the GPUI thread.
 
+use crate::run_clock::RunClock;
 use crate::tab_menu::CloseTabs;
 use anyhow::{Context as _, Result, anyhow};
 use gpui_kit::base::dock::PanelId;
@@ -141,6 +142,8 @@ pub struct AppModel {
     pending_merges: HashMap<TaskId, oneshot::Sender<bool>>,
     approvals: mpsc::UnboundedSender<MergeRequest>,
     orchestrators: HashMap<ProjectId, OrchestratorSession>,
+    /// How long each task's agent has worked.
+    clocks: HashMap<TaskId, RunClock>,
 }
 
 impl EventEmitter<ModelEvent> for AppModel {}
@@ -166,8 +169,13 @@ impl AppModel {
 
         let projects = store.list_projects()?;
         let mut tasks = HashMap::new();
+        let mut clocks: HashMap<TaskId, RunClock> = HashMap::new();
         for p in &projects {
             for t in store.list_tasks(p.id)? {
+                let clock = clocks.entry(t.id).or_default();
+                for e in rt.events(t.id, None).unwrap_or_default() {
+                    clock.push(&e);
+                }
                 tasks.insert(t.id, t);
             }
         }
@@ -203,6 +211,7 @@ impl AppModel {
             pending_merges: HashMap::new(),
             approvals,
             orchestrators: HashMap::new(),
+            clocks,
         });
 
         let weak = model.downgrade();
@@ -256,7 +265,10 @@ impl AppModel {
                 self.tasks.insert(id, t);
                 cx.emit(ModelEvent::TaskChanged(id));
             }
-            BusEvent::Agent(e) => cx.emit(ModelEvent::Agent(e)),
+            BusEvent::Agent(e) => {
+                self.clocks.entry(e.task_id).or_default().push(&e);
+                cx.emit(ModelEvent::Agent(e))
+            }
             BusEvent::MergeRequested { task_id } => cx.emit(ModelEvent::MergeRequested(task_id)),
         }
         cx.notify();
@@ -314,6 +326,16 @@ impl AppModel {
     }
 
     /// Persisted agent events of a task (for thread views; new ones arrive as ModelEvent::Agent).
+    /// Seconds the task's agent has worked over all its runs (counting up while it works),
+    /// with the number of finished runs; `None` before it ever started.
+    pub fn run_time(&self, task: TaskId) -> Option<(i64, u32)> {
+        let clock = self.clocks.get(&task).filter(|c| c.started())?;
+        let running = self
+            .task(task)
+            .is_some_and(|t| t.state == TaskState::Running);
+        Some((clock.seconds(running, chrono::Utc::now()), clock.runs()))
+    }
+
     pub fn events(&self, task: TaskId) -> Vec<AgentEvent> {
         self.rt.events(task, None).unwrap_or_default()
     }
