@@ -2,6 +2,7 @@
 
 mod board;
 mod code;
+mod commit_details;
 mod diff;
 mod files;
 mod git;
