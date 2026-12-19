@@ -1,11 +1,11 @@
 [package]
-name = "orchestrator"
+name = "halyard"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "orchestrator"
+name = "halyard"
 path = "src/main.rs"
 
 [dependencies]

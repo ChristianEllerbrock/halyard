@@ -145,7 +145,7 @@ pub struct Task {
     pub agent: String,
     pub mode: AgentMode,
     pub state: TaskState,
-    /// Git branch, `orch/<short-id>`; set when the worktree is created.
+    /// Git branch, `halyard/<short-id>`; set when the worktree is created.
     pub branch: Option<String>,
     pub worktree: Option<PathBuf>,
     /// The CLI's own session/conversation id, used to resume for follow-up messages.

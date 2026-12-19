@@ -3073,6 +3073,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "halyard"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "orch-agents",
+ "orch-app",
+ "orch-core",
+ "orch-mcp",
+ "orch-runtime",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "harfrust"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5057,22 +5073,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "orchestrator"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "orch-agents",
- "orch-app",
- "orch-core",
- "orch-mcp",
- "orch-runtime",
- "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

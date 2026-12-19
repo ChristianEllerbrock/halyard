@@ -6,7 +6,7 @@ use orch_core::model::{AgentSpec, Project};
 use std::path::{Path, PathBuf};
 
 /// Name the MCP server is registered under in the orchestrator CLI.
-pub const SERVER_NAME: &str = "orchestrator";
+pub const SERVER_NAME: &str = "halyard";
 
 /// Role instructions for the orchestrator AI.
 pub fn system_prompt(project: &Project, agents: &[AgentSpec]) -> String {
@@ -149,7 +149,7 @@ mod tests {
             .iter()
             .find(|a| a.starts_with("mcp__"))
             .unwrap();
-        assert!(allowed.starts_with("mcp__orchestrator,Read,Grep,Glob,"));
+        assert!(allowed.starts_with("mcp__halyard,Read,Grep,Glob,"));
         assert!(allowed.contains("Bash(git log:*)"));
         assert!(!allowed.contains("Edit") && !allowed.contains("Write"));
         assert!(s.extra_args.contains(&"--strict-mcp-config".to_string()));
@@ -169,7 +169,7 @@ mod tests {
         assert_eq!(mode, 0o600);
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(
-            v["mcpServers"]["orchestrator"]["headers"]["Authorization"],
+            v["mcpServers"]["halyard"]["headers"]["Authorization"],
             "Bearer tok"
         );
         let _ = std::fs::remove_dir_all(dir);

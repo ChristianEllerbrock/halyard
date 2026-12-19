@@ -1,5 +1,5 @@
 //! stdio ⇄ streamable-HTTP bridge, for CLIs that can only launch MCP servers as processes
-//! (`orchestrator mcp-stdio`). Each JSON-RPC line read from the input is POSTed to the
+//! (`halyard mcp-stdio`). Each JSON-RPC line read from the input is POSTed to the
 //! project's MCP server; the replies (plain JSON or an SSE stream) are written back as lines.
 //!
 //! The server's address and token come from the environment ([`URL_ENV`], [`TOKEN_ENV`]),
@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-pub const URL_ENV: &str = "ORCHESTRATOR_MCP_URL";
-pub const TOKEN_ENV: &str = "ORCHESTRATOR_MCP_TOKEN";
+pub const URL_ENV: &str = "HALYARD_MCP_URL";
+pub const TOKEN_ENV: &str = "HALYARD_MCP_TOKEN";
 
 type HttpClient = Client<HttpConnector, Full<Bytes>>;
 
@@ -39,8 +39,8 @@ struct Bridge {
 pub async fn run_stdio_from_env() -> Result<()> {
     let url = std::env::var(URL_ENV).map_err(|_| {
         anyhow!(
-            "{URL_ENV} is not set: the orchestrator MCP server is only available to an \
-             orchestrator started by the orchestrator app"
+            "{URL_ENV} is not set: the Halyard MCP server is only available to an \
+             orchestrator started by the Halyard app"
         )
     })?;
     let token = std::env::var(TOKEN_ENV).with_context(|| format!("{TOKEN_ENV} is not set"))?;
@@ -114,9 +114,9 @@ impl Bridge {
                 Some(id) => self.send_value(&serde_json::json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "error": { "code": -32000, "message": format!("orchestrator MCP bridge: {e:#}") },
+                    "error": { "code": -32000, "message": format!("Halyard MCP bridge: {e:#}") },
                 })),
-                None => eprintln!("orchestrator MCP bridge: {e:#}"),
+                None => eprintln!("Halyard MCP bridge: {e:#}"),
             }
         }
     }
@@ -130,7 +130,7 @@ impl Bridge {
             .client
             .request(req)
             .await
-            .context("cannot reach the orchestrator app (is it still running?)")?;
+            .context("cannot reach the Halyard app (is it still running?)")?;
         if let Some(id) = resp.headers().get("mcp-session-id")
             && let Ok(id) = id.to_str()
         {
@@ -178,7 +178,7 @@ impl Bridge {
     fn send_json_text(&self, text: &str) {
         match serde_json::from_str::<serde_json::Value>(text) {
             Ok(v) => self.send_value(&v),
-            Err(_) => eprintln!("orchestrator MCP bridge: dropped a non-JSON message"),
+            Err(_) => eprintln!("Halyard MCP bridge: dropped a non-JSON message"),
         }
     }
 

@@ -8,7 +8,7 @@ use orch_core::model::{AgentEventKind, AgentKind, Project, ProjectId, Task, Task
 use orch_core::store::Store;
 use orch_mcp::launcher::{orchestrator_request, orchestrator_spec, write_claude_mcp_config};
 use orch_mcp::{AutoApprove, MergeApprover};
-use orch_runtime::{Runtime, default_db_path};
+use orch_runtime::{Runtime, default_db_path, migrate_legacy_data};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -64,6 +64,9 @@ pub async fn run(
     auto_merge: bool,
 ) -> Result<i32> {
     let agents = load(&default_config_path()).context("loading agent config")?;
+    if let Err(e) = migrate_legacy_data() {
+        eprintln!("halyard: could not copy data from the old location: {e}");
+    }
     let db = default_db_path();
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir).ok();

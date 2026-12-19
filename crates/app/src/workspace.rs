@@ -35,7 +35,7 @@ impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = AppModel::global(cx);
         let dock = cx.new(|cx| {
-            DockArea::new("orchestrator", Some(1), window, cx).with_renderer(DockSkin::new(cx))
+            DockArea::new("halyard", Some(1), window, cx).with_renderer(DockSkin::new(cx))
         });
         let projects = cx.new(ProjectsPanel::new);
         let files = cx.new(|cx| FilesPanel::new(window, cx));
@@ -240,11 +240,7 @@ impl Workspace {
             .flex_1()
             .h_full()
             .pr_2()
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Orchestrator"),
-            )
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Halyard"))
             .when_some(project.clone(), |el, p| {
                 el.child(
                     div()

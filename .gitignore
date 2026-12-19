@@ -1,4 +1,5 @@
 /target
 .DS_Store
-/.orchestrator/
+/.halyard/
+/.halyard/
 /.claude/worktrees/

@@ -180,8 +180,8 @@ fn task_roundtrip_with_all_fields() {
     let mut t = task(&p);
     t.mode = AgentMode::Interactive;
     t.state = TaskState::Review;
-    t.branch = Some("orch/abc".into());
-    t.worktree = Some("/tmp/demo/.orchestrator/worktrees/abc".into());
+    t.branch = Some("halyard/abc".into());
+    t.worktree = Some("/tmp/demo/.halyard/worktrees/abc".into());
     t.session_id = Some("sess".into());
     t.depends_on = vec![dep.id];
     t.result = Some("done".into());

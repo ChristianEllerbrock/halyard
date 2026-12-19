@@ -66,13 +66,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libssl-dev pkg-config clang
       - name: Build
-        run: cargo build --release -p orchestrator --target ${{ matrix.target }}
+        run: cargo build --release -p halyard --target ${{ matrix.target }}
       - name: Binary size
         run: |
-          ls -lh target/${{ matrix.target }}/release/orchestrator
-          size=$(ls -lh target/${{ matrix.target }}/release/orchestrator | awk '{print $5}')
+          ls -lh target/${{ matrix.target }}/release/halyard
+          size=$(ls -lh target/${{ matrix.target }}/release/halyard | awk '{print $5}')
           echo "| ${{ matrix.target }} | $size |" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: orchestrator-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/orchestrator
+          name: halyard-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/halyard
