@@ -274,6 +274,7 @@ impl Render for SettingsPanel {
         let mut col = div()
             .w_full()
             .max_w(px(720.))
+            .flex_none()
             .p_4()
             .flex()
             .flex_col()
@@ -511,7 +512,8 @@ impl Render for SettingsPanel {
             .text_sm()
             .text_color(theme.foreground)
             .flex()
-            .justify_center()
+            .flex_col()
+            .items_center()
             .child(col)
     }
 }
