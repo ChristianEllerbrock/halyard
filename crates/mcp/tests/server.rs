@@ -523,3 +523,105 @@ async fn wait_for_tasks_reports_a_merge_the_user_approves_later() {
     assert_eq!(v["merges"], serde_json::json!([]), "{v}");
     server.shutdown();
 }
+
+/// Line-based JSON-RPC client over the stdio bridge.
+struct BridgeClient {
+    write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    read: tokio::io::Lines<tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+}
+
+impl BridgeClient {
+    fn start(url: String, token: String) -> Self {
+        use tokio::io::AsyncBufReadExt;
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (br, bw) = tokio::io::split(theirs);
+        tokio::spawn(async move { orch_mcp::bridge::bridge(&url, &token, br, bw).await });
+        let (r, w) = tokio::io::split(ours);
+        Self {
+            write: w,
+            read: tokio::io::BufReader::new(r).lines(),
+        }
+    }
+
+    async fn send(&mut self, v: serde_json::Value) {
+        use tokio::io::AsyncWriteExt;
+        self.write
+            .write_all(format!("{v}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    async fn recv(&mut self) -> serde_json::Value {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(20), self.read.next_line())
+            .await
+            .expect("bridge reply in time")
+            .unwrap()
+            .expect("bridge open");
+        serde_json::from_str(&line).unwrap()
+    }
+}
+
+fn init_msg() -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"}
+        }
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stdio_bridge_reaches_the_tools() {
+    let (_rt, _p, server) = start().await;
+    let mut c = BridgeClient::start(server.url(), server.token.clone());
+    c.send(init_msg()).await;
+    let init = c.recv().await;
+    assert_eq!(init["id"], 1, "{init}");
+    assert!(init["result"]["serverInfo"].is_object(), "{init}");
+    c.send(serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        .await;
+    c.send(serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+        .await;
+    let tools = c.recv().await;
+    assert_eq!(tools["id"], 2, "{tools}");
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"create_task") && names.contains(&"merge_task"),
+        "{names:?}"
+    );
+    c.send(serde_json::json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "list_agents", "arguments": {}}
+    }))
+    .await;
+    let agents = c.recv().await;
+    assert_eq!(agents["id"], 3, "{agents}");
+    assert!(
+        agents["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("fake")
+    );
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stdio_bridge_answers_errors_as_json_rpc() {
+    let (_rt, _p, server) = start().await;
+    let mut c = BridgeClient::start(server.url(), "wrong".into());
+    c.send(init_msg()).await;
+    let r = c.recv().await;
+    assert_eq!(r["id"], 1, "{r}");
+    assert!(
+        r["error"]["message"].as_str().unwrap().contains("401"),
+        "{r}"
+    );
+    server.shutdown();
+}

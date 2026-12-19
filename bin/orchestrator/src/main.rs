@@ -11,7 +11,8 @@ Usage:
   orchestrator --version           print the version
   orchestrator --help              print this help
   orchestrator run <repo-path> <goal...> [--orchestrator <agent-name>] [--auto-merge]
-                                   run an orchestration headless from the terminal";
+                                   run an orchestration headless from the terminal
+  orchestrator mcp-stdio           MCP stdio bridge to the app (used by orchestrator CLIs)";
 
 fn main() -> ExitCode {
     // Agents we start (also inside terminal panes, which inherit our environment) must not
@@ -36,6 +37,26 @@ fn main() -> ExitCode {
         Command::Help => {
             println!("{USAGE}");
             ExitCode::SUCCESS
+        }
+        Command::McpStdio => {
+            // stdout carries the protocol: no tracing output there.
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    eprintln!("error: could not start async runtime: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            match rt.block_on(orch_mcp::bridge::run_stdio_from_env()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e:#}");
+                    ExitCode::from(1)
+                }
+            }
         }
         Command::Gui { open } => {
             init_tracing();

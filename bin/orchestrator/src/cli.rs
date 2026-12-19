@@ -10,6 +10,8 @@ pub enum Command {
     },
     Version,
     Help,
+    /// MCP stdio bridge to the app's server for CLIs without HTTP MCP config per session.
+    McpStdio,
     Run {
         repo: PathBuf,
         goal: String,
@@ -28,6 +30,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         "--version" | "-V" => Ok(Command::Version),
         "--help" | "-h" | "help" => Ok(Command::Help),
         "run" => parse_run(args),
+        "mcp-stdio" => match args.next() {
+            None => Ok(Command::McpStdio),
+            Some(extra) => Err(format!("unexpected argument '{extra}'")),
+        },
         other if other.starts_with('-') => Err(format!("unknown flag '{other}'")),
         path => match args.next() {
             None => Ok(Command::Gui {
@@ -73,6 +79,12 @@ mod tests {
 
     fn p(args: &[&str]) -> Result<Command, String> {
         parse(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn mcp_stdio_takes_no_arguments() {
+        assert_eq!(p(&["mcp-stdio"]), Ok(Command::McpStdio));
+        assert!(p(&["mcp-stdio", "x"]).is_err());
     }
 
     #[test]

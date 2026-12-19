@@ -3,6 +3,7 @@
 //! One server per open project, on `127.0.0.1:<random port>/mcp`, protected by a random
 //! bearer token (any local process could otherwise start agents with auto-approve).
 
+pub mod bridge;
 pub mod launcher;
 mod tools;
 

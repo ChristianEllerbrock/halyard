@@ -12,12 +12,12 @@ orch-agents = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["net", "io-std", "io-util"] }
 tracing = { workspace = true }
 uuid = { workspace = true }
 rmcp = { version = "3.16", default-features = false, features = ["server", "macros", "schemars", "transport-streamable-http-server"] }
-hyper = { version = "1", features = ["server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio", "service"] }
+hyper = { version = "1", features = ["server", "client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service", "client-legacy", "http1"] }
 tokio-util = "0.7"
 http = "1"
 http-body-util = "0.1"
