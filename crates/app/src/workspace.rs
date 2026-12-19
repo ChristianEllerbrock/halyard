@@ -12,8 +12,9 @@ use gpui_kit::base::dock::{DockArea, DockLayout, DockPlacement, PaneRef, PanelId
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::TitleBar;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
 use gpui_kit::component::dock::{DockSkin, Panel, panel_handle};
+use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render,
     Styled as _, Window, div, prelude::FluentBuilder as _, px,
@@ -413,9 +414,84 @@ impl Workspace {
         cx.notify();
     }
 
+    /// "Start orchestrator · <agent>": starts the project's orchestrator agent; the arrow
+    /// picks another agent, remembers it for the project and starts it.
+    fn start_button(
+        &self,
+        project: ProjectId,
+        current: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let names: Vec<String> = self
+            .model
+            .read(cx)
+            .agents()
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        let current = current.to_string();
+        let this = cx.entity().downgrade();
+        DropdownButton::new("start-orchestrator")
+            .primary()
+            .small()
+            .button(
+                Button::new("start-orchestrator-main")
+                    .label(format!("Start orchestrator \u{b7} {current}"))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.start_orchestrator(window, cx)),
+                    ),
+            )
+            .menu_accessibility_label("Choose the orchestrator agent")
+            .dropdown_menu(move |mut menu, _, _| {
+                menu = menu.label("Start with");
+                for name in &names {
+                    let (this, name) = (this.clone(), name.clone());
+                    menu = menu.item(
+                        PopupMenuItem::new(name.clone())
+                            .checked(name == current)
+                            .on_click(move |_, window, cx| {
+                                let name = name.clone();
+                                let _ = this.update(cx, |this, cx| {
+                                    this.start_with(project, &name, window, cx)
+                                });
+                            }),
+                    );
+                }
+                let this = this.clone();
+                menu.separator()
+                    .item(
+                        PopupMenuItem::new("Connect agents\u{2026}").on_click(move |_, _, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                this.model
+                                    .update(cx, |m, cx| m.open(OpenTarget::Settings, cx))
+                            });
+                        }),
+                    )
+            })
+    }
+
+    /// Make `agent` the project's orchestrator agent, then start it.
+    fn start_with(
+        &mut self,
+        project: ProjectId,
+        agent: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = self
+            .model
+            .update(cx, |m, cx| m.set_orchestrator_agent(project, agent, cx))
+        {
+            self.error = Some(format!("{e:#}"));
+            cx.notify();
+            return;
+        }
+        self.start_orchestrator(window, cx);
+    }
+
     fn toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.model.read(cx);
-        let theme = cx.theme();
+        let theme = cx.theme().clone();
         let project = model
             .selected_project()
             .and_then(|id| model.project(id))
@@ -480,20 +556,19 @@ impl Workspace {
             .when_some(self.error.clone(), |el, e| {
                 el.child(div().text_sm().text_color(theme.danger).child(e))
             })
-            .when(project.is_some() && !shown, |el| {
+            .when(started && !shown, |el| {
                 el.child(
-                    Button::new("start-orchestrator")
+                    Button::new("show-orchestrator")
                         .primary()
-                        .label(if started {
-                            "Show orchestrator"
-                        } else {
-                            "Start orchestrator"
-                        })
+                        .label("Show orchestrator")
                         .small()
                         .on_click(
                             cx.listener(|this, _, window, cx| this.start_orchestrator(window, cx)),
                         ),
                 )
+            })
+            .when_some(project.as_ref().filter(|_| !started), |el, p| {
+                el.child(self.start_button(p.id, &p.orchestrator_agent, cx))
             })
             .child(
                 Button::new("open-settings")

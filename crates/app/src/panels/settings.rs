@@ -1,5 +1,5 @@
-//! Center tab: configured agents (can they be the orchestrator? connect/disconnect them)
-//! and the orchestrator agent of the selected project.
+//! Center tab: configured agents (can they be the orchestrator? connect/disconnect them).
+//! The orchestrator agent is chosen on the toolbar's Start orchestrator button.
 
 use crate::state::{AppModel, ModelEvent};
 use gpui_kit::base::dock::PanelEvent;
@@ -84,7 +84,6 @@ struct Card {
 pub struct SettingsPanel {
     model: Entity<AppModel>,
     cards: HashMap<String, Card>,
-    project_error: Option<String>,
     focus_handle: FocusHandle,
 }
 
@@ -104,7 +103,6 @@ impl SettingsPanel {
         let mut this = Self {
             model,
             cards: HashMap::new(),
-            project_error: None,
             focus_handle: cx.focus_handle(),
         };
         for agent in this.model.read(cx).agents() {
@@ -200,19 +198,6 @@ impl SettingsPanel {
             });
         })
         .detach();
-        cx.notify();
-    }
-
-    fn set_orchestrator(
-        &mut self,
-        project: orch_core::model::ProjectId,
-        name: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let res = self
-            .model
-            .update(cx, |m, cx| m.set_orchestrator_agent(project, name, cx));
-        self.project_error = res.err().map(|e| format!("{e:#}"));
         cx.notify();
     }
 }
@@ -456,52 +441,6 @@ impl Render for SettingsPanel {
                 el = el.child(b);
             }
             col = col.child(el);
-        }
-
-        // Project section.
-        let model = self.model.read(cx);
-        let project = model
-            .selected_project()
-            .and_then(|id| model.project(id).cloned());
-        if let Some(p) = project {
-            col = col.child(section_title(format!("Orchestrator for {}", p.name), muted));
-            let mut row = div().flex().flex_wrap().gap_2();
-            for (ix, agent) in agents.iter().enumerate() {
-                let name = agent.name.clone();
-                let id = p.id;
-                let mut b = Button::new(("orch-agent", ix))
-                    .small()
-                    .label(agent.name.clone())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.set_orchestrator(id, &name, cx)
-                    }));
-                b = if agent.name == p.orchestrator_agent {
-                    b.primary()
-                } else {
-                    b.ghost()
-                };
-                row = row.child(b);
-            }
-            col = col.child(row).child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("Takes effect the next time you start the orchestrator."),
-            );
-            let not_ready = self
-                .cards
-                .get(&p.orchestrator_agent)
-                .and_then(|c| c.link.as_ref())
-                .is_some_and(|l| !l.is_ready());
-            if not_ready {
-                col = col.child(div().text_xs().text_color(theme.yellow).child(format!(
-                    "{} is not connected yet \u{2014} connect it above first.",
-                    p.orchestrator_agent
-                )));
-            }
-            if let Some(e) = &self.project_error {
-                col = col.child(div().text_sm().text_color(theme.red).child(e.clone()));
-            }
         }
 
         div()
