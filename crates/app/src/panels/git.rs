@@ -2,8 +2,10 @@
 
 use crate::state::{AppModel, ModelEvent, OpenTarget};
 use chrono::{DateTime, Utc};
+use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
@@ -12,11 +14,54 @@ use gpui_kit::gpui::{
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Task, Window, div,
 };
-use orch_core::model::ProjectId;
-use orch_git::{Commit, FileStatus, Repo};
+use orch_core::model::{ProjectId, Task as CoreTask, TaskId, TaskState};
+use orch_git::{Commit, FileStatus, MergeOutcome, Repo};
 use std::time::Duration;
 
 const MAX_COMMITS: usize = 50;
+
+/// Tasks with an open (unmerged) branch that is still worth looking at.
+fn open_branches<'a>(tasks: &[&'a CoreTask]) -> Vec<&'a CoreTask> {
+    tasks
+        .iter()
+        .copied()
+        .filter(|t| {
+            t.branch.is_some()
+                && t.merged_commit.is_none()
+                && matches!(
+                    t.state,
+                    TaskState::Running | TaskState::Review | TaskState::Failed
+                )
+        })
+        .collect()
+}
+
+/// A one-line merge result shown at the top of the task branches section.
+struct MergeMsg {
+    text: String,
+    ok: bool,
+}
+
+fn merge_message(title: &str, res: anyhow::Result<MergeOutcome>) -> MergeMsg {
+    match res {
+        Ok(MergeOutcome::Merged { .. }) => MergeMsg {
+            text: format!("Merged {title}"),
+            ok: true,
+        },
+        Ok(MergeOutcome::UpToDate) => MergeMsg {
+            text: "Nothing to merge".into(),
+            ok: false,
+        },
+        Ok(MergeOutcome::Conflict { files }) => MergeMsg {
+            text: format!("Conflict in {} file(s)", files.len()),
+            ok: false,
+        },
+        Err(e) => MergeMsg {
+            text: format!("{e:#}"),
+            ok: false,
+        },
+    }
+}
 
 struct Snapshot {
     branch: String,
@@ -44,6 +89,7 @@ pub struct GitPanel {
     project: Option<ProjectId>,
     data: Option<Result<Snapshot, String>>,
     generation: u64,
+    merge_msg: Option<MergeMsg>,
     _load: Option<Task<()>>,
     focus_handle: FocusHandle,
 }
@@ -61,6 +107,7 @@ impl GitPanel {
                     | ModelEvent::TaskChanged(_)
             ) {
                 this.refresh(cx);
+                cx.notify();
             }
         })
         .detach();
@@ -78,6 +125,7 @@ impl GitPanel {
             project: None,
             data: None,
             generation: 0,
+            merge_msg: None,
             _load: None,
             focus_handle: cx.focus_handle(),
         };
@@ -111,6 +159,20 @@ impl GitPanel {
                 }
             });
         }));
+    }
+
+    fn merge(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        let title = self
+            .model
+            .read(cx)
+            .task(id)
+            .map(|t| t.title.clone())
+            .unwrap_or_default();
+        let res = self.model.update(cx, |m, _| m.merge_task(id));
+        let msg = merge_message(&title, res);
+        self.merge_msg = Some(msg);
+        self.refresh(cx);
+        cx.notify();
     }
 
     fn open(&mut self, target: OpenTarget, cx: &mut Context<Self>) {
@@ -219,17 +281,22 @@ impl Render for GitPanel {
                         .text_ellipsis()
                         .whitespace_nowrap()
                         .font_family(theme.mono_font_family.clone())
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(Icon::new(IconName::GitBranch).small().text_color(muted))
                         .child(if branch.is_empty() {
                             SharedString::from("Git")
                         } else {
-                            SharedString::from(format!("\u{2387} {branch}"))
+                            SharedString::from(branch)
                         }),
                 )
                 .child(
                     Button::new("git-refresh")
                         .ghost()
                         .xsmall()
-                        .label("Refresh")
+                        .icon(IconName::RefreshCw)
+                        .tooltip("Refresh")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh(cx))),
                 ),
         );
@@ -335,6 +402,98 @@ impl Render for GitPanel {
                     );
                 }
 
+                let all_tasks = self.model.read(cx).tasks_of(project);
+                let branches = open_branches(&all_tasks);
+                root = root.child(section_title(
+                    format!("Task branches ({})", branches.len()),
+                    muted,
+                ));
+                if let Some(m) = &self.merge_msg {
+                    root = root.child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .text_color(if m.ok { theme.green } else { theme.red })
+                            .child(SharedString::from(m.text.clone())),
+                    );
+                }
+                if branches.is_empty() {
+                    root = root.child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_color(muted)
+                            .child("No open task branches"),
+                    );
+                }
+                for (i, t) in branches.iter().enumerate() {
+                    let id = t.id;
+                    let dot = match t.state {
+                        TaskState::Running => theme.blue,
+                        TaskState::Review => theme.yellow,
+                        _ => theme.red,
+                    };
+                    let review = t.state == TaskState::Review;
+                    let model = self.model.clone();
+                    let mut row = div()
+                        .id(("git-task", i))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.list_hover))
+                        .child(div().flex_none().size_2().rounded_full().bg(dot))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(SharedString::from(t.title.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(SharedString::from(format!(
+                                            "{} \u{b7} {}",
+                                            t.agent,
+                                            t.branch.clone().unwrap_or_default()
+                                        ))),
+                                ),
+                        );
+                    if review {
+                        row = row.child(
+                            Button::new(("git-task-merge", i))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::GitMerge)
+                                .label("Merge")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.merge(id, cx);
+                                })),
+                        );
+                    }
+                    root = root.child(row.on_click(move |_: &ClickEvent, _, cx| {
+                        model.update(cx, |m, cx| {
+                            m.select_task(Some(id), cx);
+                            m.open(OpenTarget::TaskDiff { task: id }, cx);
+                        });
+                    }));
+                }
+
                 root = root.child(section_title("Commits".into(), muted));
                 if snap.commits.is_empty() {
                     root = root.child(
@@ -407,5 +566,63 @@ impl Render for GitPanel {
                 root
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use orch_core::model::AgentMode;
+
+    fn task(state: TaskState, branch: Option<&str>, merged: Option<&str>) -> CoreTask {
+        let now = Utc::now();
+        CoreTask {
+            id: TaskId::new(),
+            project_id: ProjectId::new(),
+            title: "t".into(),
+            description: String::new(),
+            agent: "a".into(),
+            mode: AgentMode::default(),
+            state,
+            branch: branch.map(Into::into),
+            worktree: None,
+            session_id: None,
+            depends_on: vec![],
+            result: None,
+            error: None,
+            cost_usd: None,
+            merged_commit: merged.map(Into::into),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn filters_open_branches() {
+        let a = task(TaskState::Review, Some("orch/a"), None);
+        let b = task(TaskState::Review, None, None);
+        let c = task(TaskState::Review, Some("orch/c"), Some("abc"));
+        let d = task(TaskState::Running, Some("orch/d"), None);
+        let e = task(TaskState::Failed, Some("orch/e"), None);
+        let all = [&a, &b, &c, &d, &e];
+        let got = open_branches(&all);
+        let ids: Vec<_> = got.iter().map(|t| t.id).collect();
+        assert_eq!(ids, [a.id, d.id, e.id]);
+    }
+
+    #[test]
+    fn merge_messages() {
+        let m = merge_message("x", Ok(MergeOutcome::UpToDate));
+        assert_eq!(m.text, "Nothing to merge");
+        let m = merge_message(
+            "x",
+            Ok(MergeOutcome::Conflict {
+                files: vec!["a".into()],
+            }),
+        );
+        assert_eq!(m.text, "Conflict in 1 file(s)");
+        assert!(!m.ok);
+        assert!(merge_message("x", Ok(MergeOutcome::Merged { commit: "c".into() })).ok);
     }
 }
