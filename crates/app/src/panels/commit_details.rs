@@ -293,7 +293,7 @@ impl CommitDetailsView {
             _ => None,
         };
         let path = f.path.clone();
-        let hover_bg = theme.muted.opacity(0.5);
+        let hover_bg = theme.list_active.opacity(0.5);
         div()
             .id(("file", index))
             .flex()
@@ -305,8 +305,8 @@ impl CommitDetailsView {
             .rounded_sm()
             .text_sm()
             .cursor_pointer()
-            .when(selected, |d| d.bg(theme.muted))
-            .hover(move |s| s.bg(hover_bg))
+            .when(selected, |d| d.bg(theme.primary.opacity(0.25)))
+            .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
             .child(
                 div()
                     .w_4()

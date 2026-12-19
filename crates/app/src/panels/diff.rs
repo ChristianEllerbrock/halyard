@@ -22,6 +22,10 @@ pub struct DiffPanel {
     state: Entity<DiffState>,
     /// `None` until the first load finishes.
     loaded: Option<Result<Summary, String>>,
+    /// Set when new content arrives: the diff widget sizes its rows from the
+    /// viewport it measured in the previous frame, so a freshly shown diff needs
+    /// one more frame or it stays as narrow as its longest line.
+    relayout: bool,
     generation: u64,
     /// Raw patch text behind the shown files, to skip no-op reloads.
     last_text: Option<String>,
@@ -95,6 +99,7 @@ impl DiffPanel {
             target,
             state: cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx)),
             loaded: None,
+            relayout: false,
             generation: 0,
             last_text: None,
             _load: None,
@@ -198,6 +203,7 @@ impl DiffPanel {
                                 this.state.update(cx, |s, cx| s.set_files(files, cx));
                                 this.last_text = Some(text);
                                 this.loaded = Some(Ok(summary));
+                                this.relayout = true;
                             }
                             Err(e) => {
                                 this.last_text = None;
@@ -269,7 +275,10 @@ impl Focusable for DiffPanel {
 }
 
 impl Render for DiffPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.relayout) {
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
         let theme = cx.theme().clone();
         let summary = match &self.loaded {
             Some(Ok(s)) => format!("{} files, +{} \u{2212}{}", s.files, s.added, s.removed),

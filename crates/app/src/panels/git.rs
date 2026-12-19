@@ -407,11 +407,11 @@ impl Render for GitPanel {
                 root = root
                     .child(
                         div().px_2().pt_2().child(
-                            Button::new("git-open-history")
+                            Button::new("git-open-graph")
                                 .primary()
                                 .xsmall()
                                 .icon(IconName::GitBranch)
-                                .label("Open History")
+                                .label("Open Graph")
                                 .on_click(
                                     cx.listener(|this, _: &ClickEvent, _, cx| this.show(None, cx)),
                                 ),
