@@ -33,6 +33,23 @@ pub enum ModelEvent {
     MergeRequested(TaskId),
     /// Show something in a center tab (the workspace opens it, or selects it if open).
     Open(OpenTarget),
+    /// Show a diff in the single preview tab, replacing what it showed (like Zed's preview
+    /// tabs). A target already open in its own tab is selected instead.
+    Preview(OpenTarget),
+}
+
+/// A row of the History view: the uncommitted changes, or a commit.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum HistoryRev {
+    Wip,
+    Commit(String),
+}
+
+/// The selected History row; the inspector shows its details.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitSelection {
+    pub project: ProjectId,
+    pub rev: HistoryRev,
 }
 
 /// What a center tab shows. Equal targets share one tab.
@@ -45,12 +62,17 @@ pub enum OpenTarget {
         project: ProjectId,
         path: Option<String>,
     },
-    /// What one commit changed. `title` is shown on the tab (e.g. short id + subject).
+    /// What one commit changed: all files, or one (`old_path` is a rename's source).
+    /// `title` is shown on the tab (e.g. short id + subject, or the file name).
     CommitDiff {
         project: ProjectId,
         commit: String,
         title: String,
+        path: Option<String>,
+        old_path: Option<String>,
     },
+    /// The project's commit graph across all branches.
+    History { project: ProjectId },
     /// A task's changes: its branch while in review, the merge once merged.
     TaskDiff { task: TaskId },
     /// The settings tab (agents, orchestrator choice).
@@ -95,6 +117,7 @@ pub struct AppModel {
     tasks: HashMap<TaskId, Task>,
     selected_project: Option<ProjectId>,
     selected_task: Option<TaskId>,
+    selected_commit: Option<CommitSelection>,
     pending_merges: HashMap<TaskId, oneshot::Sender<bool>>,
     approvals: mpsc::UnboundedSender<MergeRequest>,
     orchestrators: HashMap<ProjectId, OrchestratorSession>,
@@ -155,6 +178,7 @@ impl AppModel {
             tasks,
             selected_project,
             selected_task: None,
+            selected_commit: None,
             pending_merges: HashMap::new(),
             approvals,
             orchestrators: HashMap::new(),
@@ -241,6 +265,24 @@ impl AppModel {
         v
     }
 
+    /// The task behind a `halyard/<short>` branch or a "[halyard task <short>]" commit.
+    pub fn task_by_short(&self, project: ProjectId, short: &str) -> Option<&Task> {
+        self.tasks
+            .values()
+            .find(|t| t.project_id == project && t.id.short() == short)
+    }
+
+    /// The task a branch name belongs to (`halyard/<short>`).
+    pub fn task_for_branch(&self, project: ProjectId, branch: &str) -> Option<&Task> {
+        self.task_by_short(project, branch.strip_prefix("halyard/")?)
+    }
+
+    /// The task that made a commit, from the "[halyard task <short>]" marker in its subject.
+    pub fn task_for_commit_subject(&self, project: ProjectId, subject: &str) -> Option<&Task> {
+        let rest = subject.rsplit_once("[halyard task ")?.1;
+        self.task_by_short(project, rest.strip_suffix(']')?)
+    }
+
     pub fn task(&self, id: TaskId) -> Option<&Task> {
         self.tasks.get(&id)
     }
@@ -272,6 +314,7 @@ impl AppModel {
         if self.selected_project != Some(id) {
             self.selected_project = Some(id);
             self.selected_task = None;
+            self.selected_commit = None;
             cx.emit(ModelEvent::SelectionChanged);
             cx.notify();
         }
@@ -285,9 +328,35 @@ impl AppModel {
                 self.selected_project = Some(t.project_id);
             }
             self.selected_task = id;
+            if id.is_some() {
+                self.selected_commit = None;
+            }
             cx.emit(ModelEvent::SelectionChanged);
             cx.notify();
         }
+    }
+
+    pub fn selected_commit(&self) -> Option<&CommitSelection> {
+        self.selected_commit.as_ref()
+    }
+
+    /// Select a History row (or none). Selecting a commit deselects the task, so the
+    /// inspector shows the commit.
+    pub fn select_commit(&mut self, sel: Option<CommitSelection>, cx: &mut Context<Self>) {
+        if self.selected_commit != sel {
+            if let Some(sel) = &sel {
+                self.selected_project = Some(sel.project);
+                self.selected_task = None;
+            }
+            self.selected_commit = sel;
+            cx.emit(ModelEvent::SelectionChanged);
+            cx.notify();
+        }
+    }
+
+    /// Show `target` in the preview tab (see [`ModelEvent::Preview`]).
+    pub fn preview(&mut self, target: OpenTarget, cx: &mut Context<Self>) {
+        cx.emit(ModelEvent::Preview(target));
     }
 
     /// Ask the workspace to show `target` in a center tab.

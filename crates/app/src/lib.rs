@@ -1,6 +1,7 @@
 //! GPUI user interface.
 
 mod format;
+mod graph;
 mod panels;
 pub mod state;
 mod workspace;

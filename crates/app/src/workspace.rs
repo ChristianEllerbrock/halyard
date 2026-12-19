@@ -3,8 +3,8 @@
 
 use crate::format::fmt_tokens;
 use crate::panels::{
-    BoardPanel, CodePanel, DiffPanel, FilesPanel, GitPanel, InspectorPanel, ProjectsPanel,
-    SettingsPanel, TerminalPanel, ThreadPanel,
+    BoardPanel, CodePanel, DiffPanel, FilesPanel, GitPanel, HistoryPanel, InspectorPanel,
+    ProjectsPanel, SettingsPanel, TerminalPanel, ThreadPanel,
 };
 use crate::state::{AppModel, Lane, ModelEvent, OpenTarget};
 use gpui_kit::assets::IconName;
@@ -28,6 +28,8 @@ pub struct Workspace {
     /// Center tabs by what they show; a closed tab is noticed and opened anew.
     threads: HashMap<TaskId, PanelId>,
     tabs: HashMap<OpenTarget, PanelId>,
+    /// The tab that file clicks in the History details reuse.
+    preview: Option<(PanelId, Entity<DiffPanel>)>,
     orchestrator_terms: HashMap<ProjectId, Entity<TerminalPanel>>,
     error: Option<String>,
 }
@@ -88,6 +90,7 @@ impl Workspace {
                         }
                     }
                     ModelEvent::Open(target) => this.open_target(target.clone(), window, cx),
+                    ModelEvent::Preview(target) => this.preview(target.clone(), window, cx),
                     ModelEvent::Agent(_) => return,
                     _ => {}
                 }
@@ -101,6 +104,7 @@ impl Workspace {
             dock,
             threads: HashMap::new(),
             tabs: HashMap::new(),
+            preview: None,
             orchestrator_terms: HashMap::new(),
             error: None,
         }
@@ -134,6 +138,10 @@ impl Workspace {
                 panel_handle(cx.new(|cx| CodePanel::new(root, path, window, cx)))
             }
             OpenTarget::Settings => panel_handle(cx.new(|cx| SettingsPanel::new(window, cx))),
+            OpenTarget::History { project } => {
+                let project = *project;
+                panel_handle(cx.new(|cx| HistoryPanel::new(project, window, cx)))
+            }
             _ => {
                 let t = target.clone();
                 panel_handle(cx.new(|cx| DiffPanel::new(t, window, cx)))
@@ -141,6 +149,25 @@ impl Workspace {
         };
         let id = self.add_center(panel, window, cx);
         self.tabs.insert(target, id);
+    }
+
+    /// Show a diff in the preview tab, creating it if needed. A target that has its own tab
+    /// is selected there instead.
+    fn preview(&mut self, target: OpenTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.tabs.get(&target).copied()
+            && self.select_tab(id, window, cx)
+        {
+            return;
+        }
+        if let Some((id, panel)) = self.preview.clone()
+            && self.select_tab(id, window, cx)
+        {
+            panel.update(cx, |p, cx| p.set_target(target, cx));
+            return;
+        }
+        let panel = cx.new(|cx| DiffPanel::new(target, window, cx));
+        let id = self.add_center(panel_handle(panel.clone()), window, cx);
+        self.preview = Some((id, panel));
     }
 
     /// Select a tab if the dock still holds it (the user may have closed it).

@@ -1,5 +1,6 @@
 //! Left dock panel: the selected project's branch, uncommitted changes and recent commits; a click opens a diff tab.
 
+use crate::format::relative_time;
 use crate::state::{AppModel, ModelEvent, OpenTarget};
 use chrono::{DateTime, Utc};
 use gpui_kit::assets::IconName;
@@ -182,21 +183,6 @@ impl GitPanel {
 
     fn open(&mut self, target: OpenTarget, cx: &mut Context<Self>) {
         self.model.update(cx, |m, cx| m.open(target, cx));
-    }
-}
-
-fn relative_time(iso: &str) -> String {
-    let Ok(t) = DateTime::parse_from_rfc3339(iso) else {
-        return String::new();
-    };
-    let secs = (Utc::now() - t.with_timezone(&Utc)).num_seconds().max(0);
-    match secs {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{}m ago", secs / 60),
-        3600..=86399 => format!("{}h ago", secs / 3600),
-        86400..=2591999 => format!("{}d ago", secs / 86400),
-        2592000..=31535999 => format!("{}mo ago", secs / 2592000),
-        _ => format!("{}y ago", secs / 31536000),
     }
 }
 
@@ -562,6 +548,8 @@ impl Render for GitPanel {
                                         project,
                                         commit: commit.clone(),
                                         title: title.clone(),
+                                        path: None,
+                                        old_path: None,
                                     },
                                     cx,
                                 )

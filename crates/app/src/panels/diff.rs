@@ -63,16 +63,7 @@ impl DiffPanel {
                 })
                 .detach();
             }
-            OpenTarget::WorkingDiff { .. } => {
-                _poll = Some(cx.spawn(async move |this, cx| {
-                    loop {
-                        cx.background_executor().timer(Duration::from_secs(5)).await;
-                        if this.update(cx, |this, cx| this.reload(cx)).is_err() {
-                            break;
-                        }
-                    }
-                }));
-            }
+            OpenTarget::WorkingDiff { .. } => _poll = Some(Self::poll(cx)),
             _ => {}
         }
         let mut this = Self {
@@ -88,6 +79,36 @@ impl DiffPanel {
         };
         this.reload(cx);
         this
+    }
+
+    /// Working changes have no event when they change: reload every few seconds.
+    fn poll(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                if this.update(cx, |this, cx| this.reload(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// Show another working or commit diff in this tab (the preview tab). Task diffs keep
+    /// their own tab and are not shown here.
+    pub fn set_target(&mut self, target: OpenTarget, cx: &mut Context<Self>) {
+        if self.target == target {
+            return;
+        }
+        self._poll = matches!(target, OpenTarget::WorkingDiff { .. }).then(|| Self::poll(cx));
+        self.target = target;
+        self.loaded = None;
+        self.last_text = None;
+        self.reload(cx);
+        cx.notify();
+    }
+
+    pub fn target(&self) -> &OpenTarget {
+        &self.target
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -113,10 +134,19 @@ impl DiffPanel {
                             repo.diff_working(path.as_deref())
                                 .map_err(|e| e.to_string())?
                         }
-                        OpenTarget::CommitDiff { commit, .. } => {
+                        OpenTarget::CommitDiff {
+                            commit,
+                            path,
+                            old_path,
+                            ..
+                        } => {
                             let root = root.ok_or("project not found")?;
                             let repo = Repo::open(&root).map_err(|e| e.to_string())?;
-                            repo.show(&commit).map_err(|e| e.to_string())?
+                            match path {
+                                Some(path) => repo.show_file(&commit, &path, old_path.as_deref()),
+                                None => repo.show(&commit),
+                            }
+                            .map_err(|e| e.to_string())?
                         }
                         OpenTarget::TaskDiff { task } => {
                             rt.diff(task).map_err(|e| format!("{e:#}"))?
