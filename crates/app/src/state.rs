@@ -397,6 +397,26 @@ impl AppModel {
         self.rt.diff(id)
     }
 
+    /// [`Self::merge_task`] on a worker thread, so git does not block the UI.
+    pub fn merge_task_async(
+        &self,
+        id: TaskId,
+    ) -> impl std::future::Future<Output = Result<orch_git::MergeOutcome>> + 'static {
+        let rt = self.rt.clone();
+        let job = self.tokio.spawn_blocking(move || rt.merge_task(id));
+        async move { job.await.map_err(|e| anyhow!("merge failed: {e}"))? }
+    }
+
+    /// [`Self::diff`] on a worker thread.
+    pub fn diff_async(
+        &self,
+        id: TaskId,
+    ) -> impl std::future::Future<Output = Result<String>> + 'static {
+        let rt = self.rt.clone();
+        let job = self.tokio.spawn_blocking(move || rt.diff(id));
+        async move { job.await.map_err(|e| anyhow!("diff failed: {e}"))? }
+    }
+
     /// Answer a pending merge request from the orchestrator.
     pub fn answer_merge(&mut self, id: TaskId, approve: bool, cx: &mut Context<Self>) {
         if let Some(reply) = self.pending_merges.remove(&id) {

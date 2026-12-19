@@ -32,6 +32,8 @@ pub struct InspectorPanel {
     show_diff: bool,
     /// The shown task's diff, loaded once when "Show diff" is clicked.
     diff: Option<Result<String, String>>,
+    diff_loading: bool,
+    merging: bool,
     focus_handle: FocusHandle,
 }
 
@@ -50,6 +52,8 @@ impl InspectorPanel {
             message: None,
             show_diff: false,
             diff: None,
+            diff_loading: false,
+            merging: false,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -77,14 +81,47 @@ impl InspectorPanel {
     }
 
     fn merge(&mut self, id: TaskId, cx: &mut Context<Self>) {
-        match self.model.update(cx, |m, _| m.merge_task(id)) {
-            Ok(MergeOutcome::Merged { .. }) => self.set_msg("Merged ✓", false, cx),
-            Ok(MergeOutcome::UpToDate) => self.set_msg("Nothing to merge", false, cx),
-            Ok(MergeOutcome::Conflict { files }) => {
-                self.set_msg(format!("Conflict in: {}", files.join(", ")), true, cx)
-            }
-            Err(e) => self.set_msg(format!("{e:#}"), true, cx),
+        if self.merging {
+            return;
         }
+        self.merging = true;
+        self.set_msg("Merging…", false, cx);
+        let job = self.model.read(cx).merge_task_async(id);
+        cx.spawn(async move |this, cx| {
+            let res = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.merging = false;
+                match res {
+                    Ok(MergeOutcome::Merged { .. }) => this.set_msg("Merged ✓", false, cx),
+                    Ok(MergeOutcome::UpToDate) => this.set_msg("Nothing to merge", false, cx),
+                    Ok(MergeOutcome::Conflict { files }) => {
+                        this.set_msg(format!("Conflict in: {}", files.join(", ")), true, cx)
+                    }
+                    Err(e) => this.set_msg(format!("{e:#}"), true, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Load the shown task's diff off the UI thread.
+    fn load_diff(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        if self.diff_loading {
+            return;
+        }
+        self.diff_loading = true;
+        let job = self.model.read(cx).diff_async(id);
+        cx.spawn(async move |this, cx| {
+            let res = job.await.map_err(|e| format!("{e:#}"));
+            let _ = this.update(cx, |this, cx| {
+                this.diff_loading = false;
+                if this.shown == Some(id) {
+                    this.diff = Some(res);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 }
 
@@ -360,8 +397,7 @@ impl InspectorPanel {
                 move |this, _: &ClickEvent, _, cx| {
                     this.show_diff = !this.show_diff;
                     if this.show_diff && this.diff.is_none() {
-                        this.diff =
-                            Some(this.model.read(cx).diff(id).map_err(|e| format!("{e:#}")));
+                        this.load_diff(id, cx);
                     }
                     cx.notify();
                 },
@@ -388,13 +424,13 @@ impl InspectorPanel {
         }
 
         if can_diff && self.show_diff {
-            let diff = self.diff.clone().unwrap_or_else(|| Ok(String::new()));
-            col = col.child(match diff {
-                Err(e) => div().text_sm().text_color(theme.red).child(e),
-                Ok(text) if text.trim().is_empty() => {
+            col = col.child(match self.diff.clone() {
+                None => div().text_sm().text_color(muted).child("Loading diff…"),
+                Some(Err(e)) => div().text_sm().text_color(theme.red).child(e),
+                Some(Ok(text)) if text.trim().is_empty() => {
                     div().text_sm().text_color(muted).child("(no changes)")
                 }
-                Ok(text) => {
+                Some(Ok(text)) => {
                     let (files, added, removed) = diff_summary(&text);
                     let mut lines = div()
                         .id("diff-lines")
