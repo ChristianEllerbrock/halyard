@@ -8,19 +8,36 @@ use crate::panels::{
 };
 use crate::state::{AppModel, Lane, ModelEvent, OpenTarget};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::dock::{DockArea, DockLayout, DockPlacement, PanelId, PanelView};
+use gpui_kit::base::dock::{DockArea, DockLayout, DockPlacement, PaneRef, PanelId, PanelView};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dock::{DockSkin, panel_handle};
+use gpui_kit::component::dock::{DockSkin, Panel, panel_handle};
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render,
     Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use orch_core::model::{ProjectId, TaskId};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
+
+type RemoveTab = Rc<dyn Fn(&mut DockArea, &mut Window, &mut Context<DockArea>)>;
+
+/// A project's center tab, kept alive while it is out of the dock.
+struct OwnedTab {
+    project: ProjectId,
+    view: Arc<dyn PanelView>,
+    /// Takes the tab out of the dock (removal needs the typed entity).
+    remove: RemoveTab,
+}
+
+#[derive(Default)]
+struct Stash {
+    tabs: Vec<PanelId>,
+    active: Option<PanelId>,
+}
 
 pub struct Workspace {
     model: Entity<AppModel>,
@@ -28,8 +45,16 @@ pub struct Workspace {
     /// Center tabs by what they show; a closed tab is noticed and opened anew.
     threads: HashMap<TaskId, PanelId>,
     tabs: HashMap<OpenTarget, PanelId>,
-    /// The tab that file clicks in the History details reuse.
-    preview: Option<(PanelId, Entity<DiffPanel>)>,
+    /// Per project, the tab that file clicks in the History details reuse.
+    preview: HashMap<ProjectId, (PanelId, Entity<DiffPanel>)>,
+    /// Center tabs that belong to a project. Only the selected project's tabs are in the
+    /// dock; switching projects takes the others out and keeps them here for later.
+    owned: HashMap<PanelId, OwnedTab>,
+    /// Per project, its tabs in order and the active one, while another project is shown.
+    stashed: HashMap<ProjectId, Stash>,
+    /// The project whose tabs are in the dock.
+    shown_project: Option<ProjectId>,
+    board: PanelId,
     orchestrator_terms: HashMap<ProjectId, Entity<TerminalPanel>>,
     error: Option<String>,
 }
@@ -44,6 +69,7 @@ impl Workspace {
         let files = cx.new(|cx| FilesPanel::new(window, cx));
         let git = cx.new(|cx| GitPanel::new(window, cx));
         let board = cx.new(BoardPanel::new);
+        let board_id = PanelId::from(board.entity_id());
         let inspector = cx.new(InspectorPanel::new);
         let shell = cx.new(|cx| TerminalPanel::shell("Shell", shell_cwd(), cx));
 
@@ -83,6 +109,10 @@ impl Workspace {
             &model,
             window,
             |this, model, event: &ModelEvent, window, cx| {
+                if matches!(event, ModelEvent::Agent(_)) {
+                    return;
+                }
+                this.sync_project(window, cx);
                 match event {
                     ModelEvent::SelectionChanged => {
                         if let Some(task) = model.read(cx).selected_task() {
@@ -104,7 +134,11 @@ impl Workspace {
             dock,
             threads: HashMap::new(),
             tabs: HashMap::new(),
-            preview: None,
+            preview: HashMap::new(),
+            owned: HashMap::new(),
+            stashed: HashMap::new(),
+            shown_project: None,
+            board: board_id,
             orchestrator_terms: HashMap::new(),
             error: None,
         }
@@ -117,57 +151,69 @@ impl Workspace {
         {
             return;
         }
-        let panel = panel_handle(cx.new(|cx| ThreadPanel::new(task, window, cx)));
-        let id = self.add_center(panel, window, cx);
+        let project = self.model.read(cx).task(task).map(|t| t.project_id);
+        let panel = cx.new(|cx| ThreadPanel::new(task, window, cx));
+        let id = self.add_center(panel, project, window, cx);
         self.threads.insert(task, id);
     }
 
     /// Show `target` in a center tab, opening it if it is not open.
     fn open_target(&mut self, target: OpenTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self.target_project(&target, cx);
+        self.show_project(project, window, cx);
         if let Some(id) = self.tabs.get(&target).copied()
             && self.select_tab(id, window, cx)
         {
             return;
         }
-        let panel = match &target {
-            OpenTarget::File { project, path } => {
-                let Some(root) = self.model.read(cx).project_root(*project) else {
+        let id = match &target {
+            OpenTarget::File { project: p, path } => {
+                let Some(root) = self.model.read(cx).project_root(*p) else {
                     return;
                 };
                 let path = path.clone();
-                panel_handle(cx.new(|cx| CodePanel::new(root, path, window, cx)))
+                let panel = cx.new(|cx| CodePanel::new(root, path, window, cx));
+                self.add_center(panel, project, window, cx)
             }
-            OpenTarget::Settings => panel_handle(cx.new(|cx| SettingsPanel::new(window, cx))),
-            OpenTarget::History { project } => {
-                let project = *project;
-                panel_handle(cx.new(|cx| HistoryPanel::new(project, window, cx)))
+            OpenTarget::Settings => {
+                let panel = cx.new(|cx| SettingsPanel::new(window, cx));
+                self.add_center(panel, project, window, cx)
+            }
+            OpenTarget::History { project: p } => {
+                let p = *p;
+                let panel = cx.new(|cx| HistoryPanel::new(p, window, cx));
+                self.add_center(panel, project, window, cx)
             }
             _ => {
                 let t = target.clone();
-                panel_handle(cx.new(|cx| DiffPanel::new(t, window, cx)))
+                let panel = cx.new(|cx| DiffPanel::new(t, window, cx));
+                self.add_center(panel, project, window, cx)
             }
         };
-        let id = self.add_center(panel, window, cx);
         self.tabs.insert(target, id);
     }
 
     /// Show a diff in the preview tab, creating it if needed. A target that has its own tab
     /// is selected there instead.
     fn preview(&mut self, target: OpenTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self.target_project(&target, cx);
+        self.show_project(project, window, cx);
         if let Some(id) = self.tabs.get(&target).copied()
             && self.select_tab(id, window, cx)
         {
             return;
         }
-        if let Some((id, panel)) = self.preview.clone()
+        if let Some((id, panel)) = project.and_then(|p| self.preview.get(&p).cloned())
             && self.select_tab(id, window, cx)
         {
             panel.update(cx, |p, cx| p.set_target(target, cx));
             return;
         }
         let panel = cx.new(|cx| DiffPanel::new(target, window, cx));
-        let id = self.add_center(panel_handle(panel.clone()), window, cx);
-        self.preview = Some((id, panel));
+        let id = self.add_center(panel.clone(), project, window, cx);
+        if let Some(p) = project {
+            self.preview.insert(p, (id, panel));
+        }
     }
 
     /// Select a tab if the dock still holds it (the user may have closed it).
@@ -181,17 +227,124 @@ impl Workspace {
         })
     }
 
-    fn add_center(
+    /// Add a center tab; one with a project is hidden while another project is shown.
+    fn add_center<P: Panel>(
         &mut self,
-        panel: Arc<dyn PanelView>,
+        panel: Entity<P>,
+        project: Option<ProjectId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PanelId {
-        let id = panel.panel_id(cx);
+        let view = panel_handle(panel.clone());
+        let id = view.panel_id(cx);
+        if let Some(project) = project {
+            let remove = Rc::new(
+                move |area: &mut DockArea, window: &mut Window, cx: &mut Context<DockArea>| {
+                    area.remove_panel(panel.clone(), window, cx)
+                },
+            );
+            self.owned.insert(
+                id,
+                OwnedTab {
+                    project,
+                    view: view.clone(),
+                    remove,
+                },
+            );
+        }
         self.dock.update(cx, |area, cx| {
-            area.add_panel_view(panel, DockPlacement::Center, None, window, cx);
+            area.add_panel_view(view, DockPlacement::Center, None, window, cx);
         });
         id
+    }
+
+    /// The project a center tab for `target` belongs to.
+    fn target_project(&self, target: &OpenTarget, cx: &Context<Self>) -> Option<ProjectId> {
+        match target {
+            OpenTarget::File { project, .. }
+            | OpenTarget::WorkingDiff { project, .. }
+            | OpenTarget::CommitDiff { project, .. }
+            | OpenTarget::History { project } => Some(*project),
+            OpenTarget::TaskDiff { task } => self.model.read(cx).task(*task).map(|t| t.project_id),
+            OpenTarget::Settings => None,
+        }
+    }
+
+    /// Make `project` the selected one (if given), so its tab opens among its siblings.
+    fn show_project(
+        &mut self,
+        project: Option<ProjectId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(p) = project
+            && self.model.read(cx).selected_project() != Some(p)
+        {
+            self.model.update(cx, |m, cx| m.select_project(p, cx));
+            self.sync_project(window, cx);
+        }
+    }
+
+    /// Show only the selected project's center tabs: stash the others, restore its own.
+    fn sync_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.model.read(cx).selected_project() else {
+            return;
+        };
+        if self.shown_project == Some(project) {
+            return;
+        }
+        self.shown_project = Some(project);
+
+        // Forget tabs the user closed (neither in the dock nor stashed).
+        let (in_dock, actives) = {
+            let area = self.dock.read(cx);
+            let mut ids = Vec::new();
+            let mut actives = Vec::new();
+            if let Some(tree) = area.layout(DockPlacement::Center) {
+                ids = tree.panels().collect();
+                tree.root().walk(&mut |node| {
+                    if let PaneRef::Tabs { panels, active_ix } = node.kind()
+                        && let Some(id) = panels.get(active_ix)
+                    {
+                        actives.push(*id);
+                    }
+                });
+            }
+            (ids, actives)
+        };
+        let stashed: Vec<PanelId> = self.stashed.values().flat_map(|s| s.tabs.clone()).collect();
+        self.owned
+            .retain(|id, _| in_dock.contains(id) || stashed.contains(id));
+
+        // Take out every tab of another project.
+        let leaving: Vec<PanelId> = in_dock
+            .iter()
+            .copied()
+            .filter(|id| self.owned.get(id).is_some_and(|t| t.project != project))
+            .collect();
+        for id in &leaving {
+            let tab = &self.owned[id];
+            let stash = self.stashed.entry(tab.project).or_default();
+            stash.tabs.push(*id);
+            if actives.contains(id) {
+                stash.active = Some(*id);
+            }
+            let remove = tab.remove.clone();
+            self.dock.update(cx, |area, cx| remove(area, window, cx));
+        }
+
+        // Bring back this project's tabs.
+        let back = self.stashed.remove(&project).unwrap_or_default();
+        for id in &back.tabs {
+            if let Some(tab) = self.owned.get(id) {
+                let view = tab.view.clone();
+                self.dock.update(cx, |area, cx| {
+                    area.add_panel_view(view, DockPlacement::Center, None, window, cx)
+                });
+            }
+        }
+        let active = back.active.unwrap_or(self.board);
+        self.select_tab(active, window, cx);
     }
 
     /// Start the selected project's orchestrator in a bottom terminal tab.
