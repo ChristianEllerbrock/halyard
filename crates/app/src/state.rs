@@ -39,6 +39,15 @@ pub enum ModelEvent {
     /// The project's working tree, index or commits changed through Halyard; git views
     /// reload now instead of at their next poll.
     RepoChanged(ProjectId),
+    /// The center tab on display changed between the Board, a Graph and anything else.
+    CenterViewChanged,
+}
+
+/// A center view the sidebar links to, while it is the displayed tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CenterView {
+    Board,
+    Graph(ProjectId),
 }
 
 /// A row of the History view: the uncommitted changes, or a commit.
@@ -123,6 +132,7 @@ pub struct AppModel {
     selected_project: Option<ProjectId>,
     selected_task: Option<TaskId>,
     selected_commit: Option<CommitSelection>,
+    center_view: Option<CenterView>,
     pending_merges: HashMap<TaskId, oneshot::Sender<bool>>,
     approvals: mpsc::UnboundedSender<MergeRequest>,
     orchestrators: HashMap<ProjectId, OrchestratorSession>,
@@ -184,6 +194,7 @@ impl AppModel {
             selected_project,
             selected_task: None,
             selected_commit: None,
+            center_view: None,
             pending_merges: HashMap::new(),
             approvals,
             orchestrators: HashMap::new(),
@@ -337,6 +348,27 @@ impl AppModel {
                 self.selected_commit = None;
             }
             cx.emit(ModelEvent::SelectionChanged);
+            cx.notify();
+        }
+    }
+
+    pub fn center_view(&self) -> Option<CenterView> {
+        self.center_view
+    }
+
+    /// A Board or Graph tab reports that it is (`shown`) or stopped being the displayed tab.
+    /// Stopping clears only that view, so the order of the two reports does not matter.
+    pub fn set_center_view(&mut self, view: CenterView, shown: bool, cx: &mut Context<Self>) {
+        let next = if shown {
+            Some(view)
+        } else if self.center_view == Some(view) {
+            None
+        } else {
+            return;
+        };
+        if next != self.center_view {
+            self.center_view = next;
+            cx.emit(ModelEvent::CenterViewChanged);
             cx.notify();
         }
     }

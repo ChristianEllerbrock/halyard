@@ -2,7 +2,7 @@
 
 use crate::format::{initials, lane_color, relative_time, status_color};
 use crate::graph::{self, Row};
-use crate::state::{AppModel, CommitSelection, HistoryRev, ModelEvent};
+use crate::state::{AppModel, CenterView, CommitSelection, HistoryRev, ModelEvent};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
@@ -244,6 +244,18 @@ impl HistoryPanel {
 impl gpui_kit::base::dock::Panel for HistoryPanel {
     fn panel_name(&self) -> &'static str {
         "history"
+    }
+
+    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        let view = CenterView::Graph(self.project);
+        self.model
+            .update(cx, |m, cx| m.set_center_view(view, active, cx));
+    }
+
+    fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let view = CenterView::Graph(self.project);
+        self.model
+            .update(cx, |m, cx| m.set_center_view(view, false, cx));
     }
 }
 

@@ -1,7 +1,7 @@
 //! Left dock panel: the selected project (a switcher to change or add one), its Board and
 //! Graph, and its tasks.
 
-use crate::state::{AppModel, ModelEvent, OpenTarget};
+use crate::state::{AppModel, CenterView, ModelEvent, OpenTarget};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
@@ -107,7 +107,7 @@ impl Panel for ProjectsPanel {
     }
 
     fn tab_name(&self, _: &App) -> Option<SharedString> {
-        Some("Projects".into())
+        Some("Project".into())
     }
 }
 
@@ -127,9 +127,11 @@ impl ProjectsPanel {
         icon: IconName,
         label: &'static str,
         target: OpenTarget,
+        view: CenterView,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
+        let active = self.model.read(cx).center_view() == Some(view);
         div()
             .id(id)
             .flex()
@@ -139,7 +141,10 @@ impl ProjectsPanel {
             .px_3()
             .py_1()
             .cursor_pointer()
-            .hover(|d| d.bg(theme.list_active.opacity(0.5)))
+            .when(active, |d| d.bg(theme.list_active))
+            .when(!active, |d| {
+                d.hover(|d| d.bg(theme.list_active.opacity(0.5)))
+            })
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let t = target.clone();
                 this.model.update(cx, |m, cx| m.open(t, cx));
@@ -264,6 +269,7 @@ impl ProjectsPanel {
                 IconName::SquareKanban,
                 "Board",
                 OpenTarget::Board,
+                CenterView::Board,
                 cx,
             ))
             .when_some(selected_project, |d, project| {
@@ -272,6 +278,7 @@ impl ProjectsPanel {
                     IconName::GitGraph,
                     "Graph",
                     OpenTarget::History { project },
+                    CenterView::Graph(project),
                     cx,
                 ))
             });
