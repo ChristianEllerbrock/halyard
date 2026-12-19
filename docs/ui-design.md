@@ -3,12 +3,15 @@
 These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (agent panel, git and parallel-agents docs) on 2026-12-18. Both are used only as inspiration: we copy no branding, assets or names.
 
 ## Layout (dock)
-- **Left: Projects sidebar.** Projects are listed with their tasks underneath, grouped under project headers (as in Zed's Threads Sidebar and orchestrator.inc's Projects list). The orchestrator session is pinned first in each project. Each task row shows a status dot, the agent name and the title.
-- **Center: tabs.** Each project has a **Board** tab, and each opened task gets a **Thread** tab. Later milestones add Diff/Review and Code tabs.
+- **Left: Project sidebar** (tabs Project, Files, Git), showing only the selected project. The Project tab has a project switcher (its menu lists all projects and "Add project…"), the fixed entries **Board** and **Graph**, then the project's tasks (status dot, agent, title).
+- **Center: tabs** of the selected project only: Board, Graph, task threads, diffs and files. Switching projects hides the other projects' tabs and brings back this project's. Board, Shell and the side panels have no close button; every other tab does.
 - **Right: Inspector** for the selected task: state, agent, branch, cost, changed files (diff stat), and actions (Merge, Send follow-up, Cancel, Retry). This follows orchestrator.inc's Summary tab.
 - **Bottom: Terminals.** One tab for the orchestrator CLI and one per interactive agent.
 - **Status bar:** the counts of running and needs-you tasks, the MCP server status and the total cost.
 - **Keyboard-first:** a command palette on cmd-k/cmd-shift-p. Every action is reachable from it.
+
+## Visual conventions
+- **Selection highlight:** every selected or active row uses `format::selection_bg(theme)`, the theme's primary color at 25 % opacity. That covers sidebar entries (Board, Graph), tasks, files in the Files tree, Git navigator rows, the selected Graph row and files in the commit details. Do not use `theme.list_active`/`list_hover` or `theme.muted` for selection: they are too faint on the dark panels. A selected row shows no hover effect, so the hover color cannot hide the selection.
 
 ## Board
 - Lanes are **derived** from task state rather than stored separately (as orchestrator.inc does):

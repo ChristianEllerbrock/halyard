@@ -1,6 +1,7 @@
 //! Left dock panel: a navigator over the selected project's branches, task branches, remotes and
 //! tags; a click opens the History tab and selects the row.
 
+use crate::format::selection_bg;
 use crate::state::{AppModel, CommitSelection, HistoryRev, ModelEvent, OpenTarget};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
@@ -129,6 +130,9 @@ pub struct GitPanel {
     merge_msg: Option<MergeMsg>,
     remotes_open: bool,
     tags_open: bool,
+    /// The ref row clicked last ("<section>:<name>"); it stays highlighted while the
+    /// commit it selected is still the selected one.
+    clicked: Option<String>,
     _load: Option<Task<()>>,
     focus_handle: FocusHandle,
 }
@@ -170,6 +174,7 @@ impl GitPanel {
             merge_msg: None,
             remotes_open: false,
             tags_open: false,
+            clicked: None,
             _load: None,
             focus_handle: cx.focus_handle(),
         };
@@ -224,6 +229,12 @@ impl GitPanel {
         .detach();
     }
 
+    /// The Graph row selected in this panel's project, if any.
+    fn selected_rev(&self, cx: &App) -> Option<HistoryRev> {
+        let sel = self.model.read(cx).selected_commit()?;
+        (Some(sel.project) == self.project).then(|| sel.rev.clone())
+    }
+
     /// Open the History tab and select a row in it.
     fn show(&mut self, rev: Option<HistoryRev>, cx: &mut Context<Self>) {
         let Some(project) = self.project else { return };
@@ -243,11 +254,15 @@ impl GitPanel {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let theme = cx.theme().clone();
+        let rev = self.selected_rev(cx);
         entries
             .iter()
             .enumerate()
             .map(|(i, (e, current))| {
                 let id = e.id.clone();
+                let key = format!("{prefix}:{}", e.name);
+                let active = self.clicked.as_deref() == Some(key.as_str())
+                    && rev == Some(HistoryRev::Commit(id.clone()));
                 div()
                     .id((prefix, i))
                     .flex()
@@ -256,7 +271,8 @@ impl GitPanel {
                     .h(px(24.))
                     .px_2()
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme.list_hover))
+                    .when(active, |d| d.bg(selection_bg(&theme)))
+                    .when(!active, |d| d.hover(|s| s.bg(theme.list_hover)))
                     .child(div().w_4().flex_none().when(*current, |d| {
                         d.child(Icon::new(IconName::Check).small().text_color(theme.green))
                     }))
@@ -271,6 +287,7 @@ impl GitPanel {
                             .child(SharedString::from(e.name.clone())),
                     )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.clicked = Some(key.clone());
                         this.show(Some(HistoryRev::Commit(id.clone())), cx)
                     }))
                     .into_any_element()
@@ -387,6 +404,8 @@ impl Render for GitPanel {
             ),
             Some(Ok(snap)) => {
                 let n = snap.changes;
+                let wip_active = self.selected_rev(cx) == Some(HistoryRev::Wip);
+                let selected_task = self.model.read(cx).selected_task();
                 let branch_rows = self.ref_rows("git-branch", &snap.refs.branches, cx);
                 let remote_entries: Vec<(RefEntry, bool)> = snap
                     .refs
@@ -435,7 +454,8 @@ impl Render for GitPanel {
                             .h(px(24.))
                             .px_2()
                             .cursor_pointer()
-                            .hover(|s| s.bg(theme.list_hover))
+                            .when(wip_active, |d| d.bg(selection_bg(&theme)))
+                            .when(!wip_active, |d| d.hover(|s| s.bg(theme.list_hover)))
                             .child("Uncommitted changes")
                             .child(div().text_xs().text_color(muted).child(if n == 0 {
                                 "clean".to_string()
@@ -487,6 +507,7 @@ impl Render for GitPanel {
                         _ => theme.red,
                     };
                     let review = t.state == TaskState::Review;
+                    let task_active = selected_task == Some(id);
                     let model = self.model.clone();
                     let mut row = div()
                         .id(("git-task", i))
@@ -496,7 +517,8 @@ impl Render for GitPanel {
                         .px_2()
                         .py_1()
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme.list_hover))
+                        .when(task_active, |d| d.bg(selection_bg(&theme)))
+                        .when(!task_active, |d| d.hover(|s| s.bg(theme.list_hover)))
                         .child(div().flex_none().size_2().rounded_full().bg(dot))
                         .child(
                             div()

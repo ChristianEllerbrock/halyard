@@ -1,6 +1,6 @@
 //! Left dock panel: the selected project's files as a tree (respects .gitignore); a click opens the file in a code tab.
 
-use crate::format::status_color;
+use crate::format::{selection_bg, status_color};
 use crate::state::{AppModel, ModelEvent, OpenTarget};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::actions::Confirm;
@@ -378,7 +378,7 @@ impl Render for FilesPanel {
                             .update(cx, |m, cx| m.open(OpenTarget::File { project, path }, cx));
                     }
                 })
-                .child(tree(&self.tree, move |ix, entry, _selected, _, _| {
+                .child(tree(&self.tree, move |ix, entry, selected, _, _| {
                     let item = entry.item();
                     let is_folder = entry.is_folder();
                     let chevron = if !is_folder {
@@ -413,7 +413,7 @@ impl Render for FilesPanel {
                         .items_center()
                         .gap_1()
                         .w_full()
-                        .pl(px(entry.depth() as f32 * 12.0))
+                        .pl(px(8.0 + entry.depth() as f32 * 12.0))
                         .text_sm()
                         .text_color(fg)
                         .child(chevron)
@@ -446,7 +446,13 @@ impl Render for FilesPanel {
                                     .bg(dirty_color),
                             )
                         });
-                    let mut li = ListItem::new(ix).h(px(24.)).px_2().child(row);
+                    // The highlight sits on the row, which fills the item: ListItem paints
+                    // its own (faint) selection color over any background given to it.
+                    let row = row
+                        .h(px(24.))
+                        .pr_2()
+                        .when(selected, |d| d.bg(selection_bg(&theme)));
+                    let mut li = ListItem::new(ix).h(px(24.)).px_0().py_0().child(row);
                     if !is_folder && let Some(project) = project {
                         li = li.on_click(move |_, _, cx| {
                             let target = OpenTarget::File {
