@@ -186,6 +186,7 @@ impl Render for GitPanel {
         let mut root = div()
             .id("git-panel")
             .size_full()
+            .bg(theme.sidebar)
             .overflow_y_scroll()
             .text_sm()
             .text_color(theme.foreground)

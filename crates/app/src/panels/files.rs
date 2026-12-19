@@ -8,9 +8,8 @@ use gpui_kit::component::dock::Panel;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::tree::{TreeItem, TreeState, tree};
 use gpui_kit::gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Task, Window, div, px,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Task, Window, div, px,
 };
 use orch_core::model::ProjectId;
 use std::collections::BTreeMap;
@@ -228,7 +227,6 @@ impl Render for FilesPanel {
             let project = self.project;
             let fg = theme.foreground;
             let muted = theme.muted_foreground;
-            let hover = theme.list_hover;
             div()
                 .flex_1()
                 .min_h_0()
@@ -262,7 +260,7 @@ impl Render for FilesPanel {
                             model.update(cx, |m, cx| m.open(target, cx));
                         });
                     }
-                    li.hover(|s| s.bg(hover))
+                    li
                 }))
                 .into_any_element()
         };
