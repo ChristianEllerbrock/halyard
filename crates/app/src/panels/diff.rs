@@ -30,11 +30,35 @@ pub struct DiffPanel {
     focus_handle: FocusHandle,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Summary {
     files: usize,
     added: usize,
     removed: usize,
+    /// Set when no file has content changes (pure renames or mode changes): what to say
+    /// instead of an empty diff view.
+    only_meta: Option<String>,
+}
+
+/// "Renamed a.txt → b.txt" lines for files without content changes, if that is all there is.
+fn only_meta(files: &[DiffFile]) -> Option<String> {
+    if files.is_empty()
+        || files
+            .iter()
+            .any(|f| f.additions() > 0 || f.deletions() > 0 || f.is_binary())
+    {
+        return None;
+    }
+    let lines: Vec<String> = files
+        .iter()
+        .map(|f| match (f.original_path(), f.modified_path()) {
+            (Some(old), Some(new)) if old != new => format!("Renamed {old} \u{2192} {new}"),
+            (None, _) => format!("Added empty file {}", f.path()),
+            (_, None) => format!("Deleted empty file {}", f.path()),
+            _ => format!("{}: no content changes", f.path()),
+        })
+        .collect();
+    Some(format!("{}\n(no content changes)", lines.join("\n")))
 }
 
 fn truncate(s: &str, n: usize) -> String {
@@ -169,6 +193,7 @@ impl DiffPanel {
                                     files: files.len(),
                                     added: files.iter().map(|f| f.additions()).sum(),
                                     removed: files.iter().map(|f| f.deletions()).sum(),
+                                    only_meta: only_meta(&files),
                                 };
                                 this.state.update(cx, |s, cx| s.set_files(files, cx));
                                 this.last_text = Some(text);
@@ -307,6 +332,10 @@ impl Render for DiffPanel {
             None => centered("Loading\u{2026}".into(), theme.muted_foreground),
             Some(Err(e)) => centered(e.clone().into(), theme.red),
             Some(Ok(s)) if s.files == 0 => centered("No changes".into(), theme.muted_foreground),
+            Some(Ok(Summary {
+                only_meta: Some(text),
+                ..
+            })) => centered(text.clone().into(), theme.muted_foreground),
             Some(Ok(_)) => div()
                 .flex_1()
                 .min_h_0()
@@ -322,5 +351,21 @@ impl Render for DiffPanel {
             .bg(theme.background)
             .child(toolbar)
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pure_rename_is_described_instead_of_shown() {
+        let patch = "diff --git a/a.txt b/alpha.txt\nsimilarity index 100%\nrename from a.txt\nrename to alpha.txt\n";
+        let files = DiffFile::parse(patch).unwrap();
+        let text = only_meta(&files).expect("rename only");
+        assert!(text.contains("Renamed a.txt \u{2192} alpha.txt"), "{text}");
+
+        let patch = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-x\n+y\n";
+        assert_eq!(only_meta(&DiffFile::parse(patch).unwrap()), None);
     }
 }
