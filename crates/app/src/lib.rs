@@ -64,7 +64,19 @@ fn apply_theme(cx: &mut App) {
 
 // Icons we use that the kit's default bundle leaves out (it embeds only what its own
 // components draw). Add a name here when an icon renders blank.
-gpui_kit::assets::icon_assets!(ExtraIcons, [Columns2, GitBranch, GitMerge, Rows2]);
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [
+        ChevronsUpDown,
+        Columns2,
+        FolderPlus,
+        GitBranch,
+        GitGraph,
+        GitMerge,
+        Rows2,
+        SquareKanban
+    ]
+);
 
 /// The kit's default assets plus [`ExtraIcons`].
 struct AppAssets;

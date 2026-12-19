@@ -80,6 +80,8 @@ pub enum OpenTarget {
     TaskDiff { task: TaskId },
     /// The settings tab (agents, orchestrator choice).
     Settings,
+    /// The board, which always shows the selected project.
+    Board,
 }
 
 /// A request from the MCP server's approver, answered on the GPUI side.

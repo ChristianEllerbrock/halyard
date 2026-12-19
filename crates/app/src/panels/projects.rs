@@ -1,10 +1,15 @@
-//! Left dock panel: projects with their tasks underneath.
+//! Left dock panel: the selected project (a switcher to change or add one), its Board and
+//! Graph, and its tasks.
 
-use crate::state::{AppModel, ModelEvent};
+use crate::state::{AppModel, ModelEvent, OpenTarget};
+use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Icon;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::gpui::{
     App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
@@ -115,12 +120,48 @@ impl Focusable for ProjectsPanel {
 }
 
 impl ProjectsPanel {
+    /// One navigation row (Board, Graph) with an icon.
+    fn nav_row(
+        &self,
+        id: &'static str,
+        icon: IconName,
+        label: &'static str,
+        target: OpenTarget,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        div()
+            .id(id)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .cursor_pointer()
+            .hover(|d| d.bg(theme.list_active.opacity(0.5)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let t = target.clone();
+                this.model.update(cx, |m, cx| m.open(t, cx));
+            }))
+            .child(Icon::new(icon).small().text_color(theme.muted_foreground))
+            .child(div().text_sm().child(label))
+    }
+
     fn render_body(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
         let model = self.model.clone();
         let m = model.read(cx);
         let selected_project = m.selected_project();
         let selected_task = m.selected_task();
+        let projects: Vec<(ProjectId, String)> = m
+            .projects()
+            .iter()
+            .map(|p| (p.id, p.name.clone()))
+            .collect();
+        let current = selected_project
+            .and_then(|id| m.project(id))
+            .map(|p| p.name.clone());
 
         struct TaskRow {
             id: TaskId,
@@ -128,159 +169,182 @@ impl ProjectsPanel {
             agent: String,
             title: String,
         }
-        struct ProjectRow {
-            id: ProjectId,
-            name: String,
-            tasks: Vec<TaskRow>,
-        }
-        let rows: Vec<ProjectRow> = m
-            .projects()
-            .iter()
-            .map(|p| {
-                let mut tasks = m.tasks_of(p.id);
+        let tasks: Vec<TaskRow> = selected_project
+            .map(|pid| {
+                let mut tasks = m.tasks_of(pid);
                 tasks.reverse();
-                ProjectRow {
-                    id: p.id,
-                    name: p.name.clone(),
-                    tasks: tasks
-                        .into_iter()
-                        .take(MAX_TASKS)
-                        .map(|t| TaskRow {
-                            id: t.id,
-                            state: t.state,
-                            agent: t.agent.clone(),
-                            title: truncate_chars(&t.title, MAX_TITLE),
-                        })
-                        .collect(),
-                }
+                tasks
+                    .into_iter()
+                    .take(MAX_TASKS)
+                    .map(|t| TaskRow {
+                        id: t.id,
+                        state: t.state,
+                        agent: t.agent.clone(),
+                        title: truncate_chars(&t.title, MAX_TITLE),
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
 
-        let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .pl_3()
-            .pr_1()
-            .py_1()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("PROJECTS"),
-            )
-            .child(
-                Button::new("add-project")
-                    .ghost()
-                    .compact()
-                    .label("+")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_folder(cx))),
-            );
-
-        let mut list = div()
-            .id("projects-list")
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .overflow_y_scroll();
-
-        if rows.is_empty() {
-            list = list.child(
-                div()
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_color(theme.muted_foreground)
-                            .child("No projects yet"),
-                    )
-                    .child(
-                        Button::new("add-project-empty")
-                            .label("Add project…")
-                            .on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| this.pick_folder(cx)),
-                            ),
-                    ),
-            );
+        if projects.is_empty() {
+            return div()
+                .size_full()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_color(theme.muted_foreground)
+                        .child("No projects yet"),
+                )
+                .child(
+                    Button::new("add-project-empty")
+                        .label("Add project\u{2026}")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_folder(cx))),
+                )
+                .when_some(self.error.clone(), |d, e| {
+                    d.child(div().text_xs().text_color(theme.red).child(e))
+                });
         }
 
-        for row in rows {
-            let pid = row.id;
-            let is_sel = selected_project == Some(pid) && selected_task.is_none();
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("project-{pid}")))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .px_3()
-                    .py_1()
-                    .cursor_pointer()
-                    .when(is_sel, |d| d.bg(theme.list_active))
-                    .hover(|d| d.bg(theme.list_active.opacity(0.5)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.model.update(cx, |m, cx| m.select_project(pid, cx));
-                    }))
-                    .child(div().text_color(theme.muted_foreground).child("▸"))
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .font_weight(gpui_kit::gpui::FontWeight::MEDIUM)
-                            .child(row.name),
-                    ),
-            );
-            for t in row.tasks {
-                let tid = t.id;
-                let sel = selected_task == Some(tid);
-                list = list.child(
+        // Project switcher: the selected project, its menu lists the others and "Add project…".
+        let this = cx.entity().downgrade();
+        let switcher_model = model.clone();
+        let switcher = div().px_2().pt_2().pb_1().child(
+            Button::new("project-switcher")
+                .ghost()
+                .w_full()
+                .child(
                     div()
-                        .id(SharedString::from(format!("task-{tid}")))
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .pl_6()
-                        .pr_3()
-                        .py_0p5()
-                        .cursor_pointer()
-                        .when(sel, |d| d.bg(theme.list_active))
-                        .hover(|d| d.bg(theme.list_active.opacity(0.5)))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.model.update(cx, |m, cx| m.select_task(Some(tid), cx));
-                        }))
+                        .child(Icon::new(IconName::Folder).small())
                         .child(
                             div()
-                                .flex_none()
-                                .size(px(8.))
-                                .rounded_full()
-                                .bg(state_color(t.state, cx)),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(t.agent),
-                        )
-                        .child(div().flex_1().truncate().text_sm().child(t.title)),
-                );
-            }
+                                .truncate()
+                                .font_weight(gpui_kit::gpui::FontWeight::MEDIUM)
+                                .child(current.unwrap_or_else(|| "Choose a project".into())),
+                        ),
+                )
+                .dropdown_caret(true)
+                .tooltip("Switch project")
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (pid, name) in &projects {
+                        let (pid, model) = (*pid, switcher_model.clone());
+                        menu = menu.item(
+                            PopupMenuItem::new(name.clone())
+                                .checked(selected_project == Some(pid))
+                                .on_click(move |_, _, cx| {
+                                    model.update(cx, |m, cx| m.select_project(pid, cx));
+                                }),
+                        );
+                    }
+                    let this = this.clone();
+                    menu.separator().item(
+                        PopupMenuItem::new("Add project\u{2026}")
+                            .icon(IconName::FolderPlus)
+                            .on_click(move |_, _, cx| {
+                                let _ = this.update(cx, |this, cx| this.pick_folder(cx));
+                            }),
+                    )
+                }),
+        );
+
+        let nav = div()
+            .flex()
+            .flex_col()
+            .pb_2()
+            .child(self.nav_row(
+                "nav-board",
+                IconName::SquareKanban,
+                "Board",
+                OpenTarget::Board,
+                cx,
+            ))
+            .when_some(selected_project, |d, project| {
+                d.child(self.nav_row(
+                    "nav-graph",
+                    IconName::GitGraph,
+                    "Graph",
+                    OpenTarget::History { project },
+                    cx,
+                ))
+            });
+
+        let mut list = div()
+            .id("tasks-list")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("TASKS ({})", tasks.len())),
+            );
+        if tasks.is_empty() {
+            list = list.child(
+                div()
+                    .px_3()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("No tasks yet"),
+            );
+        }
+        for t in tasks {
+            let tid = t.id;
+            let sel = selected_task == Some(tid);
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("task-{tid}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_0p5()
+                    .cursor_pointer()
+                    .when(sel, |d| d.bg(theme.list_active))
+                    .hover(|d| d.bg(theme.list_active.opacity(0.5)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.model.update(cx, |m, cx| m.select_task(Some(tid), cx));
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(8.))
+                            .rounded_full()
+                            .bg(state_color(t.state, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(t.agent),
+                    )
+                    .child(div().flex_1().truncate().text_sm().child(t.title)),
+            );
         }
 
         div()
             .size_full()
             .flex()
             .flex_col()
-            .child(header)
+            .child(switcher)
             .when_some(self.error.clone(), |d, e| {
                 d.child(div().px_3().pb_1().text_xs().text_color(theme.red).child(e))
             })
+            .child(nav)
             .child(list)
     }
 }

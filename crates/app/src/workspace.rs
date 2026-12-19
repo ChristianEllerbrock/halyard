@@ -164,6 +164,10 @@ impl Workspace {
 
     /// Show `target` in a center tab, opening it if it is not open.
     fn open_target(&mut self, target: OpenTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if target == OpenTarget::Board {
+            self.select_tab(self.board, window, cx);
+            return;
+        }
         let project = self.target_project(&target, cx);
         self.show_project(project, window, cx);
         if let Some(id) = self.tabs.get(&target).copied()
@@ -283,7 +287,7 @@ impl Workspace {
             | OpenTarget::CommitDiff { project, .. }
             | OpenTarget::History { project } => Some(*project),
             OpenTarget::TaskDiff { task } => self.model.read(cx).task(*task).map(|t| t.project_id),
-            OpenTarget::Settings => None,
+            OpenTarget::Settings | OpenTarget::Board => None,
         }
     }
 
