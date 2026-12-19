@@ -72,6 +72,16 @@ pub struct CommitDetails {
 }
 
 impl Repo {
+    /// Every file in a commit's tree (paths with `/`, as git sorts them).
+    pub fn files_at(&self, rev: &str) -> Result<Vec<String>> {
+        let out = git(&self.root, &["ls-tree", "-r", "-z", "--name-only", rev])?;
+        Ok(out
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
     /// Up to `max` commits reachable from any branch, remote branch, tag or HEAD, in the
     /// order a graph draws them (children before parents, newest first otherwise).
     /// An empty repository gives an empty list.

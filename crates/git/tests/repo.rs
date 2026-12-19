@@ -569,3 +569,18 @@ fn staging_works_before_the_first_commit() {
     let id = repo.commit_staged("first").unwrap();
     assert_eq!(repo.head_commit().unwrap(), id);
 }
+
+#[test]
+fn files_at_lists_a_commits_whole_tree() {
+    let (_t, repo) = temp_repo();
+    let root = repo.root().to_path_buf();
+    fs::create_dir_all(root.join("src/deep")).unwrap();
+    fs::write(root.join("src/deep/x y.rs"), "x").unwrap();
+    sh(&root, &["add", "."]);
+    sh(&root, &["commit", "-qm", "more"]);
+    assert_eq!(
+        repo.files_at("HEAD").unwrap(),
+        vec!["a.txt".to_string(), "src/deep/x y.rs".to_string()]
+    );
+    assert_eq!(repo.files_at("HEAD~1").unwrap(), vec!["a.txt".to_string()]);
+}

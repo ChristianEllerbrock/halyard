@@ -56,6 +56,16 @@ Modeled on Zed's agent panel (`panels/thread.rs`, tool recognition in `panels/to
 - The header shows agent · model · branch · state · time · tokens · cost, totaled over all runs (the first and each follow-up), plus "N runs" when there are several. A failed run leaves a red "Failed" line where it ended; a successful one leaves nothing.
 - The three CLIs name tools differently (claude `Bash/Read/Edit`, grok `grep/search_replace`, agy `run_command/edit_file`); `tool_view::classify` maps them. Add a name there when a new tool shows up as a wrench.
 
+## Commit details (Inspector)
+
+Clicking a commit (or WIP) in the Graph shows it in the Inspector (`panels/commit_details.rs`, list logic in `panels/file_list.rs`), modeled on GitKraken:
+
+- Message, author, parent links, the Halyard task that made it.
+- Change summary with icons: ✎ N modified, + N added, − N deleted, → N renamed; the line totals; a button that opens all changes in one diff.
+- Toolbar: sort A→Z / Z→A, **Tree** toggle (folders instead of paths), **View all files** (commits only: every file of the commit, unchanged ones muted and not clickable; folders start folded).
+- **Filter files** narrows by path (any case); in the tree every folder opens while filtering.
+- Tree: folders first, each with its change counts (✎ 9 + 1); click a folder to fold it; Expand all / Collapse all. Lists stop at 2000 rows.
+
 ## Settings
 
 - **Global settings** (apply to every project) live in their own window, opened by the toolbar's gear button and by "Connect AIs…" in the Start orchestrator menu (`crates/app/src/settings_window.rs`). One window at a time: opening it again brings it to the front. A section list on the left (under "All projects") picks the page; today there is one, **AIs** (connect/disconnect the CLIs). New global settings get a `Section`.

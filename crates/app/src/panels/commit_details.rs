@@ -2,22 +2,26 @@
 //! files, or the uncommitted changes.
 
 use crate::format::{relative_time, selection_bg, status_color};
+use crate::panels::file_list::{self, Counts, Entry, Row};
 use crate::state::{AppModel, CommitSelection, HistoryRev, ModelEvent, OpenTarget};
 use chrono::{DateTime, Local};
 use gpui_kit::AppContext as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Disableable as _;
+use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     ClickEvent, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
-    px,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
+    Window, div, px,
 };
 use orch_git::{CommitDetails, FileChange, Repo, WorkingState};
+use std::collections::HashSet;
 use std::time::Duration;
 
 #[derive(Clone)]
@@ -41,6 +45,19 @@ enum RowKind {
     Staged,
 }
 
+impl RowKind {
+    fn id(self) -> &'static str {
+        match self {
+            RowKind::Plain => "plain",
+            RowKind::Unstaged => "unstaged",
+            RowKind::Staged => "staged",
+        }
+    }
+}
+
+/// Rows drawn at most in one file list ("View all files" of a large repository).
+const MAX_ROWS: usize = 2000;
+
 pub struct CommitDetailsView {
     model: Entity<AppModel>,
     shown: Option<CommitSelection>,
@@ -48,6 +65,18 @@ pub struct CommitDetailsView {
     data: Option<Result<Data, String>>,
     generation: u64,
     mode: ListMode,
+    /// File lists sorted Z→A.
+    sort_desc: bool,
+    /// "View all files": a commit's unchanged files too.
+    view_all: bool,
+    /// A commit's files for "View all files": (commit id, paths or why not).
+    all_files: Option<(String, Result<Vec<String>, String>)>,
+    _all_load: Option<Task<()>>,
+    /// "Filter files" (made at the first render, which has a window).
+    filter: Option<Entity<InputState>>,
+    /// Tree folders start open (or closed); `toggled` lists those switched from that.
+    open_default: bool,
+    toggled: HashSet<String>,
     /// A stage/unstage/commit operation is running.
     busy: bool,
     op_error: Option<String>,
@@ -96,6 +125,13 @@ impl CommitDetailsView {
             data: None,
             generation: 0,
             mode: ListMode::Path,
+            sort_desc: false,
+            view_all: false,
+            all_files: None,
+            _all_load: None,
+            filter: None,
+            open_default: true,
+            toggled: HashSet::new(),
             busy: false,
             op_error: None,
             summary: None,
@@ -186,7 +222,49 @@ impl CommitDetailsView {
         div().flex().flex_col().gap_2().child(header).child(list)
     }
 
-    /// "N files changed +a -r", the Path/Tree toggle and "View all".
+    /// Start reading every file of `commit` for "View all files" (once per commit).
+    fn ensure_all_files(&mut self, commit: &str, cx: &mut Context<Self>) {
+        if !self.view_all || self.all_files.as_ref().is_some_and(|(c, _)| c == commit) {
+            return;
+        }
+        let Some(root) = self
+            .shown
+            .as_ref()
+            .and_then(|s| self.model.read(cx).project_root(s.project))
+        else {
+            return;
+        };
+        let commit = commit.to_string();
+        self.all_files = Some((commit.clone(), Err("Loading\u{2026}".into())));
+        self._all_load = Some(cx.spawn(async move |this, cx| {
+            let rev = commit.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    Repo::open(&root)
+                        .and_then(|r| r.files_at(&rev))
+                        .map_err(|e| format!("{e:#}"))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.all_files.as_ref().is_some_and(|(c, _)| *c == commit) {
+                    this.all_files = Some((commit, res));
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// The filter's text, lowercased by the list.
+    fn filter_text(&self, cx: &gpui_kit::gpui::App) -> String {
+        self.filter
+            .as_ref()
+            .map(|f| f.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// GitKraken-style header: "✎ 2 modified + 1 added", then sort, Tree and "View all files"
+    /// (commits only), then the filter.
     fn files_header(
         &mut self,
         files: &[FileChange],
@@ -194,9 +272,11 @@ impl CommitDetailsView {
         cx: &mut Context<Self>,
     ) -> gpui_kit::gpui::Div {
         let theme = cx.theme().clone();
-        let (n, added, removed) = totals(files);
+        let muted = theme.muted_foreground;
+        let (_, added, removed) = totals(files);
+        let counts = Counts::of(files);
         let project = self.shown.as_ref().map(|s| s.project);
-        let view_all = commit
+        let all_changes = commit
             .map(|c| OpenTarget::CommitDiff {
                 project: project.unwrap_or_default(),
                 commit: c.id.clone(),
@@ -209,52 +289,164 @@ impl CommitDetailsView {
                 path: None,
             });
 
-        let mode_btn = |id: &'static str, label: &'static str, m: ListMode, mode: ListMode| {
-            let b = Button::new(id).small().label(label);
-            let b = if mode == m { b.primary() } else { b };
-            b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.mode = m;
-                cx.notify();
-            }))
-        };
-        div()
+        let mut summary = div()
             .flex()
             .flex_row()
             .flex_wrap()
             .items_center()
+            .gap_x_3()
+            .text_sm();
+        for (n, icon, status, label) in [
+            (counts.modified, IconName::Pencil, 'M', "modified"),
+            (counts.added, IconName::Plus, 'A', "added"),
+            (counts.deleted, IconName::Minus, 'D', "deleted"),
+            (counts.renamed, IconName::ArrowRight, 'R', "renamed"),
+        ] {
+            if n > 0 {
+                summary = summary.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Icon::new(icon)
+                                .xsmall()
+                                .text_color(status_color(status, &theme)),
+                        )
+                        .child(format!("{n} {label}")),
+                );
+            }
+        }
+        if counts.is_empty() {
+            summary = summary.child(div().text_color(muted).child("No changed files"));
+        }
+        let summary = div()
+            .flex()
+            .flex_row()
+            .items_center()
             .gap_2()
+            .child(div().flex_1().child(summary))
             .child(
                 div()
-                    .flex_1()
-                    .text_sm()
-                    .child(format!(
-                        "{n} {} changed",
-                        if n == 1 { "file" } else { "files" }
-                    ))
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .text_xs()
                     .child(div().text_color(theme.green).child(format!("+{added}")))
                     .child(
                         div()
                             .text_color(theme.red)
                             .child(format!("\u{2212}{removed}")),
-                    )
-                    .flex()
-                    .flex_row()
-                    .gap_2(),
+                    ),
             )
-            .child(mode_btn("mode-path", "Path", ListMode::Path, self.mode))
-            .child(mode_btn("mode-tree", "Tree", ListMode::Tree, self.mode))
             .child(
-                Button::new("view-all")
-                    .small()
-                    .label("View all")
+                Button::new("view-all-changes")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::FileDiff)
+                    .tooltip("Open all changes in one diff")
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        let t = view_all.clone();
+                        let t = all_changes.clone();
                         this.model.update(cx, |m, cx| m.preview(t, cx));
                     })),
+            );
+
+        let desc = self.sort_desc;
+        let tree = self.mode == ListMode::Tree;
+        let mut tools = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_x_2()
+            .gap_y_1()
+            .child(
+                Button::new("sort-files")
+                    .xsmall()
+                    .ghost()
+                    .icon(if desc {
+                        IconName::ArrowDownZA
+                    } else {
+                        IconName::ArrowUpAZ
+                    })
+                    .tooltip(if desc {
+                        "Sorted Z\u{2192}A"
+                    } else {
+                        "Sorted A\u{2192}Z"
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.sort_desc = !desc;
+                        cx.notify();
+                    })),
             )
+            .child({
+                let b = Button::new("tree-mode")
+                    .small()
+                    .icon(IconName::ListTree)
+                    .label("Tree")
+                    .tooltip(if tree {
+                        "Show files as paths"
+                    } else {
+                        "Show files in folders"
+                    });
+                let b = if tree { b.primary() } else { b.outline() };
+                b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.mode = if tree { ListMode::Path } else { ListMode::Tree };
+                    cx.notify();
+                }))
+            })
+            .child(div().flex_1().min_w(px(8.)));
+        if commit.is_some() {
+            tools = tools.child(
+                Checkbox::new("view-all-files")
+                    .checked(self.view_all)
+                    .label("View all files")
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.view_all = *checked;
+                        // All files start folded; only the changes start open.
+                        this.open_default = !*checked;
+                        this.toggled.clear();
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let mut col = div().flex().flex_col().gap_2().child(summary).child(tools);
+        if let Some(f) = &self.filter {
+            col = col.child(
+                Input::new(f)
+                    .small()
+                    .cleanable(true)
+                    .suffix(Icon::new(IconName::Search).xsmall().text_color(muted)),
+            );
+        }
+        if tree {
+            let all_open = self.open_default && self.toggled.is_empty();
+            col = col.child(
+                div()
+                    .id("expand-all")
+                    .text_xs()
+                    .text_color(muted)
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(theme.foreground))
+                    .child(if all_open {
+                        "Collapse all"
+                    } else {
+                        "Expand all"
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.open_default = !all_open;
+                        this.toggled.clear();
+                        cx.notify();
+                    })),
+            );
+        }
+        col
     }
 
-    /// The file rows, flat or as a tree depending on the toggle.
+    /// The file rows, flat or as a tree depending on the toggle; with "View all files" the
+    /// unchanged files too, muted.
     fn file_list(
         &mut self,
         files: &[FileChange],
@@ -262,33 +454,196 @@ impl CommitDetailsView {
         kind: RowKind,
         cx: &mut Context<Self>,
     ) -> gpui_kit::gpui::Div {
-        let muted = cx.theme().muted_foreground;
+        let theme = cx.theme().clone();
+        let muted = theme.muted_foreground;
+        let filter = self.filter_text(cx);
+        let all = match (commit, self.view_all, &self.all_files) {
+            (Some(c), true, Some((id, Ok(all)))) if *id == c.id => Some(all.clone()),
+            (Some(_), true, Some((_, Err(e)))) => {
+                return div().text_sm().text_color(muted).child(e.clone());
+            }
+            _ => None,
+        };
+        let entries = file_list::entries(files, all.as_deref(), &filter);
         let mut list = div().flex().flex_col();
+        if entries.is_empty() {
+            return list.child(div().text_sm().text_color(muted).child("No matching files"));
+        }
+        let mut shown = 0;
         match self.mode {
             ListMode::Path => {
-                for i in sorted_indices(files) {
-                    list = list.child(self.file_row(files, i, 0, false, commit, kind, cx));
+                for i in file_list::path_order(&entries, self.sort_desc) {
+                    if shown == MAX_ROWS {
+                        break;
+                    }
+                    shown += 1;
+                    list =
+                        list.child(self.entry_row(files, &entries[i], 0, false, commit, kind, cx));
                 }
             }
             ListMode::Tree => {
-                for row in tree_rows(files) {
+                // While filtering, every folder is open so the matches show.
+                let filtering = !filter.trim().is_empty();
+                let (default, toggled) = (self.open_default, self.toggled.clone());
+                let rows = file_list::tree_rows(&entries, files, self.sort_desc, |p| {
+                    filtering || default != toggled.contains(p)
+                });
+                for row in rows {
+                    if shown == MAX_ROWS {
+                        break;
+                    }
+                    shown += 1;
                     list = match row {
-                        TreeRow::Folder { name, depth } => list.child(
-                            div()
-                                .pl(px(16.0 * depth as f32))
-                                .py_0p5()
-                                .text_sm()
-                                .text_color(muted)
-                                .child(format!("{name}/")),
-                        ),
-                        TreeRow::File { index, depth } => {
-                            list.child(self.file_row(files, index, depth, true, commit, kind, cx))
-                        }
+                        Row::Folder {
+                            path,
+                            name,
+                            depth,
+                            open,
+                            counts,
+                        } => list.child(self.folder_row(kind, path, name, depth, open, counts, cx)),
+                        Row::File { entry, depth } => list.child(self.entry_row(
+                            files,
+                            &entries[entry],
+                            depth,
+                            true,
+                            commit,
+                            kind,
+                            cx,
+                        )),
                     };
                 }
             }
         }
+        if shown == MAX_ROWS {
+            list = list.child(div().pt_1().text_xs().text_color(muted).child(format!(
+                "Showing the first {MAX_ROWS} rows; filter to narrow down."
+            )));
+        }
         list
+    }
+
+    /// A folder of the tree: caret, name, and its change counts (✎ 9 + 1).
+    #[allow(clippy::too_many_arguments)]
+    fn folder_row(
+        &self,
+        kind: RowKind,
+        path: String,
+        name: String,
+        depth: usize,
+        open: bool,
+        counts: Counts,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let hover_bg = theme.list_active.opacity(0.5);
+        let mut badges = div().flex().flex_row().items_center().gap_2().text_xs();
+        for (n, icon, status) in [
+            (counts.modified, IconName::Pencil, 'M'),
+            (counts.added, IconName::Plus, 'A'),
+            (counts.deleted, IconName::Minus, 'D'),
+            (counts.renamed, IconName::ArrowRight, 'R'),
+        ] {
+            if n > 0 {
+                badges = badges.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_0p5()
+                        .child(
+                            Icon::new(icon)
+                                .xsmall()
+                                .text_color(status_color(status, &theme)),
+                        )
+                        .child(n.to_string()),
+                );
+            }
+        }
+        let id = SharedString::from(format!("folder-{}-{path}", kind.id()));
+        div()
+            .id(id)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .pl(px(16.0 * depth as f32))
+            .py_0p5()
+            .rounded_sm()
+            .text_sm()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .xsmall()
+                .text_color(theme.muted_foreground),
+            )
+            .child(
+                div()
+                    .text_color(if counts.is_empty() {
+                        theme.muted_foreground
+                    } else {
+                        theme.foreground
+                    })
+                    .child(name),
+            )
+            .child(badges)
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if !this.toggled.remove(&path) {
+                    this.toggled.insert(path.clone());
+                }
+                cx.notify();
+            }))
+    }
+
+    /// A changed file's row, or a muted one for a file the commit did not change.
+    #[allow(clippy::too_many_arguments)]
+    fn entry_row(
+        &self,
+        files: &[FileChange],
+        entry: &Entry,
+        depth: usize,
+        name_only: bool,
+        commit: Option<&CommitDetails>,
+        kind: RowKind,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::gpui::AnyElement {
+        if let Some(i) = entry.change {
+            return self
+                .file_row(files, i, depth, name_only, commit, kind, cx)
+                .into_any_element();
+        }
+        let theme = cx.theme().clone();
+        let (dir, name) = match entry.path.rsplit_once('/') {
+            Some((d, n)) if !name_only => (d.to_string(), n.to_string()),
+            Some((_, n)) => (String::new(), n.to_string()),
+            None => (String::new(), entry.path.clone()),
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .pl(px(16.0 * depth as f32))
+            .py_0p5()
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .child(div().w_4().flex_none())
+            .child(div().flex_none().child(name))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_ellipsis()
+                    .overflow_hidden()
+                    .text_xs()
+                    .child(dir),
+            )
+            .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -486,6 +841,19 @@ impl CommitDetailsView {
     }
 
     /// Create the commit message inputs on first use (they need a window).
+    fn ensure_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.filter.is_none() {
+            let e = cx.new(|cx| InputState::new(window, cx).placeholder("Filter files"));
+            cx.subscribe_in(&e, window, |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            })
+            .detach();
+            self.filter = Some(e);
+        }
+    }
+
     fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.summary.is_none() {
             let e = cx.new(|cx| InputState::new(window, cx).placeholder("Summary"));
@@ -731,6 +1099,7 @@ impl CommitDetailsView {
                     })),
             );
         }
+        self.ensure_all_files(&d.id, cx);
         col.child(self.files_section(&d.files, Some(d), cx))
     }
 }
@@ -782,49 +1151,6 @@ fn totals(files: &[FileChange]) -> (usize, u32, u32) {
     )
 }
 
-fn sorted_indices(files: &[FileChange]) -> Vec<usize> {
-    let mut idx: Vec<usize> = (0..files.len()).collect();
-    idx.sort_by(|&a, &b| files[a].path.split('/').cmp(files[b].path.split('/')));
-    idx
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum TreeRow {
-    Folder {
-        name: String,
-        depth: usize,
-    },
-    /// `index` into the file slice.
-    File {
-        index: usize,
-        depth: usize,
-    },
-}
-
-/// Files grouped under their directories, each folder once, sorted by path.
-fn tree_rows(files: &[FileChange]) -> Vec<TreeRow> {
-    let mut rows = Vec::new();
-    let mut stack: Vec<&str> = Vec::new();
-    for i in sorted_indices(files) {
-        let comps: Vec<&str> = files[i].path.split('/').collect();
-        let dirs = &comps[..comps.len() - 1];
-        let common = stack.iter().zip(dirs).take_while(|(a, b)| a == b).count();
-        stack.truncate(common);
-        for (d, name) in dirs.iter().enumerate().skip(common) {
-            rows.push(TreeRow::Folder {
-                name: (*name).to_string(),
-                depth: d,
-            });
-            stack.push(name);
-        }
-        rows.push(TreeRow::File {
-            index: i,
-            depth: dirs.len(),
-        });
-    }
-    rows
-}
-
 impl Render for CommitDetailsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
@@ -847,6 +1173,7 @@ impl Render for CommitDetailsView {
         if wip {
             self.ensure_inputs(window, cx);
         }
+        self.ensure_filter(window, cx);
         match data {
             None => body
                 .text_sm()
@@ -925,48 +1252,5 @@ mod tests {
         ];
         assert_eq!(totals(&files), (3, 5, 1));
         assert_eq!(totals(&[]), (0, 0, 0));
-    }
-
-    #[test]
-    fn tree_nests_sorts_and_dedups_folders() {
-        let files = [
-            fc("src/b/z.rs", None, None),
-            fc("README.md", None, None),
-            fc("src/a.rs", None, None),
-            fc("src/b/y.rs", None, None),
-        ];
-        let folder = |name: &str, depth| TreeRow::Folder {
-            name: name.into(),
-            depth,
-        };
-        assert_eq!(
-            tree_rows(&files),
-            vec![
-                TreeRow::File { index: 1, depth: 0 },
-                folder("src", 0),
-                TreeRow::File { index: 2, depth: 1 },
-                folder("b", 1),
-                TreeRow::File { index: 3, depth: 2 },
-                TreeRow::File { index: 0, depth: 2 },
-            ]
-        );
-    }
-
-    #[test]
-    fn tree_reopens_folder_after_leaving_it() {
-        let files = [
-            fc("a/x", None, None),
-            fc("a/b/y", None, None),
-            fc("a/c/d/z", None, None),
-        ];
-        let rows = tree_rows(&files);
-        let folders: Vec<_> = rows
-            .iter()
-            .filter_map(|r| match r {
-                TreeRow::Folder { name, depth } => Some((name.as_str(), *depth)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(folders, vec![("a", 0), ("b", 1), ("c", 1), ("d", 2)]);
     }
 }
