@@ -42,7 +42,8 @@ These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (ag
 Modeled on Zed's agent panel (`panels/thread.rs`, tool recognition in `panels/tool_view.rs`):
 
 - Your messages and the task prompt: a bordered box, rendered as Markdown; past 10 lines it stops with "Show more (N lines)".
-- The header's arrow buttons scroll to the start and to the bottom of the thread. The agent's answers: plain Markdown, no card.
+- The agent's answers: plain Markdown, no card.
+- The header's arrow buttons scroll to the start and to the bottom of the thread.
 - Each tool call is one line: chevron, icon, verb, target (`Read hello.js`, `Run git status`). A file target is relative to the worktree and opens the file on click (a merged task opens the project's copy). A spinner shows while it runs, a red mark when it failed.
 - Opened, a line shows what matters for that tool: Edit a red/green diff, Write the file (Markdown rendered, code highlighted), Run the output, a plan its checklist, unknown tools their pretty-printed input. Long content stops after a few lines with "Show all N lines".
 - Edits, writes and plans start open, failed tools too; the rest start closed. Two or more reads/searches/listings in a row fold into one line ("Read 3 files, searched once").
