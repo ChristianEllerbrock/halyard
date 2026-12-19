@@ -53,6 +53,8 @@ pub enum OpenTarget {
     },
     /// A task's changes: its branch while in review, the merge once merged.
     TaskDiff { task: TaskId },
+    /// The settings tab (agents, orchestrator choice).
+    Settings,
 }
 
 /// A request from the MCP server's approver, answered on the GPUI side.

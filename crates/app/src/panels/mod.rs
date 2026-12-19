@@ -7,6 +7,7 @@ mod files;
 mod git;
 mod inspector;
 mod projects;
+mod settings;
 mod terminal;
 mod thread;
 
@@ -17,6 +18,7 @@ pub use files::FilesPanel;
 pub use git::GitPanel;
 pub use inspector::InspectorPanel;
 pub use projects::ProjectsPanel;
+pub use settings::SettingsPanel;
 pub use terminal::TerminalPanel;
 pub use terminal::init as init_terminal;
 pub use thread::ThreadPanel;
