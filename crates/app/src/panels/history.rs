@@ -105,13 +105,15 @@ pub struct HistoryPanel {
 impl HistoryPanel {
     pub fn new(project: ProjectId, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = AppModel::global(cx);
-        cx.subscribe(&model, |this, _, ev: &ModelEvent, cx| {
-            if matches!(ev, ModelEvent::SelectionChanged) {
+        cx.subscribe(&model, |this, _, ev: &ModelEvent, cx| match ev {
+            ModelEvent::SelectionChanged => {
                 if let Some(ix) = this.selected_index(cx) {
                     this.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
                 }
                 cx.notify();
             }
+            ModelEvent::RepoChanged(p) if *p == this.project => this.reload(cx),
+            _ => {}
         })
         .detach();
         let poll = cx.spawn(async move |this, cx| {

@@ -5,7 +5,7 @@ use crate::{GitError, Repo, Result, git, git_allow_1};
 use std::collections::HashMap;
 
 /// git's well-known empty tree, the "parent" of a root commit.
-const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+pub(crate) const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefKind {
@@ -240,7 +240,7 @@ impl Repo {
         };
         let parents: Vec<String> = parents.split_whitespace().map(String::from).collect();
         let base = parents.first().map(String::as_str).unwrap_or(EMPTY_TREE);
-        let files = self.changes_between(base, Some(id))?;
+        let files = self.changes(&[base, id])?;
         Ok(CommitDetails {
             id: id.into(),
             short: short.into(),
@@ -260,10 +260,18 @@ impl Repo {
     pub fn working_changes(&self) -> Result<Vec<FileChange>> {
         let has_head = git(&self.root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
         let mut files = if has_head {
-            self.changes_between("HEAD", None)?
+            self.changes(&["HEAD"])?
         } else {
             Vec::new()
         };
+        files.extend(self.untracked_changes()?);
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(files)
+    }
+
+    /// Untracked (not ignored) files as status '?', with their line counts.
+    pub(crate) fn untracked_changes(&self) -> Result<Vec<FileChange>> {
+        let mut files = Vec::new();
         let untracked = git(
             &self.root,
             &["ls-files", "--others", "--exclude-standard", "-z"],
@@ -284,18 +292,17 @@ impl Repo {
                 removed: added.map(|_| 0),
             });
         }
-        files.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(files)
     }
 
-    /// Files changed from `base` to `to` (`None`: the working tree), with line counts.
-    fn changes_between(&self, base: &str, to: Option<&str>) -> Result<Vec<FileChange>> {
-        let mut status_args = vec!["diff", "--name-status", "-M", "-z", base];
-        let mut num_args = vec!["diff", "--numstat", "-M", "-z", base];
-        if let Some(to) = to {
-            status_args.push(to);
-            num_args.push(to);
-        }
+    /// Files a `git diff <range>` changes, with line counts. `range` is what follows `diff`:
+    /// `[base, to]`, `[base]` (to the working tree), `["--cached", base]` (to the index),
+    /// or nothing (index to working tree).
+    pub(crate) fn changes(&self, range: &[&str]) -> Result<Vec<FileChange>> {
+        let mut status_args = vec!["diff", "--name-status", "-M", "-z"];
+        let mut num_args = vec!["diff", "--numstat", "-M", "-z"];
+        status_args.extend(range);
+        num_args.extend(range);
         let status = git(&self.root, &status_args)?;
         let numstat = git(&self.root, &num_args)?;
 

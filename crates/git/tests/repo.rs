@@ -475,3 +475,97 @@ fn refs_lists_all_refs_sorted() {
     );
     assert!(refs.iter().all(|(_, id)| *id == head));
 }
+
+#[test]
+fn stage_unstage_and_commit_only_what_is_staged() {
+    let (_t, repo) = temp_repo();
+    let root = repo.root().to_path_buf();
+    fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+    fs::write(root.join("b.txt"), "new\n").unwrap();
+
+    let w = repo.working_state().unwrap();
+    assert!(w.staged.is_empty());
+    let unstaged: Vec<_> = w
+        .unstaged
+        .iter()
+        .map(|f| (f.path.as_str(), f.status))
+        .collect();
+    assert_eq!(unstaged, [("a.txt", 'M'), ("b.txt", '?')]);
+
+    repo.stage(&["b.txt".into()]).unwrap();
+    let w = repo.working_state().unwrap();
+    let staged: Vec<_> = w
+        .staged
+        .iter()
+        .map(|f| (f.path.as_str(), f.status, f.added))
+        .collect();
+    assert_eq!(staged, [("b.txt", 'A', Some(1))]);
+    assert_eq!(w.unstaged.len(), 1);
+
+    // Nothing to commit without a message; the commit holds only b.txt.
+    assert!(matches!(
+        repo.commit_staged("  "),
+        Err(GitError::Refused(_))
+    ));
+    let id = repo.commit_staged("add b").unwrap();
+    let d = repo.commit_details(&id).unwrap();
+    assert_eq!(d.subject, "add b");
+    assert_eq!(
+        d.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+        ["b.txt"]
+    );
+    let w = repo.working_state().unwrap();
+    assert!(w.staged.is_empty());
+    assert_eq!(
+        w.unstaged
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect::<Vec<_>>(),
+        ["a.txt"]
+    );
+    assert!(matches!(
+        repo.commit_staged("empty"),
+        Err(GitError::Refused(_))
+    ));
+
+    // Stage all, unstage one, unstage all; a deletion stages too.
+    fs::remove_file(root.join("b.txt")).unwrap();
+    repo.stage_all().unwrap();
+    assert_eq!(repo.working_state().unwrap().staged.len(), 2);
+    repo.unstage(&["a.txt".into()]).unwrap();
+    let w = repo.working_state().unwrap();
+    assert_eq!(
+        w.staged
+            .iter()
+            .map(|f| (f.path.as_str(), f.status))
+            .collect::<Vec<_>>(),
+        [("b.txt", 'D')]
+    );
+    repo.unstage_all().unwrap();
+    let w = repo.working_state().unwrap();
+    assert!(w.staged.is_empty());
+    assert_eq!(w.unstaged.len(), 2);
+}
+
+#[test]
+fn staging_works_before_the_first_commit() {
+    let dir = std::env::temp_dir().join(format!("orch-git-unborn-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    sh(&dir, &["init", "-q", "-b", "main"]);
+    sh(&dir, &["config", "user.email", "test@example.com"]);
+    sh(&dir, &["config", "user.name", "Test"]);
+    sh(&dir, &["config", "commit.gpgsign", "false"]);
+    let _t = TempRepo(dir.clone());
+    let repo = Repo::open(&dir).unwrap();
+    fs::write(dir.join("x.txt"), "x\n").unwrap();
+    repo.stage_all().unwrap();
+    assert_eq!(repo.working_state().unwrap().staged.len(), 1);
+    repo.unstage_all().unwrap();
+    assert!(repo.working_state().unwrap().staged.is_empty());
+    repo.stage(&["x.txt".into()]).unwrap();
+    repo.unstage(&["x.txt".into()]).unwrap();
+    repo.stage(&["x.txt".into()]).unwrap();
+    let id = repo.commit_staged("first").unwrap();
+    assert_eq!(repo.head_commit().unwrap(), id);
+}

@@ -1,8 +1,10 @@
 //! Git worktree, diff and merge operations via the `git` CLI.
 
 mod history;
+mod staging;
 
 pub use history::{CommitDetails, FileChange, GraphCommit, RefKind, RefLabel};
+pub use staging::WorkingState;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,6 +19,9 @@ pub enum GitError {
     Io(#[from] std::io::Error),
     #[error("unexpected git output: {0}")]
     Parse(String),
+    /// A request that makes no sense in the current state (e.g. committing nothing).
+    #[error("{0}")]
+    Refused(String),
 }
 
 pub type Result<T> = std::result::Result<T, GitError>;

@@ -36,6 +36,9 @@ pub enum ModelEvent {
     /// Show a diff in the single preview tab, replacing what it showed (like Zed's preview
     /// tabs). A target already open in its own tab is selected instead.
     Preview(OpenTarget),
+    /// The project's working tree, index or commits changed through Halyard; git views
+    /// reload now instead of at their next poll.
+    RepoChanged(ProjectId),
 }
 
 /// A row of the History view: the uncommitted changes, or a commit.
@@ -338,6 +341,11 @@ impl AppModel {
 
     pub fn selected_commit(&self) -> Option<&CommitSelection> {
         self.selected_commit.as_ref()
+    }
+
+    /// Announce that `project`'s working tree, index or commits changed.
+    pub fn repo_changed(&mut self, project: ProjectId, cx: &mut Context<Self>) {
+        cx.emit(ModelEvent::RepoChanged(project));
     }
 
     /// Select a History row (or none). Selecting a commit deselects the task, so the

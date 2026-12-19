@@ -139,12 +139,15 @@ impl GitPanel {
         let _ = window;
         let model = AppModel::global(cx);
         cx.subscribe(&model, |this, _, ev: &ModelEvent, cx| {
-            if matches!(
-                ev,
-                ModelEvent::SelectionChanged
-                    | ModelEvent::ProjectsChanged
-                    | ModelEvent::TaskChanged(_)
-            ) {
+            let repo_changed = matches!(ev, ModelEvent::RepoChanged(p) if this.project == Some(*p));
+            if repo_changed
+                || matches!(
+                    ev,
+                    ModelEvent::SelectionChanged
+                        | ModelEvent::ProjectsChanged
+                        | ModelEvent::TaskChanged(_)
+                )
+            {
                 this.refresh(cx);
                 cx.notify();
             }
