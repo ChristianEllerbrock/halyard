@@ -208,3 +208,81 @@ fn list_files_skips_ignored_and_deleted() {
         vec![".gitignore", "src/sub/new.rs", "untracked.md"]
     );
 }
+
+#[test]
+fn log_lists_commits_newest_first() {
+    let (t, repo) = temp_repo();
+    fs::write(t.0.join("b.txt"), "b\n").unwrap();
+    sh(&t.0, &["add", "."]);
+    sh(&t.0, &["commit", "-qm", "second"]);
+    let log = repo.log("HEAD", 50).unwrap();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0].subject, "second");
+    assert_eq!(log[1].subject, "init");
+    assert_eq!(log[0].id, repo.head_commit().unwrap());
+    assert!(log[0].id.starts_with(&log[0].short));
+    assert_eq!(log[0].author, "Test");
+    assert!(log[0].date.contains('T'));
+    assert_eq!(repo.log("HEAD", 1).unwrap().len(), 1);
+}
+
+#[test]
+fn log_of_empty_repo_is_empty() {
+    let dir = std::env::temp_dir().join(format!(
+        "orch-git-empty-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let t = TempRepo(dir.clone());
+    sh(&dir, &["init", "-q", "-b", "main"]);
+    let repo = Repo::open(&dir).unwrap();
+    assert!(repo.log("HEAD", 10).unwrap().is_empty());
+    fs::write(dir.join("n.txt"), "new\n").unwrap();
+    let d = repo.diff_working(None).unwrap();
+    assert!(d.contains("+++ b/n.txt"), "{d}");
+    drop(t);
+}
+
+#[test]
+fn show_root_and_later_commit() {
+    let (t, repo) = temp_repo();
+    let root = repo.head_commit().unwrap();
+    let p = repo.show(&root).unwrap();
+    assert!(p.contains("+++ b/a.txt") && p.contains("+one"), "{p}");
+    fs::write(t.0.join("a.txt"), "one\ntwo\n").unwrap();
+    sh(&t.0, &["commit", "-qam", "more"]);
+    let p = repo.show("HEAD").unwrap();
+    assert!(p.contains("+two") && !p.contains("+one"), "{p}");
+}
+
+#[test]
+fn diff_working_covers_modified_staged_untracked_not_ignored() {
+    let (t, repo) = temp_repo();
+    fs::write(t.0.join(".gitignore"), "ignored.txt\n").unwrap();
+    sh(&t.0, &["add", ".gitignore"]);
+    sh(&t.0, &["commit", "-qm", "ignore"]);
+    assert_eq!(repo.diff_working(None).unwrap(), "");
+    fs::write(t.0.join("a.txt"), "one\nchanged\n").unwrap();
+    fs::write(t.0.join("staged.txt"), "s\n").unwrap();
+    sh(&t.0, &["add", "staged.txt"]);
+    fs::write(t.0.join("new.txt"), "fresh\n").unwrap();
+    fs::write(t.0.join("ignored.txt"), "secret\n").unwrap();
+    let d = repo.diff_working(None).unwrap();
+    assert!(d.contains("+changed"), "{d}");
+    assert!(d.contains("+++ b/staged.txt"), "{d}");
+    assert!(d.contains("+++ b/new.txt") && d.contains("+fresh"), "{d}");
+    assert!(!d.contains("ignored.txt") && !d.contains("secret"), "{d}");
+
+    let only = repo.diff_working(Some("new.txt")).unwrap();
+    assert!(
+        only.contains("+fresh") && !only.contains("changed"),
+        "{only}"
+    );
+    let only = repo.diff_working(Some("a.txt")).unwrap();
+    assert!(
+        only.contains("+changed") && !only.contains("fresh"),
+        "{only}"
+    );
+    assert_eq!(repo.diff_working(Some("ignored.txt")).unwrap(), "");
+}
