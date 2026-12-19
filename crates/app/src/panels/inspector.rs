@@ -1,5 +1,6 @@
 //! Right dock panel: details and actions for the selected task.
 
+use super::commit_details::CommitDetailsView;
 use crate::format::fmt_tokens;
 use crate::state::{AppModel, ModelEvent, OpenTarget};
 use chrono::{DateTime, Utc};
@@ -9,7 +10,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
 use gpui_kit::component::text::TextView;
 use gpui_kit::gpui::{
-    App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
+    App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div,
 };
@@ -35,6 +36,7 @@ pub struct InspectorPanel {
     diff: Option<Result<String, String>>,
     diff_loading: bool,
     merging: bool,
+    commit_details: Entity<CommitDetailsView>,
     focus_handle: FocusHandle,
 }
 
@@ -55,6 +57,7 @@ impl InspectorPanel {
             diff: None,
             diff_loading: false,
             merging: false,
+            commit_details: cx.new(CommitDetailsView::new),
             focus_handle: cx.focus_handle(),
         }
     }
@@ -482,7 +485,15 @@ impl InspectorPanel {
 impl Render for InspectorPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Side docks sit on the lighter panel surface, as in Zed.
+        let bg = cx.theme().sidebar;
+        if self.model.read(cx).selected_commit().is_some() {
+            return div()
+                .size_full()
+                .bg(bg)
+                .child(self.commit_details.clone())
+                .into_any_element();
+        }
         let body = self.render_body(cx);
-        div().size_full().bg(cx.theme().sidebar).child(body)
+        div().size_full().bg(bg).child(body).into_any_element()
     }
 }
