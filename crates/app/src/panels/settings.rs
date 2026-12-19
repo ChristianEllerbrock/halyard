@@ -8,6 +8,7 @@ use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
+use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
@@ -447,7 +448,9 @@ impl Render for SettingsPanel {
                                     this.cancel(&name, cx)
                                 })),
                         )
-                        .when_running(busy, muted),
+                        .when(busy, |d| {
+                            d.child(div().text_color(muted).child("Running\u{2026}"))
+                        }),
                 );
                 el = el.child(b);
             }
@@ -510,20 +513,6 @@ impl Render for SettingsPanel {
             .flex()
             .justify_center()
             .child(col)
-    }
-}
-
-trait RunningHint {
-    fn when_running(self, running: bool, color: Hsla) -> Self;
-}
-
-impl RunningHint for Div {
-    fn when_running(self, running: bool, color: Hsla) -> Self {
-        if running {
-            self.child(div().text_color(color).child("Running\u{2026}"))
-        } else {
-            self
-        }
     }
 }
 
