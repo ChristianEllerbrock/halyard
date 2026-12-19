@@ -231,7 +231,11 @@ impl Workspace {
             .flex_1()
             .h_full()
             .pr_2()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Orchestrator"))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Orchestrator"),
+            )
             .when_some(project.clone(), |el, p| {
                 el.child(
                     div()
