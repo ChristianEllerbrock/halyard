@@ -401,7 +401,8 @@ impl Render for FilesPanel {
                     let model = model.clone();
                     let letter = if is_folder { None } else { changes.letter(&id) };
                     let dirty_folder = is_folder && changes.folder_dirty(&id);
-                    let tint = letter.map(|l| status_color(l, &theme));
+                    // "U" here means untracked (new), not git's unmerged: color it as added.
+                    let tint = letter.map(|l| status_color(if l == 'U' { '?' } else { l }, &theme));
                     let row = div()
                         .flex()
                         .flex_row()
