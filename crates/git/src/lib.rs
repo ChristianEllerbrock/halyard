@@ -1,5 +1,9 @@
 //! Git worktree, diff and merge operations via the `git` CLI.
 
+mod history;
+
+pub use history::{CommitDetails, FileChange, GraphCommit, RefKind, RefLabel};
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

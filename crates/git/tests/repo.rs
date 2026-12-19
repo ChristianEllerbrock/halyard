@@ -336,3 +336,142 @@ fn uncommitted_files_and_files_changed_by_branch() {
         vec!["b.txt".to_string()]
     );
 }
+
+#[test]
+fn graph_log_has_parents_and_ref_labels() {
+    use orch_git::RefKind;
+    let (_t, repo) = temp_repo();
+    let root = repo.root().to_path_buf();
+    sh(&root, &["switch", "-q", "-c", "feature"]);
+    fs::write(root.join("b.txt"), "b\n").unwrap();
+    sh(&root, &["add", "."]);
+    sh(&root, &["commit", "-qm", "feature work"]);
+    sh(&root, &["switch", "-q", "main"]);
+    sh(
+        &root,
+        &["merge", "-q", "--no-ff", "-m", "merge feature", "feature"],
+    );
+    sh(&root, &["tag", "-a", "v1", "-m", "v1"]);
+
+    let log = repo.graph_log(50).unwrap();
+    assert_eq!(log.len(), 3);
+    let merge = &log[0];
+    assert_eq!(merge.subject, "merge feature");
+    assert_eq!(merge.parents.len(), 2);
+    assert_eq!(merge.author, "Test");
+    assert_eq!(merge.email, "test@example.com");
+    assert_eq!(merge.refs[0].name, "main");
+    assert_eq!(merge.refs[0].kind, RefKind::Local { current: true });
+    assert!(
+        merge
+            .refs
+            .iter()
+            .any(|r| r.name == "v1" && r.kind == RefKind::Tag)
+    );
+    let feature = log.iter().find(|c| c.subject == "feature work").unwrap();
+    assert_eq!(feature.refs[0].kind, RefKind::Local { current: false });
+    assert_eq!(merge.parents[1], feature.id);
+    assert!(log[2].parents.is_empty(), "root commit last");
+
+    // detached HEAD gets its own label
+    sh(&root, &["switch", "-q", "--detach", &log[2].id]);
+    let log = repo.graph_log(50).unwrap();
+    let root_commit = log.iter().find(|c| c.parents.is_empty()).unwrap();
+    assert!(
+        root_commit
+            .refs
+            .iter()
+            .any(|r| r.kind == RefKind::DetachedHead)
+    );
+}
+
+#[test]
+fn graph_log_of_empty_repo_is_empty() {
+    let dir = std::env::temp_dir().join(format!("orch-git-empty-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    sh(&dir, &["init", "-q", "-b", "main"]);
+    let _t = TempRepo(dir.clone());
+    let repo = Repo::open(&dir).unwrap();
+    assert!(repo.graph_log(10).unwrap().is_empty());
+    fs::write(dir.join("new.txt"), "x\ny").unwrap();
+    let wip = repo.working_changes().unwrap();
+    assert_eq!(wip.len(), 1);
+    assert_eq!((wip[0].status, wip[0].added), ('?', Some(2)));
+}
+
+#[test]
+fn commit_details_and_working_changes_list_files() {
+    let (_t, repo) = temp_repo();
+    let root = repo.root().to_path_buf();
+    // root commit: a.txt added
+    let d = repo.commit_details("HEAD").unwrap();
+    assert_eq!(d.subject, "init");
+    assert!(d.parents.is_empty());
+    assert_eq!(d.files.len(), 1);
+    assert_eq!((d.files[0].status, d.files[0].added), ('A', Some(1)));
+
+    fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+    fs::write(root.join("bin.dat"), [0u8, 1, 2]).unwrap();
+    sh(&root, &["add", "."]);
+    sh(&root, &["commit", "-qm", "second\n\nwith a body"]);
+    sh(&root, &["mv", "a.txt", "renamed.txt"]);
+    sh(&root, &["commit", "-qm", "rename"]);
+
+    let d = repo.commit_details("HEAD~1").unwrap();
+    assert_eq!(d.body, "with a body");
+    let a = d.files.iter().find(|f| f.path == "a.txt").unwrap();
+    assert_eq!((a.status, a.added, a.removed), ('M', Some(1), Some(0)));
+    let bin = d.files.iter().find(|f| f.path == "bin.dat").unwrap();
+    assert_eq!((bin.status, bin.added), ('A', None));
+
+    let d = repo.commit_details("HEAD").unwrap();
+    assert_eq!(d.files.len(), 1);
+    assert_eq!(d.files[0].status, 'R');
+    assert_eq!(d.files[0].path, "renamed.txt");
+    assert_eq!(d.files[0].old_path.as_deref(), Some("a.txt"));
+    let patch = repo.show_file(&d.id, "renamed.txt", Some("a.txt")).unwrap();
+    assert!(patch.contains("rename from a.txt"), "{patch}");
+
+    // working tree: a modification, a deletion and an untracked file
+    fs::write(root.join("renamed.txt"), "one\n").unwrap();
+    fs::remove_file(root.join("bin.dat")).unwrap();
+    fs::write(root.join("new.txt"), "x\n").unwrap();
+    let wip = repo.working_changes().unwrap();
+    let got: Vec<_> = wip.iter().map(|f| (f.path.as_str(), f.status)).collect();
+    assert_eq!(
+        got,
+        vec![("bin.dat", 'D'), ("new.txt", '?'), ("renamed.txt", 'M')]
+    );
+    let m = &wip[2];
+    assert_eq!((m.added, m.removed), (Some(0), Some(1)));
+}
+
+#[test]
+fn refs_lists_all_refs_sorted() {
+    use orch_git::RefKind;
+    let (_t, repo) = temp_repo();
+    let root = repo.root().to_path_buf();
+    sh(&root, &["branch", "zeta"]);
+    sh(&root, &["branch", "alpha"]);
+    sh(&root, &["tag", "v2"]);
+    sh(&root, &["tag", "v1"]);
+    let head = repo.graph_log(5).unwrap()[0].id.clone();
+
+    let refs = repo.refs().unwrap();
+    let got: Vec<(&str, &RefKind)> = refs
+        .iter()
+        .map(|(l, _)| (l.name.as_str(), &l.kind))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("main", &RefKind::Local { current: true }),
+            ("alpha", &RefKind::Local { current: false }),
+            ("zeta", &RefKind::Local { current: false }),
+            ("v1", &RefKind::Tag),
+            ("v2", &RefKind::Tag),
+        ]
+    );
+    assert!(refs.iter().all(|(_, id)| *id == head));
+}

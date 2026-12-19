@@ -1,7 +1,7 @@
-//! Left dock panel: the selected project's branch, uncommitted changes and recent commits; a click opens a diff tab.
+//! Left dock panel: a navigator over the selected project's branches, task branches, remotes and
+//! tags; a click opens the History tab and selects the row.
 
-use crate::state::{AppModel, ModelEvent, OpenTarget};
-use chrono::{DateTime, Utc};
+use crate::state::{AppModel, CommitSelection, HistoryRev, ModelEvent, OpenTarget};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
@@ -9,16 +9,15 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
+use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, Window, div,
+    AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div, px,
 };
 use orch_core::model::{ProjectId, Task as CoreTask, TaskId, TaskState};
-use orch_git::{Commit, FileStatus, MergeOutcome, Repo};
+use orch_git::{MergeOutcome, RefKind, RefLabel, Repo};
 use std::time::Duration;
-
-const MAX_COMMITS: usize = 50;
 
 /// Tasks with an open (unmerged) branch that is still worth looking at.
 fn open_branches<'a>(tasks: &[&'a CoreTask]) -> Vec<&'a CoreTask> {
@@ -63,10 +62,48 @@ fn merge_message(title: &str, res: anyhow::Result<MergeOutcome>) -> MergeMsg {
     }
 }
 
+/// One navigable ref: its name and the commit it points at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RefEntry {
+    name: String,
+    id: String,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RefSections {
+    /// Local branches (not `halyard/*`), current first; the flag marks the checked-out one.
+    branches: Vec<(RefEntry, bool)>,
+    remotes: Vec<RefEntry>,
+    tags: Vec<RefEntry>,
+}
+
+/// Split the (already sorted) refs into the sidebar sections. Task branches (`halyard/*`)
+/// are shown in their own section, so they are left out here.
+fn split_refs(refs: Vec<(RefLabel, String)>) -> RefSections {
+    let mut out = RefSections::default();
+    for (label, id) in refs {
+        let entry = RefEntry {
+            name: label.name,
+            id,
+        };
+        match label.kind {
+            RefKind::Local { current } => {
+                if current || !entry.name.starts_with("halyard/") {
+                    out.branches.push((entry, current));
+                }
+            }
+            RefKind::Remote => out.remotes.push(entry),
+            RefKind::Tag => out.tags.push(entry),
+            RefKind::DetachedHead => {}
+        }
+    }
+    out
+}
+
 struct Snapshot {
     branch: String,
-    changes: Vec<FileStatus>,
-    commits: Vec<Commit>,
+    changes: usize,
+    refs: RefSections,
 }
 
 fn load(root: std::path::PathBuf) -> Result<Snapshot, String> {
@@ -76,8 +113,8 @@ fn load(root: std::path::PathBuf) -> Result<Snapshot, String> {
             branch: repo
                 .current_branch()
                 .unwrap_or_else(|_| "(no commits)".into()),
-            changes: repo.status(&root)?,
-            commits: repo.log("HEAD", MAX_COMMITS)?,
+            changes: repo.working_changes()?.len(),
+            refs: split_refs(repo.refs()?),
         })
     };
     run().map_err(|e| e.to_string())
@@ -90,6 +127,8 @@ pub struct GitPanel {
     data: Option<Result<Snapshot, String>>,
     generation: u64,
     merge_msg: Option<MergeMsg>,
+    remotes_open: bool,
+    tags_open: bool,
     _load: Option<Task<()>>,
     focus_handle: FocusHandle,
 }
@@ -126,6 +165,8 @@ impl GitPanel {
             data: None,
             generation: 0,
             merge_msg: None,
+            remotes_open: false,
+            tags_open: false,
             _load: None,
             focus_handle: cx.focus_handle(),
         };
@@ -180,35 +221,58 @@ impl GitPanel {
         .detach();
     }
 
-    fn open(&mut self, target: OpenTarget, cx: &mut Context<Self>) {
-        self.model.update(cx, |m, cx| m.open(target, cx));
+    /// Open the History tab and select a row in it.
+    fn show(&mut self, rev: Option<HistoryRev>, cx: &mut Context<Self>) {
+        let Some(project) = self.project else { return };
+        self.model.update(cx, |m, cx| {
+            m.open(OpenTarget::History { project }, cx);
+            if let Some(rev) = rev {
+                m.select_commit(Some(CommitSelection { project, rev }), cx);
+            }
+        });
     }
-}
 
-fn relative_time(iso: &str) -> String {
-    let Ok(t) = DateTime::parse_from_rfc3339(iso) else {
-        return String::new();
-    };
-    let secs = (Utc::now() - t.with_timezone(&Utc)).num_seconds().max(0);
-    match secs {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{}m ago", secs / 60),
-        3600..=86399 => format!("{}h ago", secs / 3600),
-        86400..=2591999 => format!("{}d ago", secs / 86400),
-        2592000..=31535999 => format!("{}mo ago", secs / 2592000),
-        _ => format!("{}y ago", secs / 31536000),
-    }
-}
-
-fn status_letter(s: &FileStatus) -> char {
-    if s.index == '?' {
-        '?'
-    } else if s.worktree != ' ' && s.index == ' ' {
-        s.worktree
-    } else if s.index != ' ' {
-        s.index
-    } else {
-        s.worktree
+    /// Compact rows for refs; a click shows the commit the ref points at.
+    fn ref_rows(
+        &self,
+        prefix: &'static str,
+        entries: &[(RefEntry, bool)],
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let theme = cx.theme().clone();
+        entries
+            .iter()
+            .enumerate()
+            .map(|(i, (e, current))| {
+                let id = e.id.clone();
+                div()
+                    .id((prefix, i))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .h(px(24.))
+                    .px_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.list_hover))
+                    .child(div().w_4().flex_none().when(*current, |d| {
+                        d.child(Icon::new(IconName::Check).small().text_color(theme.green))
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .when(*current, |d| d.font_weight(FontWeight::SEMIBOLD))
+                            .child(SharedString::from(e.name.clone())),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.show(Some(HistoryRev::Commit(id.clone())), cx)
+                    }))
+                    .into_any_element()
+            })
+            .collect()
     }
 }
 
@@ -243,7 +307,7 @@ fn section_title(text: String, color: Hsla) -> Div {
         .pb_1()
         .text_xs()
         .text_color(color)
-        .child(text)
+        .child(text.to_uppercase())
 }
 
 impl Render for GitPanel {
@@ -315,96 +379,72 @@ impl Render for GitPanel {
                     .child(SharedString::from(e.clone())),
             ),
             Some(Ok(snap)) => {
-                let n = snap.changes.len();
-                root = root.child(section_title(format!("Changes ({n})"), muted));
-                if n == 0 {
-                    root = root.child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .text_color(muted)
-                            .child("Working tree clean"),
-                    );
+                let n = snap.changes;
+                let branch_rows = self.ref_rows("git-branch", &snap.refs.branches, cx);
+                let remote_entries: Vec<(RefEntry, bool)> = snap
+                    .refs
+                    .remotes
+                    .iter()
+                    .cloned()
+                    .map(|e| (e, false))
+                    .collect();
+                let tag_entries: Vec<(RefEntry, bool)> =
+                    snap.refs.tags.iter().cloned().map(|e| (e, false)).collect();
+                let remote_rows = if self.remotes_open {
+                    self.ref_rows("git-remote", &remote_entries, cx)
                 } else {
-                    root = root.child(
+                    Vec::new()
+                };
+                let tag_rows = if self.tags_open {
+                    self.ref_rows("git-tag", &tag_entries, cx)
+                } else {
+                    Vec::new()
+                };
+                let n_branches = snap.refs.branches.len();
+                let n_remotes = remote_entries.len();
+                let n_tags = tag_entries.len();
+
+                root = root
+                    .child(
+                        div().px_2().pt_2().child(
+                            Button::new("git-open-history")
+                                .primary()
+                                .xsmall()
+                                .icon(IconName::GitBranch)
+                                .label("Open History")
+                                .on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| this.show(None, cx)),
+                                ),
+                        ),
+                    )
+                    .child(
                         div()
-                            .id("git-all-changes")
-                            .px_2()
-                            .py_1()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.list_hover))
-                            .child("All changes")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.open(
-                                    OpenTarget::WorkingDiff {
-                                        project,
-                                        path: None,
-                                    },
-                                    cx,
-                                )
-                            })),
-                    );
-                }
-                for (i, f) in snap.changes.iter().enumerate() {
-                    let letter = status_letter(f);
-                    let color = match letter {
-                        'M' | 'U' => theme.yellow,
-                        'A' | '?' => theme.green,
-                        'D' => theme.red,
-                        'R' | 'C' => theme.blue,
-                        _ => muted,
-                    };
-                    let (dir, name) = match f.path.rsplit_once('/') {
-                        Some((d, n)) => (format!("{d}/"), n.to_string()),
-                        None => (String::new(), f.path.clone()),
-                    };
-                    let path = f.path.clone();
-                    root = root.child(
-                        div()
-                            .id(("git-change", i))
+                            .id("git-wip")
+                            .mt_2()
                             .flex()
                             .items_center()
+                            .justify_between()
                             .gap_2()
+                            .h(px(24.))
                             .px_2()
-                            .py_1()
                             .cursor_pointer()
                             .hover(|s| s.bg(theme.list_hover))
-                            .child(
-                                div()
-                                    .w_3()
-                                    .flex_none()
-                                    .font_family(theme.mono_font_family.clone())
-                                    .text_color(color)
-                                    .child(letter.to_string()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .child(
-                                                div()
-                                                    .text_color(muted)
-                                                    .child(SharedString::from(dir)),
-                                            )
-                                            .child(SharedString::from(name)),
-                                    ),
-                            )
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.open(
-                                    OpenTarget::WorkingDiff {
-                                        project,
-                                        path: Some(path.clone()),
-                                    },
-                                    cx,
-                                )
+                            .child("Uncommitted changes")
+                            .child(div().text_xs().text_color(muted).child(if n == 0 {
+                                "clean".to_string()
+                            } else if n == 1 {
+                                "1 file".to_string()
+                            } else {
+                                format!("{n} files")
+                            }))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.show(Some(HistoryRev::Wip), cx)
                             })),
-                    );
+                    )
+                    .child(section_title(format!("Branches ({n_branches})"), muted))
+                    .children(branch_rows);
+                if n_branches == 0 {
+                    root = root.child(div().px_2().py_1().text_color(muted).child("No branches"));
                 }
 
                 let all_tasks = self.model.read(cx).tasks_of(project);
@@ -499,78 +539,66 @@ impl Render for GitPanel {
                     }));
                 }
 
-                root = root.child(section_title("Commits".into(), muted));
-                if snap.commits.is_empty() {
-                    root = root.child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .text_color(muted)
-                            .child("No commits yet"),
-                    );
-                }
-                for (i, c) in snap.commits.iter().enumerate() {
-                    let commit = c.id.clone();
-                    let title = format!("{} {}", c.short, c.subject);
-                    root = root.child(
-                        div()
-                            .id(("git-commit", i))
-                            .flex()
-                            .items_start()
-                            .gap_2()
-                            .px_2()
-                            .py_1()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.list_hover))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .font_family(theme.mono_font_family.clone())
-                                    .text_color(muted)
-                                    .child(SharedString::from(c.short.clone())),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .child(SharedString::from(c.subject.clone())),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .child(SharedString::from(format!(
-                                                "{} \u{b7} {}",
-                                                c.author,
-                                                relative_time(&c.date)
-                                            ))),
-                                    ),
-                            )
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.open(
-                                    OpenTarget::CommitDiff {
-                                        project,
-                                        commit: commit.clone(),
-                                        title: title.clone(),
-                                    },
-                                    cx,
-                                )
-                            })),
-                    );
-                }
+                root = root
+                    .child(self.collapsible_header(
+                        "git-remotes-header",
+                        "Remote branches",
+                        n_remotes,
+                        self.remotes_open,
+                        |this| this.remotes_open = !this.remotes_open,
+                        cx,
+                    ))
+                    .children(remote_rows)
+                    .child(self.collapsible_header(
+                        "git-tags-header",
+                        "Tags",
+                        n_tags,
+                        self.tags_open,
+                        |this| this.tags_open = !this.tags_open,
+                        cx,
+                    ))
+                    .children(tag_rows);
                 root
             }
         }
+    }
+}
+
+impl GitPanel {
+    fn collapsible_header(
+        &self,
+        id: &'static str,
+        title: &str,
+        count: usize,
+        open: bool,
+        toggle: fn(&mut Self),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .pt_3()
+            .pb_1()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .cursor_pointer()
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .xsmall(),
+            )
+            .child(format!("{} ({count})", title.to_uppercase()))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                toggle(this);
+                cx.notify();
+            }))
     }
 }
 
@@ -630,5 +658,42 @@ mod tests {
         assert_eq!(m.text, "Conflict in 1 file(s)");
         assert!(!m.ok);
         assert!(merge_message("x", Ok(MergeOutcome::Merged { commit: "c".into() })).ok);
+    }
+
+    fn label(name: &str, kind: RefKind) -> (RefLabel, String) {
+        (
+            RefLabel {
+                name: name.into(),
+                kind,
+            },
+            format!("id-{name}"),
+        )
+    }
+
+    #[test]
+    fn splits_refs_into_sections() {
+        let got = split_refs(vec![
+            label("main", RefKind::Local { current: true }),
+            label("dev", RefKind::Local { current: false }),
+            label("halyard/abc", RefKind::Local { current: false }),
+            label("origin/main", RefKind::Remote),
+            label("v1", RefKind::Tag),
+            label("HEAD", RefKind::DetachedHead),
+        ]);
+        let names: Vec<_> = got
+            .branches
+            .iter()
+            .map(|(e, c)| (e.name.as_str(), *c))
+            .collect();
+        assert_eq!(names, [("main", true), ("dev", false)]);
+        assert_eq!(got.branches[0].0.id, "id-main");
+        assert_eq!(got.remotes.len(), 1);
+        assert_eq!(got.tags[0].name, "v1");
+    }
+
+    #[test]
+    fn current_task_branch_is_kept() {
+        let got = split_refs(vec![label("halyard/x", RefKind::Local { current: true })]);
+        assert_eq!(got.branches.len(), 1);
     }
 }

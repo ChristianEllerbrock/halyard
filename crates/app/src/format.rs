@@ -1,5 +1,60 @@
 //! Small display formatting helpers.
 
+use chrono::{DateTime, Utc};
+use gpui_kit::component::Theme;
+use gpui_kit::gpui::Hsla;
+
+/// "just now", "5m ago", "3h ago", "2d ago", "4mo ago", "1y ago" for an ISO 8601 time.
+pub fn relative_time(iso: &str) -> String {
+    let Ok(t) = DateTime::parse_from_rfc3339(iso) else {
+        return String::new();
+    };
+    let secs = (Utc::now() - t.with_timezone(&Utc)).num_seconds().max(0);
+    match secs {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{}m ago", secs / 60),
+        3600..=86399 => format!("{}h ago", secs / 3600),
+        86400..=2591999 => format!("{}d ago", secs / 86400),
+        2592000..=31535999 => format!("{}mo ago", secs / 2592000),
+        _ => format!("{}y ago", secs / 31536000),
+    }
+}
+
+/// Color for a git file status letter (A/M/D/R/C/T/?/U).
+pub fn status_color(status: char, theme: &Theme) -> Hsla {
+    match status {
+        'A' | '?' => theme.green,
+        'D' => theme.red,
+        'M' | 'T' => theme.yellow,
+        'R' | 'C' => theme.blue,
+        'U' => theme.magenta,
+        _ => theme.muted_foreground,
+    }
+}
+
+/// Lane colors of the commit graph, cycling.
+pub fn lane_color(i: usize, theme: &Theme) -> Hsla {
+    let palette = [
+        theme.blue,
+        theme.magenta,
+        theme.green,
+        theme.yellow,
+        theme.cyan,
+        theme.red,
+    ];
+    palette[i % palette.len()]
+}
+
+/// Initials for a graph dot: "Jane Doe" → "JD", "grok" → "G".
+pub fn initials(name: &str) -> String {
+    let mut words = name.split_whitespace().filter_map(|w| w.chars().next());
+    match (words.next(), words.next_back()) {
+        (Some(a), Some(b)) => format!("{}{}", a, b).to_uppercase(),
+        (Some(a), None) => a.to_uppercase().to_string(),
+        _ => "?".into(),
+    }
+}
+
 /// Compact token count: "950 tok", "12.3k tok", "1.2M tok".
 pub fn fmt_tokens(n: u64) -> String {
     if n < 1_000 {
@@ -13,7 +68,15 @@ pub fn fmt_tokens(n: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::fmt_tokens;
+    use super::{fmt_tokens, initials};
+
+    #[test]
+    fn initials_of_names() {
+        assert_eq!(initials("Jane Doe"), "JD");
+        assert_eq!(initials("ada b lovelace"), "AL");
+        assert_eq!(initials("grok"), "G");
+        assert_eq!(initials("  "), "?");
+    }
 
     #[test]
     fn formats_compactly() {

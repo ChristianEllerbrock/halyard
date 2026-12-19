@@ -2,9 +2,11 @@
 
 mod board;
 mod code;
+mod commit_details;
 mod diff;
 mod files;
 mod git;
+mod history;
 mod inspector;
 mod projects;
 mod settings;
@@ -16,6 +18,7 @@ pub use code::CodePanel;
 pub use diff::DiffPanel;
 pub use files::FilesPanel;
 pub use git::GitPanel;
+pub use history::HistoryPanel;
 pub use inspector::InspectorPanel;
 pub use projects::ProjectsPanel;
 pub use settings::SettingsPanel;

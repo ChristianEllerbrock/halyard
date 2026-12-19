@@ -30,11 +30,35 @@ pub struct DiffPanel {
     focus_handle: FocusHandle,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Summary {
     files: usize,
     added: usize,
     removed: usize,
+    /// Set when no file has content changes (pure renames or mode changes): what to say
+    /// instead of an empty diff view.
+    only_meta: Option<String>,
+}
+
+/// "Renamed a.txt → b.txt" lines for files without content changes, if that is all there is.
+fn only_meta(files: &[DiffFile]) -> Option<String> {
+    if files.is_empty()
+        || files
+            .iter()
+            .any(|f| f.additions() > 0 || f.deletions() > 0 || f.is_binary())
+    {
+        return None;
+    }
+    let lines: Vec<String> = files
+        .iter()
+        .map(|f| match (f.original_path(), f.modified_path()) {
+            (Some(old), Some(new)) if old != new => format!("Renamed {old} \u{2192} {new}"),
+            (None, _) => format!("Added empty file {}", f.path()),
+            (_, None) => format!("Deleted empty file {}", f.path()),
+            _ => format!("{}: no content changes", f.path()),
+        })
+        .collect();
+    Some(format!("{}\n(no content changes)", lines.join("\n")))
 }
 
 fn truncate(s: &str, n: usize) -> String {
@@ -63,16 +87,7 @@ impl DiffPanel {
                 })
                 .detach();
             }
-            OpenTarget::WorkingDiff { .. } => {
-                _poll = Some(cx.spawn(async move |this, cx| {
-                    loop {
-                        cx.background_executor().timer(Duration::from_secs(5)).await;
-                        if this.update(cx, |this, cx| this.reload(cx)).is_err() {
-                            break;
-                        }
-                    }
-                }));
-            }
+            OpenTarget::WorkingDiff { .. } => _poll = Some(Self::poll(cx)),
             _ => {}
         }
         let mut this = Self {
@@ -88,6 +103,32 @@ impl DiffPanel {
         };
         this.reload(cx);
         this
+    }
+
+    /// Working changes have no event when they change: reload every few seconds.
+    fn poll(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                if this.update(cx, |this, cx| this.reload(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// Show another working or commit diff in this tab (the preview tab). Task diffs keep
+    /// their own tab and are not shown here.
+    pub fn set_target(&mut self, target: OpenTarget, cx: &mut Context<Self>) {
+        if self.target == target {
+            return;
+        }
+        self._poll = matches!(target, OpenTarget::WorkingDiff { .. }).then(|| Self::poll(cx));
+        self.target = target;
+        self.loaded = None;
+        self.last_text = None;
+        self.reload(cx);
+        cx.notify();
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -113,10 +154,19 @@ impl DiffPanel {
                             repo.diff_working(path.as_deref())
                                 .map_err(|e| e.to_string())?
                         }
-                        OpenTarget::CommitDiff { commit, .. } => {
+                        OpenTarget::CommitDiff {
+                            commit,
+                            path,
+                            old_path,
+                            ..
+                        } => {
                             let root = root.ok_or("project not found")?;
                             let repo = Repo::open(&root).map_err(|e| e.to_string())?;
-                            repo.show(&commit).map_err(|e| e.to_string())?
+                            match path {
+                                Some(path) => repo.show_file(&commit, &path, old_path.as_deref()),
+                                None => repo.show(&commit),
+                            }
+                            .map_err(|e| e.to_string())?
                         }
                         OpenTarget::TaskDiff { task } => {
                             rt.diff(task).map_err(|e| format!("{e:#}"))?
@@ -143,6 +193,7 @@ impl DiffPanel {
                                     files: files.len(),
                                     added: files.iter().map(|f| f.additions()).sum(),
                                     removed: files.iter().map(|f| f.deletions()).sum(),
+                                    only_meta: only_meta(&files),
                                 };
                                 this.state.update(cx, |s, cx| s.set_files(files, cx));
                                 this.last_text = Some(text);
@@ -281,6 +332,10 @@ impl Render for DiffPanel {
             None => centered("Loading\u{2026}".into(), theme.muted_foreground),
             Some(Err(e)) => centered(e.clone().into(), theme.red),
             Some(Ok(s)) if s.files == 0 => centered("No changes".into(), theme.muted_foreground),
+            Some(Ok(Summary {
+                only_meta: Some(text),
+                ..
+            })) => centered(text.clone().into(), theme.muted_foreground),
             Some(Ok(_)) => div()
                 .flex_1()
                 .min_h_0()
@@ -296,5 +351,21 @@ impl Render for DiffPanel {
             .bg(theme.background)
             .child(toolbar)
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pure_rename_is_described_instead_of_shown() {
+        let patch = "diff --git a/a.txt b/alpha.txt\nsimilarity index 100%\nrename from a.txt\nrename to alpha.txt\n";
+        let files = DiffFile::parse(patch).unwrap();
+        let text = only_meta(&files).expect("rename only");
+        assert!(text.contains("Renamed a.txt \u{2192} alpha.txt"), "{text}");
+
+        let patch = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-x\n+y\n";
+        assert_eq!(only_meta(&DiffFile::parse(patch).unwrap()), None);
     }
 }
