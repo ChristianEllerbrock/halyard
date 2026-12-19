@@ -14,7 +14,7 @@ pub use workspace::Workspace;
 pub fn run(open: Option<std::path::PathBuf>) {
     // The bundled icons; without them every icon button renders blank.
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(AppAssets)
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
             apply_theme(cx);
@@ -58,4 +58,28 @@ fn apply_theme(cx: &mut App) {
         Theme::global_mut(cx).dark_theme = theme;
     }
     Theme::change(ThemeMode::Dark, None, cx);
+}
+
+// Icons we use that the kit's default bundle leaves out (it embeds only what its own
+// components draw). Add a name here when an icon renders blank.
+gpui_kit::assets::icon_assets!(ExtraIcons, [Columns2, GitBranch, GitMerge, Rows2]);
+
+/// The kit's default assets plus [`ExtraIcons`].
+struct AppAssets;
+
+impl gpui_kit::gpui::AssetSource for AppAssets {
+    fn load(&self, path: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if let Some(bytes) = ExtraIcons.load(path)? {
+            return Ok(Some(bytes));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> anyhow::Result<Vec<gpui_kit::gpui::SharedString>> {
+        let mut paths = gpui_kit::assets::Assets.list(path)?;
+        paths.extend(ExtraIcons.list(path)?);
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
 }

@@ -286,3 +286,25 @@ fn diff_working_covers_modified_staged_untracked_not_ignored() {
     );
     assert_eq!(repo.diff_working(Some("ignored.txt")).unwrap(), "");
 }
+
+#[test]
+fn show_merge_commit_relative_to_first_parent() {
+    let (t, repo) = temp_repo();
+    sh(&t.0, &["checkout", "-qb", "side"]);
+    fs::write(t.0.join("side.txt"), "from side\n").unwrap();
+    sh(&t.0, &["add", "side.txt"]);
+    sh(&t.0, &["commit", "-qm", "side"]);
+    sh(&t.0, &["checkout", "-q", "-"]);
+    fs::write(t.0.join("main.txt"), "on main\n").unwrap();
+    sh(&t.0, &["add", "main.txt"]);
+    sh(&t.0, &["commit", "-qm", "main"]);
+    sh(
+        &t.0,
+        &["merge", "-q", "--no-ff", "-m", "merge side", "side"],
+    );
+    let p = repo.show("HEAD").unwrap();
+    assert!(
+        p.contains("+++ b/side.txt") && !p.contains("main.txt"),
+        "{p}"
+    );
+}

@@ -168,11 +168,16 @@ impl GitPanel {
             .task(id)
             .map(|t| t.title.clone())
             .unwrap_or_default();
-        let res = self.model.update(cx, |m, _| m.merge_task(id));
-        let msg = merge_message(&title, res);
-        self.merge_msg = Some(msg);
-        self.refresh(cx);
-        cx.notify();
+        let job = self.model.read(cx).merge_task_async(id);
+        cx.spawn(async move |this, cx| {
+            let res = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.merge_msg = Some(merge_message(&title, res));
+                this.refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn open(&mut self, target: OpenTarget, cx: &mut Context<Self>) {

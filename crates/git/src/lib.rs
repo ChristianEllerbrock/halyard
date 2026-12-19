@@ -275,11 +275,20 @@ impl Repo {
         Ok(res)
     }
 
-    /// The patch a commit introduces (works for a root commit).
+    /// The patch a commit introduces (works for a root commit; for a merge, relative to its
+    /// first parent).
     pub fn show(&self, commit: &str) -> Result<String> {
         git(
             &self.root,
-            &["show", "--format=", "--patch", "--no-color", commit],
+            &[
+                "show",
+                "--format=",
+                "--patch",
+                "--no-color",
+                // A merge shows what it brought into the first parent (the merged branch).
+                "--diff-merges=first-parent",
+                commit,
+            ],
         )
     }
 
