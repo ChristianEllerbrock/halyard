@@ -88,6 +88,16 @@ impl Runtime {
         self.models.lock().expect("models lock").clear();
     }
 
+    /// A global setting from the settings table.
+    pub fn setting(&self, key: &str) -> Option<String> {
+        self.store.setting(key).ok().flatten()
+    }
+
+    pub fn set_setting(&self, key: &str, value: Option<&str>) -> Result<()> {
+        self.store.set_setting(key, value)?;
+        Ok(())
+    }
+
     /// The model an AI runs on when a task names none (set in Settings → AIs).
     pub fn default_model(&self, agent: &str) -> Option<String> {
         self.store.setting(&default_model_key(agent)).ok().flatten()

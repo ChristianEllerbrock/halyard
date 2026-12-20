@@ -2,6 +2,7 @@
 
 mod format;
 mod graph;
+mod graph_columns;
 mod layout;
 mod panels;
 mod run_clock;

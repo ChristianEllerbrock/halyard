@@ -56,6 +56,10 @@ Modeled on Zed's agent panel (`panels/thread.rs`, tool recognition in `panels/to
 - The header shows agent · model · branch · state · time · tokens · cost, totaled over all runs (the first and each follow-up), plus "N runs" when there are several. A failed run leaves a red "Failed" line where it ended; a successful one leaves nothing.
 - The three CLIs name tools differently (claude `Bash/Read/Edit`, grok `grep/search_replace`, agy `run_command/edit_file`); `tool_view::classify` maps them. Add a name there when a new tool shows up as a wrench.
 
+## Graph tab
+
+A table, as in GitKraken (`panels/history.rs`, column model in `graph_columns.rs`): Branch / Tag, Graph, Commit message, Author, Date and SHA. Drag a header edge to resize a column; Commit message takes what is left (columns right of it are resized from their left edge). Right-click the header to show or hide columns (Commit message always shows; SHA starts hidden) or to reset the widths. The Graph column is as wide as its lanes need until it is dragged. Widths and visibility are shared by all Graph tabs and saved in the settings table (`graph.columns`).
+
 ## Commit details (Inspector)
 
 Clicking a commit (or WIP) in the Graph shows it in the Inspector (`panels/commit_details.rs`, list logic in `panels/file_list.rs`), modeled on GitKraken:

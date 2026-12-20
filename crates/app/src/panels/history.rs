@@ -2,6 +2,7 @@
 
 use crate::format::{initials, lane_color, relative_time, selection_bg, status_color};
 use crate::graph::{self, Row};
+use crate::graph_columns::Column;
 use crate::state::{AppModel, CenterView, CommitSelection, HistoryRev, ModelEvent, OpenTarget};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
@@ -9,12 +10,14 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::dock::Panel;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, PathBuilder, Render,
-    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
-    UniformListScrollHandle, Window, canvas, div, point, px, uniform_list,
+    App, AppContext as _, ClickEvent, Context, DragMoveEvent, Entity, EventEmitter, FocusHandle,
+    Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ParentElement as _, PathBuilder, Render, ScrollStrategy, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Task, UniformListScrollHandle, Window, canvas,
+    div, point, px, uniform_list,
 };
 use orch_core::model::{ProjectId, TaskId};
 use orch_git::{FileChange, GraphCommit, RefKind, RefLabel, Repo};
@@ -24,7 +27,6 @@ use std::time::Duration;
 
 const ROW_H: f32 = 28.;
 const LANE_W: f32 = 18.;
-const REF_W: f32 = 180.;
 const MAX_LANES: usize = 12;
 const MAX_COMMITS: usize = 1000;
 const WIP_ID: &str = "WIP";
@@ -117,6 +119,7 @@ impl HistoryPanel {
                 cx.notify();
             }
             ModelEvent::RepoChanged(p) if *p == this.project => this.reload(cx),
+            ModelEvent::GraphColumnsChanged => cx.notify(),
             _ => {}
         })
         .detach();
@@ -373,17 +376,86 @@ impl Render for HistoryPanel {
         }
 
         let gw = graph_width(&self.rows);
-        let header = |t: &'static str| div().text_xs().text_color(theme.muted_foreground).child(t);
-        let head = div()
+        let cols = self.model.read(cx).graph_columns().clone();
+        let mut head = div()
+            .id("history-head")
             .flex()
             .flex_none()
             .items_center()
             .h(px(24.))
             .border_b_1()
             .border_color(theme.border)
-            .child(div().w(px(REF_W)).px(px(6.)).child(header("BRANCH / TAG")))
-            .child(div().w(px(gw)).flex_none().child(header("GRAPH")))
-            .child(div().px(px(6.)).child(header("COMMIT MESSAGE")));
+            .text_xs()
+            .text_color(theme.muted_foreground);
+        let mut right_of_message = false;
+        for col in cols.visible() {
+            if col == Column::Message {
+                right_of_message = true;
+                head = head.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(6.))
+                        .truncate()
+                        .child(col.title()),
+                );
+                continue;
+            }
+            // The edge to drag: right of the column, or left of it after the message.
+            let border = theme.border;
+            let handle = div()
+                .id(SharedString::from(format!("resize-{}", col.title())))
+                .absolute()
+                .top_0()
+                .h_full()
+                .w(px(7.))
+                .when(right_of_message, |d| d.left(px(-3.)))
+                .when(!right_of_message, |d| d.right(px(-3.)))
+                .cursor_col_resize()
+                .flex()
+                .justify_center()
+                .child(div().w(px(1.)).h_full().bg(border))
+                .on_drag(ColumnDrag(col), |_, _, _, cx| cx.new(|_| DragGhost))
+                .on_click(|_, _, cx| cx.stop_propagation());
+            head = head.child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .w(px(cols.width(col, gw)))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .px(px(6.))
+                    .child(div().truncate().child(col.title()))
+                    .child(handle),
+            );
+        }
+        let menu_cols = cols.clone();
+        let head = head.context_menu(move |mut menu, _, _| {
+            menu = menu.label("Columns");
+            for col in Column::ALL {
+                let cols = menu_cols.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(col.label())
+                        .checked(cols.shown(col))
+                        .disabled(col == Column::Message)
+                        .on_click(move |_, _, cx| {
+                            let mut c = cols.clone();
+                            c.toggle(col);
+                            AppModel::global(cx).update(cx, |m, cx| m.set_graph_columns(c, cx));
+                        }),
+                );
+            }
+            let cols = menu_cols.clone();
+            menu.separator()
+                .item(
+                    PopupMenuItem::new("Reset column widths").on_click(move |_, _, cx| {
+                        let mut c = cols.clone();
+                        c.reset_widths();
+                        AppModel::global(cx).update(cx, |m, cx| m.set_graph_columns(c, cx));
+                    }),
+                )
+        });
 
         let list = uniform_list(
             "history-rows",
@@ -406,9 +478,11 @@ impl Render for HistoryPanel {
                             .map(|t| t.agent.clone());
 
                         // Ref pills.
+                        let cols = this.model.read(cx).graph_columns().clone();
                         let mut pills = div()
-                            .w(px(REF_W))
+                            .w(px(cols.width(Column::Refs, gw)))
                             .flex_none()
+                            .overflow_hidden()
                             .px(px(6.))
                             .flex()
                             .items_center()
@@ -498,7 +572,7 @@ impl Render for HistoryPanel {
                         let mut graph_col = div()
                             .relative()
                             .flex_none()
-                            .w(px(gw))
+                            .w(px(cols.width(Column::Graph, gw)))
                             .h_full()
                             .overflow_hidden()
                             .child(paint_edges(
@@ -586,31 +660,56 @@ impl Render for HistoryPanel {
                                 .when(d > 0, |e| e.child(part("\u{2212}", d, 'D')))
                         } else {
                             let c = commit.as_ref().expect("commit row");
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .w_full()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_color(theme.foreground)
-                                        .child(c.subject.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(format!(
-                                            "{} \u{b7} {}",
-                                            c.author,
-                                            relative_time(&c.date)
-                                        )),
-                                )
+                            div().flex().items_center().w_full().child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(theme.foreground)
+                                    .child(c.subject.clone()),
+                            )
                         };
+                        // Author, date and SHA: their own columns (empty on the WIP row).
+                        let cell = |col: Column, text: String, mono: bool| {
+                            div()
+                                .flex_none()
+                                .w(px(cols.width(col, gw)))
+                                .px(px(6.))
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .when(mono, |d| d.font_family(theme.mono_font_family.clone()))
+                                .child(text)
+                        };
+                        let author = commit
+                            .as_ref()
+                            .map(|c| c.author.clone())
+                            .unwrap_or_default();
+                        let date = commit
+                            .as_ref()
+                            .map(|c| relative_time(&c.date))
+                            .unwrap_or_default();
+                        let sha = commit.as_ref().map(|c| c.short.clone()).unwrap_or_default();
+                        let mut message = Some(div().flex_1().min_w_0().px(px(6.)).child(msg));
+                        let (mut pills, mut graph_col) = (Some(pills), Some(graph_col));
+                        let cells: Vec<gpui_kit::gpui::AnyElement> = cols
+                            .visible()
+                            .into_iter()
+                            .filter_map(|col| match col {
+                                Column::Refs => pills.take().map(|e| e.into_any_element()),
+                                Column::Graph => graph_col.take().map(|e| e.into_any_element()),
+                                Column::Message => message.take().map(|e| e.into_any_element()),
+                                Column::Author => {
+                                    Some(cell(col, author.clone(), false).into_any_element())
+                                }
+                                Column::Date => {
+                                    Some(cell(col, date.clone(), false).into_any_element())
+                                }
+                                Column::Sha => {
+                                    Some(cell(col, sha.clone(), true).into_any_element())
+                                }
+                            })
+                            .collect();
 
                         let hover = theme.list_hover;
                         div()
@@ -623,9 +722,8 @@ impl Render for HistoryPanel {
                             .cursor_pointer()
                             .when(selected == Some(ix), |e| e.bg(selection_bg(&theme)))
                             .when(selected != Some(ix), |e| e.hover(move |s| s.bg(hover)))
-                            .child(pills)
-                            .child(graph_col)
-                            .child(div().flex_1().min_w_0().px(px(6.)).pr(px(12.)).child(msg))
+                            .pr(px(6.))
+                            .children(cells)
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 window.focus(&this.focus_handle, cx);
                                 this.select(ix, cx);
@@ -638,7 +736,31 @@ impl Render for HistoryPanel {
         .flex_1()
         .w_full();
 
-        root.child(head).child(list)
+        // Dragging a header edge resizes its column; the table is the whole panel.
+        root.on_drag_move(
+            cx.listener(move |this, ev: &DragMoveEvent<ColumnDrag>, _, cx| {
+                let col = ev.drag(cx).0;
+                let x = f32::from(ev.event.position.x - ev.bounds.left());
+                let table = f32::from(ev.bounds.size.width);
+                let mut cols = this.model.read(cx).graph_columns().clone();
+                cols.drag(col, x, table, gw);
+                this.model.update(cx, |m, cx| m.set_graph_columns(cols, cx));
+            }),
+        )
+        .child(head)
+        .child(list)
+    }
+}
+
+/// What a column-edge drag carries.
+struct ColumnDrag(Column);
+
+/// The drag needs a view to show under the pointer; the moving edge is enough.
+struct DragGhost;
+
+impl Render for DragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
     }
 }
 

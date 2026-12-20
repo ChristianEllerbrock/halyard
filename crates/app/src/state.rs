@@ -5,6 +5,7 @@
 //! [`ModelEvent`]s; they call its methods for actions. Core events arrive over the event bus
 //! and are forwarded onto the GPUI thread.
 
+use crate::graph_columns::GraphColumns;
 use crate::run_clock::RunClock;
 use crate::tab_menu::CloseTabs;
 use anyhow::{Context as _, Result, anyhow};
@@ -50,6 +51,8 @@ pub enum ModelEvent {
     AskRemoveProject(ProjectId),
     /// A project was removed from Halyard: its tabs close.
     ProjectRemoved(ProjectId),
+    /// The Graph tabs' columns changed.
+    GraphColumnsChanged,
     /// A tab changed what it saves in the layout (e.g. a Markdown file's preview).
     TabStateChanged,
 }
@@ -156,6 +159,9 @@ pub struct AppModel {
     orchestrators: HashMap<ProjectId, OrchestratorSession>,
     /// How long each task's agent has worked.
     clocks: HashMap<TaskId, RunClock>,
+    /// The Graph tabs' columns (shared, saved in the settings table).
+    graph_columns: GraphColumns,
+    _save_columns: Option<gpui_kit::gpui::Task<()>>,
 }
 
 impl EventEmitter<ModelEvent> for AppModel {}
@@ -211,6 +217,8 @@ impl AppModel {
         let (approvals, mut approval_rx) = mpsc::unbounded_channel::<MergeRequest>();
 
         let selected_project = projects.first().map(|p| p.id);
+        let graph_columns =
+            GraphColumns::from_json(rt.setting(crate::graph_columns::KEY).as_deref());
         let model = cx.new(|_| AppModel {
             rt,
             tokio,
@@ -224,6 +232,8 @@ impl AppModel {
             approvals,
             orchestrators: HashMap::new(),
             clocks,
+            graph_columns,
+            _save_columns: None,
         });
 
         let weak = model.downgrade();
@@ -372,6 +382,32 @@ impl AppModel {
 
     pub fn has_orchestrator(&self, project: ProjectId) -> bool {
         self.orchestrators.contains_key(&project)
+    }
+
+    // ----- Graph columns -----
+
+    pub fn graph_columns(&self) -> &GraphColumns {
+        &self.graph_columns
+    }
+
+    /// Change the Graph columns; saved shortly after (a drag saves once at its end).
+    pub fn set_graph_columns(&mut self, cols: GraphColumns, cx: &mut Context<Self>) {
+        if cols == self.graph_columns {
+            return;
+        }
+        self.graph_columns = cols;
+        cx.emit(ModelEvent::GraphColumnsChanged);
+        self._save_columns = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(400))
+                .await;
+            let _ = this.update(cx, |m, _| {
+                let json = m.graph_columns.to_json();
+                if let Err(e) = m.rt.set_setting(crate::graph_columns::KEY, Some(&json)) {
+                    eprintln!("halyard: saving the Graph columns failed: {e:#}");
+                }
+            });
+        }));
     }
 
     // ----- removing a project -----
