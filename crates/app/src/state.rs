@@ -82,7 +82,13 @@ pub struct CommitSelection {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum OpenTarget {
     /// A project file, read-only with syntax highlighting. `path` is relative to the root.
-    File { project: ProjectId, path: String },
+    /// With `rev`, the file as it was in that commit instead of on disk.
+    File {
+        project: ProjectId,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rev: Option<String>,
+    },
     /// Uncommitted changes against HEAD (staged, unstaged and untracked): one file or all.
     WorkingDiff {
         project: ProjectId,

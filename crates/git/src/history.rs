@@ -72,6 +72,25 @@ pub struct CommitDetails {
 }
 
 impl Repo {
+    /// A file's content as it was in a commit.
+    pub fn file_at(&self, rev: &str, path: &str) -> Result<Vec<u8>> {
+        let spec = format!("{rev}:{path}");
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(["show", &spec])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .output()?;
+        if !out.status.success() {
+            return Err(GitError::Command {
+                args: format!("show {spec}"),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            });
+        }
+        Ok(out.stdout)
+    }
+
     /// Every file in a commit's tree (paths with `/`, as git sorts them).
     pub fn files_at(&self, rev: &str) -> Result<Vec<String>> {
         let out = git(&self.root, &["ls-tree", "-r", "-z", "--name-only", rev])?;

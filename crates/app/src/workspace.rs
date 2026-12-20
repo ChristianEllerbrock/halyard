@@ -221,12 +221,16 @@ impl Workspace {
             return;
         }
         let id = match &target {
-            OpenTarget::File { project: p, path } => {
+            OpenTarget::File {
+                project: p,
+                path,
+                rev,
+            } => {
                 let Some(root) = self.model.read(cx).project_root(*p) else {
                     return;
                 };
-                let path = path.clone();
-                let panel = cx.new(|cx| CodePanel::new(*p, root, path, window, cx));
+                let (path, rev) = (path.clone(), rev.clone());
+                let panel = cx.new(|cx| CodePanel::new(*p, root, path, rev, window, cx));
                 self.add_center(panel, project, window, cx)
             }
             OpenTarget::History { project: p } => {

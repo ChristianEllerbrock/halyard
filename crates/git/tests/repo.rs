@@ -584,3 +584,14 @@ fn files_at_lists_a_commits_whole_tree() {
     );
     assert_eq!(repo.files_at("HEAD~1").unwrap(), vec!["a.txt".to_string()]);
 }
+
+#[test]
+fn file_at_reads_a_files_old_content() {
+    let (_t, repo) = temp_repo();
+    let root = repo.root().to_path_buf();
+    fs::write(root.join("a.txt"), "two\n").unwrap();
+    sh(&root, &["commit", "-qam", "change"]);
+    assert_eq!(repo.file_at("HEAD~1", "a.txt").unwrap(), b"one\n");
+    assert_eq!(repo.file_at("HEAD", "a.txt").unwrap(), b"two\n");
+    assert!(repo.file_at("HEAD", "missing.txt").is_err());
+}

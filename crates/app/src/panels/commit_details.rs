@@ -599,7 +599,8 @@ impl CommitDetailsView {
             }))
     }
 
-    /// A changed file's row, or a muted one for a file the commit did not change.
+    /// A changed file's row, or a muted one for a file the commit did not change (opens
+    /// the file as it was in the commit).
     #[allow(clippy::too_many_arguments)]
     fn entry_row(
         &self,
@@ -622,17 +623,40 @@ impl CommitDetailsView {
             Some((_, n)) => (String::new(), n.to_string()),
             None => (String::new(), entry.path.clone()),
         };
+        // Opens the file as it was in this commit.
+        let target = match (&self.shown, commit) {
+            (Some(sel), Some(c)) => Some(OpenTarget::File {
+                project: sel.project,
+                path: entry.path.clone(),
+                rev: Some(c.id.clone()),
+            }),
+            _ => None,
+        };
+        let selected = target
+            .as_ref()
+            .is_some_and(|t| self.model.read(cx).shows(t));
+        let hover_bg = theme.list_active.opacity(0.5);
         div()
+            .id(SharedString::from(format!("unchanged-{}", entry.path)))
             .flex()
             .flex_row()
             .items_center()
             .gap_2()
             .pl(px(16.0 * depth as f32))
             .py_0p5()
+            .rounded_sm()
             .text_sm()
             .text_color(theme.muted_foreground)
             .whitespace_nowrap()
             .overflow_hidden()
+            .cursor_pointer()
+            .when(selected, |d| d.bg(selection_bg(&theme)))
+            .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if let Some(t) = target.clone() {
+                    this.model.update(cx, |m, cx| m.open(t, cx));
+                }
+            }))
             .child(div().w_4().flex_none())
             .child(div().flex_none().child(name))
             .child(

@@ -61,6 +61,9 @@ pub struct FileInfo {
     /// A Markdown file shown rendered.
     #[serde(default)]
     pub preview: bool,
+    /// The commit the file is shown from (`None`: the file on disk).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -300,17 +303,19 @@ pub fn register(cx: &mut App) {
             project,
             path,
             preview,
+            rev,
         } = info(ctx.state()).unwrap_or(FileInfo {
             project: ProjectId::default(),
             path: String::new(),
             preview: false,
+            rev: None,
         });
         let root = AppModel::global(cx)
             .read(cx)
             .project_root(project)
             .unwrap_or_default();
         panel_handle(cx.new(|cx| {
-            let mut panel = CodePanel::new(project, root, path, window, cx);
+            let mut panel = CodePanel::new(project, root, path, rev, window, cx);
             panel.set_preview(preview);
             panel
         }))

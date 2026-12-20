@@ -428,6 +428,7 @@ impl Places {
         Some(OpenTarget::File {
             project: self.project?,
             path,
+            rev: None,
         })
     }
 }

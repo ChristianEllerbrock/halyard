@@ -21,12 +21,13 @@ use std::path::PathBuf;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 pub struct CodePanel {
-    #[allow(dead_code)]
     model: Entity<AppModel>,
     project: ProjectId,
     root: PathBuf,
     /// Relative to `root`, with `/` separators.
     path: String,
+    /// Shown as it was in this commit (`None`: the file on disk).
+    rev: Option<String>,
     editor: Entity<EditorState>,
     /// Shown instead of the editor (too large, binary, unreadable).
     message: Option<String>,
@@ -56,6 +57,14 @@ fn read_file(full: &std::path::Path) -> Loaded {
     let mut bytes = Vec::new();
     if let Err(e) = std::fs::File::open(full).and_then(|mut f| f.read_to_end(&mut bytes)) {
         return Loaded::Message(format!("Cannot read file: {e}"));
+    }
+    from_bytes(bytes)
+}
+
+fn from_bytes(bytes: Vec<u8>) -> Loaded {
+    if bytes.len() as u64 > MAX_BYTES {
+        let mb = bytes.len() as f64 / (1024.0 * 1024.0);
+        return Loaded::Message(format!("File too large to show ({mb:.1} MB)"));
     }
     if bytes.iter().take(8192).any(|b| *b == 0) {
         return Loaded::Message("Binary file".into());
@@ -97,14 +106,17 @@ impl CodePanel {
         OpenTarget::File {
             project: self.project,
             path: self.path.clone(),
+            rev: self.rev.clone(),
         }
     }
 
     fn view(&self) -> CenterView {
-        CenterView::Target(OpenTarget::File {
-            project: self.project,
-            path: self.path.clone(),
-        })
+        CenterView::Target(self.target())
+    }
+
+    /// The commit shown, shortened ("c73e6ec").
+    fn short_rev(&self) -> Option<String> {
+        self.rev.as_ref().map(|r| r.chars().take(7).collect())
     }
 
     /// Show `root/path`. The file is read in the background.
@@ -112,6 +124,7 @@ impl CodePanel {
         project: ProjectId,
         root: PathBuf,
         path: String,
+        rev: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -127,6 +140,7 @@ impl CodePanel {
             project,
             root,
             path,
+            rev,
             editor,
             message: None,
             text: SharedString::default(),
@@ -150,10 +164,21 @@ impl CodePanel {
 
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let full = self.root.join(&self.path);
+        let (root, path, rev) = (self.root.clone(), self.path.clone(), self.rev.clone());
         self.load_task = Some(cx.spawn_in(window, async move |this, cx| {
             let loaded = cx
                 .background_executor()
-                .spawn(async move { read_file(&full) })
+                .spawn(async move {
+                    match rev {
+                        None => read_file(&full),
+                        Some(rev) => {
+                            match orch_git::Repo::open(&root).and_then(|r| r.file_at(&rev, &path)) {
+                                Ok(bytes) => from_bytes(bytes),
+                                Err(e) => Loaded::Message(format!("Cannot read file: {e:#}")),
+                            }
+                        }
+                    }
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 match loaded {
@@ -183,6 +208,7 @@ impl gpui_kit::base::dock::Panel for CodePanel {
                 project: self.project,
                 path: self.path.clone(),
                 preview: self.preview,
+                rev: self.rev.clone(),
             },
         )
     }
@@ -232,7 +258,10 @@ impl Render for CodePanel {
                     .text_xs()
                     .font_family(theme.mono_font_family.clone())
                     .text_color(theme.muted_foreground)
-                    .child(self.path.clone()),
+                    .child(match self.short_rev() {
+                        Some(r) => format!("{} at {r}", self.path),
+                        None => self.path.clone(),
+                    }),
             )
             .child(
                 div()
@@ -240,6 +269,24 @@ impl Render for CodePanel {
                     .flex_row()
                     .items_center()
                     .gap_1()
+                    .when(self.rev.is_some(), |d| {
+                        let current = OpenTarget::File {
+                            project: self.project,
+                            path: self.path.clone(),
+                            rev: None,
+                        };
+                        d.child(
+                            Button::new("code-current")
+                                .ghost()
+                                .xsmall()
+                                .label("Open current version")
+                                .tooltip("The file as it is in the project now")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let t = current.clone();
+                                    this.model.update(cx, |m, cx| m.open(t, cx));
+                                })),
+                        )
+                    })
                     .when(self.is_markdown(), |d| {
                         let preview = self.preview;
                         d.child(
@@ -318,7 +365,10 @@ impl Render for CodePanel {
 impl CodePanel {
     fn tab_label(&self, _: &App) -> Option<SharedString> {
         let name = self.path.rsplit('/').next().unwrap_or(&self.path);
-        Some(name.to_string().into())
+        Some(match self.short_rev() {
+            Some(r) => format!("{name} @ {r}").into(),
+            None => name.to_string().into(),
+        })
     }
 }
 
