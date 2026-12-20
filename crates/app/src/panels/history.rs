@@ -131,6 +131,29 @@ impl HistoryPanel {
         in_center
     }
 
+    /// Show another project's history (a Graph docked at a side follows the selection).
+    pub fn set_project(&mut self, project: ProjectId, cx: &mut Context<Self>) {
+        if self.project == project {
+            return;
+        }
+        AppModel::report_view(
+            CenterView::Target(OpenTarget::History {
+                project: self.project,
+            }),
+            false,
+            cx,
+        );
+        self.project = project;
+        self.load = Load::Loading;
+        self.commits.clear();
+        self.wip.clear();
+        self.rows.clear();
+        self.fingerprint = None;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.reload(cx);
+        cx.notify();
+    }
+
     pub fn new(project: ProjectId, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = AppModel::global(cx);
         cx.subscribe(&model, |this, _, ev: &ModelEvent, cx| match ev {

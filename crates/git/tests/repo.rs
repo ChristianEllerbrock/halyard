@@ -595,3 +595,61 @@ fn file_at_reads_a_files_old_content() {
     assert_eq!(repo.file_at("HEAD", "a.txt").unwrap(), b"two\n");
     assert!(repo.file_at("HEAD", "missing.txt").is_err());
 }
+
+/// A plain folder (made a repository only to set a test identity; `git init` again is a
+/// no-op) becomes a repository whose first commit holds its files, minus ignored ones.
+fn plain_folder(files: &[(&str, &str)]) -> TempRepo {
+    let dir = std::env::temp_dir().join(format!(
+        "orch-git-init-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for (name, body) in files {
+        fs::write(dir.join(name), body).unwrap();
+    }
+    sh(&dir, &["init", "-q"]);
+    sh(&dir, &["config", "user.email", "test@example.com"]);
+    sh(&dir, &["config", "user.name", "Test"]);
+    sh(&dir, &["config", "commit.gpgsign", "false"]);
+    TempRepo(dir)
+}
+
+fn committed_files(dir: &Path) -> Vec<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["ls-tree", "-r", "--name-only", "HEAD"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn init_commits_the_folder_without_ignored_files() {
+    let t = plain_folder(&[
+        ("main.rs", "fn main() {}\n"),
+        (".gitignore", "secret.env\n"),
+        ("secret.env", "KEY=1\n"),
+    ]);
+    let repo = Repo::init(&t.0).unwrap();
+    assert_eq!(committed_files(&t.0), [".gitignore", "main.rs"]);
+    assert!(repo.head_commit().is_ok());
+    // Tasks can branch off it.
+    let wt = t.0.join("wt");
+    repo.create_worktree("halyard/x", &wt, &repo.current_branch().unwrap())
+        .unwrap();
+    assert!(wt.join("main.rs").exists());
+}
+
+#[test]
+fn init_of_an_empty_folder_makes_an_empty_first_commit() {
+    let t = plain_folder(&[]);
+    let repo = Repo::init(&t.0).unwrap();
+    assert!(committed_files(&t.0).is_empty());
+    assert!(repo.head_commit().is_ok());
+}

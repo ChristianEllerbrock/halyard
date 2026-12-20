@@ -155,6 +155,7 @@ impl Workspace {
                         }
                     }
                     ModelEvent::AskRemoveProject(p) => this.ask_remove_project(*p, window, cx),
+                    ModelEvent::AskInitRepo(path) => this.ask_init_repo(path.clone(), window, cx),
                     ModelEvent::ProjectRemoved(p) => this.drop_project_tabs(*p, window, cx),
                     ModelEvent::Open(target) => this.open_target(target.clone(), window, cx),
                     ModelEvent::Preview(target) => this.preview(target.clone(), window, cx),
@@ -496,6 +497,9 @@ impl Workspace {
         // it is, then have the center's top tabs report, so the sidebar highlights what
         // the middle shows.
         self.sync_graph_placement(cx);
+        if let Some(p) = self.shown_project {
+            self.retarget_side_graphs(p, cx);
+        }
         self.report_center(window, cx);
         true
     }
@@ -740,7 +744,46 @@ impl Workspace {
                 .unwrap_or(fallback);
             self.select_tab(active, window, cx);
         }
+        self.retarget_side_graphs(project, cx);
         self.schedule_save(cx);
+    }
+
+    /// A Graph docked at a side shows the selected project (the center and bottom tabs are
+    /// swapped per project instead; the side docks stay).
+    fn retarget_side_graphs(&mut self, project: ProjectId, cx: &mut Context<Self>) {
+        let mut graphs = Vec::new();
+        {
+            let area = self.dock.read(cx);
+            for placement in [DockPlacement::Left, DockPlacement::Right] {
+                let Some(tree) = area.layout(placement) else {
+                    continue;
+                };
+                for id in tree.panels() {
+                    if let Some(view) = area.panel(id)
+                        && let Ok(p) = view.view().downcast::<HistoryPanel>()
+                    {
+                        graphs.push((id, p));
+                    }
+                }
+            }
+        }
+        for (id, panel) in graphs {
+            let old = panel.read(cx).project();
+            if old == project {
+                continue;
+            }
+            panel.update(cx, |p, cx| p.set_project(project, cx));
+            if let Some(tab) = self.owned.get_mut(&id) {
+                tab.project = project;
+            }
+            if self.tabs.get(&OpenTarget::History { project: old }) == Some(&id) {
+                self.tabs.remove(&OpenTarget::History { project: old });
+            }
+            // A center Graph of that project keeps the sidebar's "Graph" link.
+            self.tabs
+                .entry(OpenTarget::History { project })
+                .or_insert(id);
+        }
     }
 
     /// Whether the project's orchestrator CLI is still running.
@@ -749,6 +792,70 @@ impl Workspace {
             .get(&project)
             .and_then(|t| t.read(cx).session().cloned())
             .is_some_and(|s| s.exit_status().is_none())
+    }
+
+    /// The folder to add is not a git repository: offer to make it one.
+    fn ask_init_repo(
+        &mut self,
+        path: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let has_files = std::fs::read_dir(&path)
+            .map(|mut d| d.any(|e| e.is_ok_and(|e| e.file_name() != ".DS_Store")))
+            .unwrap_or(false);
+        let has_ignore = path.join(".gitignore").exists();
+        let first_commit = match (has_files, has_ignore) {
+            (false, _) => "The repository starts with an empty first commit.".to_string(),
+            (true, true) => "Its current files go into a first commit, except those its \
+                             .gitignore excludes."
+                .to_string(),
+            (true, false) => "All of its current files go into a first commit. There is no \
+                              .gitignore, so add one first if the folder holds build output, \
+                              dependencies or secrets."
+                .to_string(),
+        };
+        let this = cx.entity().downgrade();
+        let model = self.model.clone();
+        let shown = path.display().to_string();
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let theme = cx.theme().clone();
+            let body = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .text_sm()
+                .child(
+                    div()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(theme.muted_foreground)
+                        .child(shown.clone()),
+                )
+                .child(
+                    "This folder is not a git repository. Halyard needs one: every task works \
+                     on its own branch, in its own worktree.",
+                )
+                .child(first_commit.clone());
+            let (this, model, path) = (this.clone(), model.clone(), path.clone());
+            alert
+                .title(format!("Initialize a git repository in {name}?"))
+                .child(body)
+                .show_cancel(true)
+                .ok_text("Initialize repository")
+                .on_ok(move |_, window, cx| {
+                    let res = model.update(cx, |m, cx| m.init_repo_and_add(&path, cx));
+                    let _ = this.update(cx, |this, cx| {
+                        this.error = res.err().map(|e| format!("{e:#}"));
+                        cx.notify();
+                    });
+                    window.refresh();
+                    true
+                })
+        });
     }
 
     /// "Remove project…": confirm, then remove the project from Halyard.

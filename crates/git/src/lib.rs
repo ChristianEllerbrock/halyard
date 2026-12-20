@@ -107,6 +107,19 @@ fn git_allow_1(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 impl Repo {
+    /// Make `path` a repository with a first commit of its files (minus what a .gitignore
+    /// excludes; an empty commit for an empty folder). Tasks branch off a commit, so a
+    /// repository without one cannot run them.
+    pub fn init(path: &Path) -> Result<Self> {
+        git(path, &["init", "-q"])?;
+        git(path, &["add", "-A"])?;
+        git(
+            path,
+            &["commit", "-q", "--allow-empty", "-m", "Initial commit"],
+        )?;
+        Self::open(path)
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let top = git(path, &["rev-parse", "--show-toplevel"])
             .map_err(|_| GitError::NotARepo(path.to_path_buf()))?;

@@ -49,6 +49,8 @@ pub enum ModelEvent {
     CloseTabs(PanelId, CloseTabs),
     /// "Remove project…" was chosen: the workspace asks for confirmation.
     AskRemoveProject(ProjectId),
+    /// A folder to add is not a git repository: the workspace offers to initialize one.
+    AskInitRepo(PathBuf),
     /// A project was removed from Halyard: its tabs close.
     ProjectRemoved(ProjectId),
     /// The Graph tabs' columns changed.
@@ -622,6 +624,24 @@ impl AppModel {
         Ok(id)
     }
 
+    /// Make `root` a git repository (first commit of its files), then add it as a project.
+    pub fn init_repo_and_add(&mut self, root: &Path, cx: &mut Context<Self>) -> Result<ProjectId> {
+        orch_git::Repo::init(root)?;
+        self.add_project(root, cx)
+    }
+
+    /// Add `root` as a project; when it is not a git repository, ask the user (through the
+    /// workspace) whether to initialize one instead of failing.
+    pub fn add_project_or_ask(&mut self, root: &Path, cx: &mut Context<Self>) -> Result<()> {
+        match self.add_project(root, cx) {
+            Err(e) if is_not_a_repo(&e) => {
+                cx.emit(ModelEvent::AskInitRepo(root.to_path_buf()));
+                Ok(())
+            }
+            res => res.map(|_| ()),
+        }
+    }
+
     /// Start (or return) the project's orchestrator: an MCP server plus the command to run
     /// the orchestrator CLI interactively in a terminal panel.
     pub fn orchestrator_spawn(&mut self, project: ProjectId) -> Result<SpawnOptions> {
@@ -903,4 +923,14 @@ impl Lane {
             Lane::Done => "Done",
         }
     }
+}
+
+/// Whether `e` says the folder is not a git repository.
+pub fn is_not_a_repo(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<orch_git::GitError>(),
+            Some(orch_git::GitError::NotARepo(_))
+        )
+    })
 }

@@ -37,11 +37,6 @@ pub fn run(open: Option<std::path::PathBuf>) {
                     return;
                 }
             };
-            if let Some(path) = open
-                && let Err(e) = model.update(cx, |m, cx| m.add_project(&path, cx))
-            {
-                eprintln!("halyard: could not open {}: {e:#}", path.display());
-            }
             // Reopen where the window was left, if that place is still on a display.
             let displays: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
             let window_bounds = window_state::SavedWindow::from_json(
@@ -58,8 +53,16 @@ pub fn run(open: Option<std::path::PathBuf>) {
                 app_id: Some("halyard".into()),
                 ..Default::default()
             };
-            gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| Workspace::new(window, cx))
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                let workspace = cx.new(|cx| Workspace::new(window, cx));
+                // `halyard <folder>`: added once the workspace listens, so a folder without
+                // a repository gets the question whether to initialize one.
+                if let Some(path) = &open
+                    && let Err(e) = model.update(cx, |m, cx| m.add_project_or_ask(path, cx))
+                {
+                    eprintln!("halyard: could not open {}: {e:#}", path.display());
+                }
+                workspace
             })
             .detach_and_log_err(cx);
             cx.activate(true);

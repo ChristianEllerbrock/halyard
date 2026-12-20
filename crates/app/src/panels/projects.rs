@@ -83,7 +83,7 @@ impl ProjectsPanel {
             let _ = this.update(cx, |this, cx| {
                 let res = this
                     .model
-                    .update(cx, |m, cx| m.add_project(&path, cx).map(|_| ()));
+                    .update(cx, |m, cx| m.add_project_or_ask(&path, cx));
                 this.error = res.err().map(|e| format!("{e:#}"));
                 cx.notify();
             });
