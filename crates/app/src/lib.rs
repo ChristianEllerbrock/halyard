@@ -8,6 +8,7 @@ mod panels;
 mod run_clock;
 mod settings_window;
 pub mod state;
+mod stats;
 mod tab_menu;
 mod window_state;
 mod workspace;
@@ -107,6 +108,7 @@ gpui_kit::assets::icon_assets!(
         Pencil,
         Rows2,
         SquareKanban,
+        ChartColumn,
         Wrench
     ]
 );

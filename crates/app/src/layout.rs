@@ -8,7 +8,7 @@
 
 use crate::panels::{
     BoardPanel, CodePanel, DiffPanel, GitPanel, HistoryPanel, InspectorPanel, ProjectSettingsPanel,
-    ProjectsPanel, TerminalPanel, ThreadPanel,
+    ProjectsPanel, StatsPanel, TerminalPanel, ThreadPanel,
 };
 use crate::state::{AppModel, OpenTarget};
 use gpui_kit::base::dock::{
@@ -112,13 +112,15 @@ pub fn restorable(state: &PanelState, model: &AppModel) -> bool {
         "thread" => info::<ThreadInfo>(state).is_some_and(|i| has_task(i.task)),
         "history" => info::<ProjectInfo>(state).is_some_and(|i| has_project(i.project)),
         "project_settings" => info::<ProjectInfo>(state).is_some_and(|i| has_project(i.project)),
+        "stats" => info::<ProjectInfo>(state).is_some_and(|i| has_project(i.project)),
         "code" => info::<FileInfo>(state).is_some_and(|i| has_project(i.project)),
         "diff" => info::<DiffInfo>(state).is_some_and(|i| match i.target {
             OpenTarget::File { project, .. }
             | OpenTarget::WorkingDiff { project, .. }
             | OpenTarget::CommitDiff { project, .. }
             | OpenTarget::History { project }
-            | OpenTarget::ProjectSettings { project } => has_project(project),
+            | OpenTarget::ProjectSettings { project }
+            | OpenTarget::Stats { project } => has_project(project),
             OpenTarget::TaskDiff { task } => has_task(task),
             OpenTarget::Board => true,
         }),
@@ -305,6 +307,12 @@ pub fn register(cx: &mut App) {
             .map(|i| i.project)
             .unwrap_or_default();
         panel_handle(cx.new(|cx| ProjectSettingsPanel::new(project, window, cx)))
+    });
+    register_panel(cx, "stats", |ctx, window, cx| {
+        let project = info::<ProjectInfo>(ctx.state())
+            .map(|i| i.project)
+            .unwrap_or_default();
+        panel_handle(cx.new(|cx| StatsPanel::new(project, window, cx)))
     });
     register_panel(cx, "code", |ctx, window, cx| {
         let FileInfo {

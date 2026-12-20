@@ -136,7 +136,11 @@ impl CommitDetailsView {
         });
         let (tree, sort_desc, view_all) = {
             let m = model.read(cx);
-            (flag(m, TREE_KEY), flag(m, SORT_DESC_KEY), flag(m, VIEW_ALL_KEY))
+            (
+                flag(m, TREE_KEY),
+                flag(m, SORT_DESC_KEY),
+                flag(m, VIEW_ALL_KEY),
+            )
         };
         let mut this = Self {
             model,

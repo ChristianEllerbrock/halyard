@@ -5,7 +5,7 @@ use crate::format::fmt_tokens;
 use crate::layout;
 use crate::panels::{
     BoardPanel, CodePanel, DiffPanel, GitPanel, HistoryPanel, InspectorPanel, ProjectSettingsPanel,
-    ProjectsPanel, TerminalPanel, ThreadPanel,
+    ProjectsPanel, StatsPanel, TerminalPanel, ThreadPanel,
 };
 use crate::state::{AppModel, Lane, ModelEvent, OpenTarget};
 use crate::tab_menu::CloseTabs;
@@ -266,6 +266,11 @@ impl Workspace {
                 let panel = cx.new(|cx| ProjectSettingsPanel::new(p, window, cx));
                 self.add_center(panel, project, window, cx)
             }
+            OpenTarget::Stats { project: p } => {
+                let p = *p;
+                let panel = cx.new(|cx| StatsPanel::new(p, window, cx));
+                self.add_center(panel, project, window, cx)
+            }
             _ => {
                 let t = target.clone();
                 let panel = cx.new(|cx| DiffPanel::new(t, window, cx));
@@ -515,6 +520,11 @@ impl Workspace {
             self.own(p, view, project, placement);
             self.tabs
                 .insert(OpenTarget::ProjectSettings { project }, id);
+        } else if let Ok(p) = any.clone().downcast::<StatsPanel>() {
+            self.closers.insert(id, closer(p.clone()));
+            let project = p.read(cx).project();
+            self.own(p, view, project, placement);
+            self.tabs.insert(OpenTarget::Stats { project }, id);
         } else if let Ok(p) = any.downcast::<DiffPanel>() {
             self.closers.insert(id, closer(p.clone()));
             let (target, preview) = {
@@ -575,7 +585,8 @@ impl Workspace {
             | OpenTarget::WorkingDiff { project, .. }
             | OpenTarget::CommitDiff { project, .. }
             | OpenTarget::History { project }
-            | OpenTarget::ProjectSettings { project } => Some(*project),
+            | OpenTarget::ProjectSettings { project }
+            | OpenTarget::Stats { project } => Some(*project),
             OpenTarget::TaskDiff { task } => self.model.read(cx).task(*task).map(|t| t.project_id),
             OpenTarget::Board => None,
         }

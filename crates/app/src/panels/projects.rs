@@ -319,6 +319,13 @@ impl ProjectsPanel {
                     cx,
                 ))
                 .child(self.nav_row(
+                    "nav-stats",
+                    IconName::ChartColumn,
+                    "Stats",
+                    OpenTarget::Stats { project },
+                    cx,
+                ))
+                .child(self.nav_row(
                     "nav-settings",
                     IconName::Settings,
                     "Settings",

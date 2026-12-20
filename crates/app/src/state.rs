@@ -112,6 +112,8 @@ pub enum OpenTarget {
     TaskDiff { task: TaskId },
     /// The project's settings page.
     ProjectSettings { project: ProjectId },
+    /// The project's token and cost totals.
+    Stats { project: ProjectId },
     /// The board, which always shows the selected project.
     Board,
 }
