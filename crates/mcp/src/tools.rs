@@ -136,6 +136,8 @@ pub(crate) fn to_json<T: Serialize>(v: &T) -> Result<String, String> {
 #[derive(Serialize)]
 pub(crate) struct TaskView {
     id: String,
+    /// The task's number in the project, as the user sees it ("#12").
+    number: u32,
     title: String,
     agent: String,
     state: String,
@@ -153,6 +155,7 @@ impl From<&Task> for TaskView {
     fn from(t: &Task) -> Self {
         Self {
             id: t.id.to_string(),
+            number: t.number,
             title: t.title.clone(),
             agent: t.agent.clone(),
             model: t.model.clone(),
@@ -174,7 +177,8 @@ impl From<&Task> for TaskView {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct CreateTaskParams {
-    /// Short title shown on the task board.
+    /// Short title shown on the task board. Halyard numbers tasks itself (#1, #2, …): no
+    /// "A:", "1." or similar prefix.
     pub title: String,
     /// Complete, self-contained instructions for the worker agent. It cannot see this
     /// conversation; include goals, constraints, relevant files and the definition of done.

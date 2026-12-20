@@ -141,6 +141,9 @@ impl TaskState {
 pub struct Task {
     pub id: TaskId,
     pub project_id: ProjectId,
+    /// Per-project task number (#1, #2, …), given by the store when the task is created.
+    #[serde(default)]
+    pub number: u32,
     pub title: String,
     /// Full instructions given to the worker agent.
     pub description: String,

@@ -26,6 +26,21 @@ pub fn selection_bg(theme: &Theme) -> Hsla {
     theme.primary.opacity(0.25)
 }
 
+/// A task's number as a small pill: "#12".
+pub fn number_pill(number: u32, theme: &Theme) -> gpui_kit::gpui::Div {
+    use gpui_kit::gpui::{ParentElement as _, Styled as _, div, px};
+    div()
+        .flex_none()
+        .px(px(5.))
+        .rounded(px(4.))
+        // Tinted with the text color so it shows on every surface (cards, sidebar, header).
+        .bg(theme.muted_foreground.opacity(0.18))
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .font_family(theme.mono_font_family.clone())
+        .child(format!("#{number}"))
+}
+
 /// Color for a git file status letter (A/M/D/R/C/T/?/U).
 pub fn status_color(status: char, theme: &Theme) -> Hsla {
     match status {

@@ -69,11 +69,18 @@ CREATE TABLE events (
     "ALTER TABLE tasks ADD COLUMN tokens INTEGER;",
     "ALTER TABLE tasks ADD COLUMN model TEXT;",
     "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+    // Per-project task numbers; existing tasks are numbered in creation order.
+    "ALTER TABLE tasks ADD COLUMN number INTEGER NOT NULL DEFAULT 0;
+     UPDATE tasks SET number = (
+        SELECT COUNT(*) FROM tasks t2
+        WHERE t2.project_id = tasks.project_id
+          AND (t2.created_at < tasks.created_at
+               OR (t2.created_at = tasks.created_at AND t2.id <= tasks.id)));",
 ];
 
 const TASK_COLUMNS: &str = "id, project_id, title, description, agent, mode, state, branch, \
     worktree, session_id, depends_on, result, error, cost_usd, created_at, updated_at, \
-    merged_commit, tokens, model";
+    merged_commit, tokens, model, number";
 
 fn conv_err<E>(idx: usize, e: E) -> rusqlite::Error
 where
@@ -153,6 +160,7 @@ fn task_from_row(r: &Row<'_>) -> rusqlite::Result<Task> {
         merged_commit: r.get(16)?,
         tokens: r.get::<_, Option<i64>>(17)?.map(|n| n as u64),
         model: r.get(18)?,
+        number: r.get::<_, i64>(19)? as u32,
     })
 }
 
@@ -290,15 +298,19 @@ impl Store {
         Ok(())
     }
 
-    pub fn insert_task(&self, task: &Task) -> StoreResult<()> {
+    /// Inserts a task, giving it the project's next number (`task.number` is ignored).
+    /// Returns that number.
+    pub fn insert_task(&self, task: &Task) -> StoreResult<u32> {
         let sql = format!(
             "INSERT INTO tasks ({TASK_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, \
-             ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)"
+             ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, \
+             (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks WHERE project_id = ?2))"
         );
         let mode = enum_to_string(&task.mode)?;
         let state = enum_to_string(&task.state)?;
         let deps = serde_json::to_string(&task.depends_on)?;
-        self.lock().execute(
+        let conn = self.lock();
+        conn.execute(
             &sql,
             params![
                 task.id.to_string(),
@@ -322,7 +334,12 @@ impl Store {
                 task.model,
             ],
         )?;
-        Ok(())
+        let number: i64 = conn.query_row(
+            "SELECT number FROM tasks WHERE id = ?1",
+            params![task.id.to_string()],
+            |r| r.get(0),
+        )?;
+        Ok(number as u32)
     }
 
     /// Replaces every column of an existing task; NotFound if absent.

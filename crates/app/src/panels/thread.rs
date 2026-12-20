@@ -1106,11 +1106,20 @@ impl ThreadPanel {
             .gap_0p5()
             .flex_1()
             .min_w_0()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
-                "{} {}",
-                state_dot(t.state),
-                t.title
-            )))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(crate::format::number_pill(t.number, theme))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("{} {}", state_dot(t.state), t.title)),
+                    ),
+            )
             .child(
                 div()
                     .text_xs()
@@ -1240,7 +1249,12 @@ impl ThreadPanel {
     fn tab_label(&self, cx: &App) -> Option<SharedString> {
         let model = AppModel::global(cx);
         let name = match model.read(cx).task(self.task) {
-            Some(t) => format!("{} {}", state_dot(t.state), truncate(&t.title, 30)),
+            Some(t) => format!(
+                "{} #{} {}",
+                state_dot(t.state),
+                t.number,
+                truncate(&t.title, 30)
+            ),
             None => "Thread".to_string(),
         };
         Some(name.into())

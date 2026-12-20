@@ -375,6 +375,16 @@ impl AppModel {
         Some((clock.seconds(running, chrono::Utc::now()), clock.runs()))
     }
 
+    /// The model a task runs on: the one it was given, else the one its CLI reported.
+    pub fn task_model(&self, task: &Task) -> Option<String> {
+        task.model.clone().or_else(|| {
+            self.clocks
+                .get(&task.id)
+                .and_then(|c| c.model())
+                .map(str::to_string)
+        })
+    }
+
     pub fn events(&self, task: TaskId) -> Vec<AgentEvent> {
         self.rt.events(task, None).unwrap_or_default()
     }

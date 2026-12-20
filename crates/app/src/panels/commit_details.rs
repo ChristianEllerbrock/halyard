@@ -1093,7 +1093,9 @@ impl CommitDetailsView {
                     .children(
                         d.body
                             .lines()
-                            .map(|l| div().min_h(px(8.0)).child(l.to_string())),
+                            // flex_none: in the scrolling box, lines must keep their wrapped
+                            // height instead of shrinking onto each other.
+                            .map(|l| div().flex_none().min_h(px(8.0)).child(l.to_string())),
                     ),
             );
         }

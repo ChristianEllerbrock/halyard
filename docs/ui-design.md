@@ -3,7 +3,9 @@
 These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (agent panel, git and parallel-agents docs) on 2026-12-18. Both are used only as inspiration: we copy no branding, assets or names.
 
 ## Layout (dock)
-- **Left: Project sidebar** (tabs Project, Git), showing only the selected project. The Project tab has a project switcher (its menu lists all projects and "Add project…"), the fixed entries **Board** and **Graph**, then the project's tasks (status dot, agent, title).
+- **Left: Project sidebar**, showing only the selected project: a project switcher (its menu lists all projects and "Add project…"), the fixed entries **Board**, **Graph**, **Stats** and **Settings**, then the project's tasks. Each task row: status dot, number pill (`#12`), title and run time, with the agent and model below in small muted text. (The Git tab was dropped: the Graph and the Inspector show branches, tags and changes.)
+- **Task numbers:** every task gets a per-project number (#1, #2, … in creation order; `Store::insert_task` assigns it). It shows as a pill (`format::number_pill`) in the sidebar, on board cards, in the thread tab and header, and in the Inspector; commits read `#12 Title [halyard task 1a2b3c4d]` and merges `Merge #12: Title`. The orchestrator sees the numbers and is told not to put its own prefixes ("A:") in titles.
+- **Task model:** the model a task was given, else the one its CLI reported at session start (`AppModel::task_model`).
 - **Center: tabs** of the selected project only: Board, Graph, task threads, diffs and files. Switching projects hides the other projects' tabs and brings back this project's. Board, Shell and the side panels have no close button; every other tab does.
 - **Right: Inspector** for the selected task: state, agent, branch, cost, changed files (diff stat), and actions (Merge, Send follow-up, Cancel, Retry). This follows orchestrator.inc's Summary tab.
 - **Bottom: Terminals.** One tab for the orchestrator CLI and one per interactive agent.
@@ -11,7 +13,7 @@ These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (ag
 - **Keyboard-first:** a command palette on cmd-k/cmd-shift-p. Every action is reachable from it.
 
 ## Visual conventions
-- **Selection highlight:** every selected or active row uses `format::selection_bg(theme)`, the theme's primary color at 25 % opacity. That covers sidebar entries (Board, Graph), tasks, Git navigator rows, the selected Graph row and files in the commit details. Do not use `theme.list_active`/`list_hover` or `theme.muted` for selection: they are too faint on the dark panels. A selected row shows no hover effect, so the hover color cannot hide the selection.
+- **Selection highlight:** every selected or active row uses `format::selection_bg(theme)`, the theme's primary color at 25 % opacity. That covers sidebar entries (Board, Graph), tasks, the selected Graph row and files in the commit details. Do not use `theme.list_active`/`list_hover` or `theme.muted` for selection: they are too faint on the dark panels. A selected row shows no hover effect, so the hover color cannot hide the selection.
 - **One highlight per sidebar, tied to the middle:** a sidebar or list row that opens a center tab is highlighted only while that tab is the one displayed (`AppModel::shows(&target)` / `center_view()`). Each center panel reports what it shows from its `set_active` and `on_removed` via `AppModel::report_view`. So with the Graph displayed, only "Graph" and the Git row that selected the Graph row are highlighted; a task lights up only while its thread is shown, a file only while it or its diff is shown. Rows inside the displayed view itself (the Graph's selected row) keep their own selection.
 
 ## Board
@@ -24,7 +26,7 @@ These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (ag
   - **Done** = Done or Cancelled. A footer bar ("Done" with a count, Archive icon) toggles the Done lane, which shows the 10 most recent.
 - Each lane header has a colored dot (muted, blue, red, amber, green), the title and the count.
 - **Cards** show one unit of work, in a rounded, bordered card:
-  - Body: an agent avatar (one letter on a color picked from the agent name), the title (two lines at most), the branch in mono font, and a meta row with the model and the cost or tokens.
+  - Body: an agent avatar (one letter on a color picked from the agent name), the number pill, the title (two lines at most, ending in "…" when cut), the branch in mono font, and a meta row with the model and the cost or tokens.
   - Footer: a status line colored by the lane, with an icon, and the time ("now", "5m ago", "2h ago", "3d ago"). For Working tasks the status is the **live activity** ("Editing main.rs", "Running cargo test", "Planning") and the time is the last activity. Other lanes show "Awaiting review", "Merge requested", "Merged", the first line of the error, and so on.
   - Ready-to-merge cards carry a green Merge button and a Decline button.
   - Failed cards have a red tint and border; Ready-to-merge cards have a green border. A selected card uses the standard selection highlight and has no hover effect.
@@ -106,4 +108,4 @@ The main window's size, position and mode (normal, maximized, full screen) are s
 
 - Each panel's `dump` records what it shows (task, file, diff target); `layout::register` has a builder per panel name that rebuilds it.
 - Orchestrator terminals are not saved (their process ends with the app). Tabs whose task or project is gone are dropped on restore.
-- A saved layout missing a fixed panel (Project, Git, Inspector, Board, Shell); a saved Files tab (dropped) is left out is ignored and the default layout is built.
+- A saved layout missing a fixed panel (Project, Inspector, Board, Shell) is ignored and the default layout is built. Saved Files and Git tabs (both dropped) are left out.

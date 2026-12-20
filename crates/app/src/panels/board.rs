@@ -295,8 +295,8 @@ impl BoardPanel {
         let model = self.model.clone();
 
         let mut meta: Vec<String> = Vec::new();
-        if let Some(m) = &task.model {
-            meta.push(m.clone());
+        if let Some(m) = self.model.read(cx).task_model(task) {
+            meta.push(m);
         }
         if let Some(c) = task.cost_usd {
             meta.push(format!("${c:.2}"));
@@ -336,11 +336,19 @@ impl BoardPanel {
                     )
                     .child(
                         div()
+                            .flex_none()
+                            .pt(px(1.))
+                            .child(crate::format::number_pill(task.number, theme)),
+                    )
+                    .child(
+                        div()
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .line_clamp(2)
+                            .text_ellipsis()
                             .child(truncate(&task.title, 80)),
                     ),
             )

@@ -14,10 +14,15 @@ pub struct RunClock {
     /// The latest event of the run in progress.
     last: Option<DateTime<Utc>>,
     runs: u32,
+    /// The model the CLI last reported running on.
+    model: Option<String>,
 }
 
 impl RunClock {
     pub fn push(&mut self, e: &AgentEvent) {
+        if let AgentEventKind::SessionStarted { model: Some(m), .. } = &e.kind {
+            self.model = Some(m.clone());
+        }
         let start = *self.start.get_or_insert(e.at);
         self.last = Some(e.at);
         if matches!(e.kind, AgentEventKind::Result { .. }) {
@@ -42,6 +47,11 @@ impl RunClock {
     /// Finished runs.
     pub fn runs(&self) -> u32 {
         self.runs
+    }
+
+    /// The model the CLI last reported, if any.
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
     }
 
     /// Whether the agent ever started.

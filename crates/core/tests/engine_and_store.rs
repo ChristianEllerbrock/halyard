@@ -21,6 +21,7 @@ fn task(p: &Project) -> Task {
     Task {
         id: TaskId::new(),
         project_id: p.id,
+        number: 0,
         title: "t".into(),
         description: "do it".into(),
         agent: "grok".into(),
@@ -189,7 +190,8 @@ fn task_roundtrip_with_all_fields() {
     t.error = Some("warn".into());
     t.cost_usd = Some(1.25);
     t.tokens = Some(777);
-    s.insert_task(&t).unwrap();
+    t.number = s.insert_task(&t).unwrap();
+    assert_eq!(t.number, 2, "after its dependency");
     assert_eq!(s.get_task(t.id).unwrap(), Some(t.clone()));
 
     t.state = TaskState::Done;
@@ -314,4 +316,18 @@ fn settings_round_trip() {
     assert_eq!(s.setting("k").unwrap().as_deref(), Some("b"));
     s.set_setting("k", None).unwrap();
     assert_eq!(s.setting("k").unwrap(), None);
+}
+
+#[test]
+fn tasks_are_numbered_per_project() {
+    let s = Store::open_in_memory().unwrap();
+    let (a, b) = (project(), project());
+    s.upsert_project(&a).unwrap();
+    s.upsert_project(&b).unwrap();
+    assert_eq!(s.insert_task(&task(&a)).unwrap(), 1);
+    assert_eq!(s.insert_task(&task(&a)).unwrap(), 2);
+    assert_eq!(s.insert_task(&task(&b)).unwrap(), 1);
+    let t = task(&a);
+    assert_eq!(s.insert_task(&t).unwrap(), 3);
+    assert_eq!(s.get_task(t.id).unwrap().unwrap().number, 3);
 }

@@ -195,8 +195,10 @@ impl ProjectsPanel {
 
         struct TaskRow {
             id: TaskId,
+            number: u32,
             state: TaskState,
             agent: String,
+            model: Option<String>,
             title: String,
         }
         let tasks: Vec<TaskRow> = selected_project
@@ -208,8 +210,10 @@ impl ProjectsPanel {
                     .take(MAX_TASKS)
                     .map(|t| TaskRow {
                         id: t.id,
+                        number: t.number,
                         state: t.state,
                         agent: t.agent.clone(),
+                        model: m.task_model(t),
                         title: truncate_chars(&t.title, MAX_TITLE),
                     })
                     .collect()
@@ -365,13 +369,17 @@ impl ProjectsPanel {
                 .read(cx)
                 .run_time(tid)
                 .map(|(secs, _)| crate::run_clock::fmt_duration(secs));
+            // Agent and model under the title, aligned with it.
+            let mut who = t.agent.clone();
+            if let Some(model) = &t.model {
+                who.push_str(" \u{b7} ");
+                who.push_str(model);
+            }
             list = list.child(
                 div()
                     .id(SharedString::from(format!("task-{tid}")))
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
+                    .flex_col()
                     .px_3()
                     .py_0p5()
                     .cursor_pointer()
@@ -382,28 +390,37 @@ impl ProjectsPanel {
                     }))
                     .child(
                         div()
-                            .flex_none()
-                            .size(px(8.))
-                            .rounded_full()
-                            .bg(state_color(t.state, cx)),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(8.))
+                                    .rounded_full()
+                                    .bg(state_color(t.state, cx)),
+                            )
+                            .child(crate::format::number_pill(t.number, &theme))
+                            .child(div().flex_1().min_w_0().truncate().text_sm().child(t.title))
+                            .when_some(time, |d, time| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(time),
+                                )
+                            }),
                     )
                     .child(
                         div()
-                            .flex_none()
+                            .pl(px(16.))
+                            .truncate()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(t.agent),
-                    )
-                    .child(div().flex_1().truncate().text_sm().child(t.title))
-                    .when_some(time, |d, time| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(time),
-                        )
-                    }),
+                            .child(who),
+                    ),
             );
         }
 

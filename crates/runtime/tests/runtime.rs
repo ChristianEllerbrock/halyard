@@ -171,6 +171,22 @@ async fn task_runs_commits_and_merges() {
     assert!(t.merged_commit.is_some());
     let diff = rt.diff(t.id).unwrap();
     assert!(diff.contains("+hello world"), "{diff}");
+    // Commits carry the task's number first; the merge names it too.
+    assert_eq!(t.number, 1);
+    let subject = |rev: &str| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&p.root)
+            .args(["log", "-1", "--format=%s", rev])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert_eq!(subject("HEAD"), "Merge #1: task hello world");
+    assert_eq!(
+        subject("HEAD^2"),
+        format!("#1 task hello world [halyard task {}]", t.id.short())
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -130,6 +130,7 @@ mod tests {
         Task {
             id: TaskId::new(),
             project_id: orch_core::model::ProjectId::new(),
+            number: 0,
             title: title.into(),
             description: String::new(),
             agent: agent.into(),

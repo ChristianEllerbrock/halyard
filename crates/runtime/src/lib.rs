@@ -216,9 +216,10 @@ impl Runtime {
             }
         }
         let now = Utc::now();
-        let task = Task {
+        let mut task = Task {
             id: TaskId::new(),
             project_id,
+            number: 0,
             title: new.title,
             description: new.description,
             agent: agent.name,
@@ -237,7 +238,7 @@ impl Runtime {
             created_at: now,
             updated_at: now,
         };
-        self.store.insert_task(&task)?;
+        task.number = self.store.insert_task(&task)?;
         self.bus.publish(BusEvent::TaskChanged(task.clone()));
         Ok(task)
     }
@@ -573,7 +574,7 @@ impl Runtime {
                 // Commit whatever the agent changed so review and merge see a clean branch.
                 if let Some(wt) = &task.worktree {
                     let repo = Repo::open(wt)?;
-                    let msg = format!("{} [halyard task {}]", task.title, task.id.short());
+                    let msg = commit_subject(&task);
                     if let Err(e) = repo.commit_all(wt, &msg) {
                         tracing::warn!(task = %id, "auto-commit failed: {e}");
                     }
@@ -672,10 +673,7 @@ impl Runtime {
             .clone()
             .ok_or_else(|| anyhow!("task has no branch"))?;
         if let Some(wt) = &task.worktree {
-            repo.commit_all(
-                wt,
-                &format!("{} [halyard task {}]", task.title, task.id.short()),
-            )?;
+            repo.commit_all(wt, &commit_subject(&task))?;
         }
         let blocking = blocking_files(&repo.uncommitted_files()?, &repo.files_changed_by(&branch)?);
         if !blocking.is_empty() {
@@ -686,7 +684,7 @@ impl Runtime {
                 list_some(&blocking, 8)
             );
         }
-        let outcome = repo.merge(&branch, &format!("Merge Halyard task: {}", task.title))?;
+        let outcome = repo.merge(&branch, &format!("Merge #{}: {}", task.number, task.title))?;
         if matches!(outcome, MergeOutcome::Conflict { .. }) {
             return Ok(outcome);
         }
@@ -863,6 +861,17 @@ enum RunOutcome {
     },
     Failed(String),
     Cancelled,
+}
+
+/// A task commit's subject: "#12 Title [halyard task 1a2b3c4d]". The marker at the end
+/// links the commit back to its task (`AppModel::task_of_commit`).
+fn commit_subject(task: &Task) -> String {
+    format!(
+        "#{} {} [halyard task {}]",
+        task.number,
+        task.title,
+        task.id.short()
+    )
 }
 
 fn sum_cost(a: Option<f64>, b: Option<f64>) -> Option<f64> {

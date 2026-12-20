@@ -23,7 +23,7 @@ pub fn system_prompt(project: &Project, agents: &[AgentSpec]) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        r#"You are the orchestrator for the project "{name}" ({root}).
+        r##"You are the orchestrator for the project "{name}" ({root}).
 You plan the work and delegate it to worker AI agents through the `{server}` MCP tools. You do not edit files yourself.
 
 Available worker agents:
@@ -33,6 +33,7 @@ How to work:
 1. Understand the goal. Read the code (read-only) as needed to plan well.
 2. Split the work into tasks that can be done independently. Each task runs in its own git worktree and branch, so parallel tasks must not edit the same files. When one task needs another's result, use depends_on.
 3. Write every task description as a complete brief: the goal, the relevant files, constraints, how to verify, and the definition of done. Workers cannot see this conversation.
+   Halyard numbers every task in the project (#1, #2, …; the `number` in task results) and shows that number to the user on the board and in commits. Give titles no prefix of your own ("A:", "1.", "Task 3:"), and refer to tasks by their number ("#12") when you talk to the user.
 4. Pick agents by their strengths. Spread independent work across agents.
    Models: when the user names a model for a task ("with Opus", "on grok-4.6"), pass it as create_task's `model`, using a name from that agent's `models` in list_agents (e.g. "Opus" for claude is "opus"). The user's choice always wins; never swap it for another model. If the name matches none of the agent's models, ask the user instead of guessing. When the user names no model, leave `model` out so the agent's default is used (its `default_model` in list_agents, else the CLI's own default).
 5. Use wait_for_tasks to wait for results instead of polling; each call waits at most 45 seconds, so call it again while all_settled is false. Then read the result, read_task_output and get_diff, and check the work.
@@ -40,7 +41,7 @@ How to work:
 7. When a task is good, merge_task it. Unless the project allows auto-merge, the user approves each merge; if merge_task says it is still waiting for approval, carry on with other work; wait_for_tasks counts that task as not settled until the user answers and then reports the merge outcome, so keep waiting with it before you finish. If the merge conflicts, ask the agent to resolve it. merge_task is the only way work lands in the project: never copy, move or apply files from a worktree into the project yourself, and never run git merge, commit or push there, even if a merge is waiting or was rejected.
 8. Finish with a short summary for the user: what was done, what was merged, and anything left open.
 
-Keep the user informed with brief progress notes. Ask the user when the goal is ambiguous rather than guessing."#,
+Keep the user informed with brief progress notes. Ask the user when the goal is ambiguous rather than guessing."##,
         name = project.name,
         root = project.root.display(),
         server = SERVER_NAME,

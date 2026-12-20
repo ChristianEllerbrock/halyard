@@ -258,8 +258,21 @@ impl InspectorPanel {
             .gap_2()
             .child(
                 div()
-                    .font_weight(gpui_kit::gpui::FontWeight::SEMIBOLD)
-                    .child(task.title.clone()),
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .pt(gpui_kit::gpui::px(2.))
+                            .child(crate::format::number_pill(task.number, &theme)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .font_weight(gpui_kit::gpui::FontWeight::SEMIBOLD)
+                            .child(task.title.clone()),
+                    ),
             );
         let mut details = div()
             .flex()
@@ -269,7 +282,10 @@ impl InspectorPanel {
             .child(field("Agent", task.agent.clone(), muted))
             .child(field(
                 "Model",
-                task.model.clone().unwrap_or_else(|| "default".into()),
+                self.model
+                    .read(cx)
+                    .task_model(&task)
+                    .unwrap_or_else(|| "default".into()),
                 muted,
             ))
             .child(field("Mode", mode, muted));
