@@ -60,9 +60,10 @@ fn main() -> ExitCode {
             }
         }
         Command::Gui { open } => {
-            // Started from Finder or the Dock, PATH lacks the agent CLIs: take the login
-            // shell's. SAFETY: still single-threaded here (no runtime or GUI started yet).
-            if cfg!(target_os = "macos")
+            // Started from Finder, the Dock or a Linux app launcher, PATH lacks the agent CLIs
+            // (set up in the shell's rc files): take the login shell's.
+            // SAFETY: still single-threaded here (no runtime or GUI started yet).
+            if cfg!(unix)
                 && let Some(login) = shell_env::login_path()
             {
                 let current = std::env::var("PATH").unwrap_or_default();

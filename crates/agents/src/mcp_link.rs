@@ -110,8 +110,12 @@ pub fn run(cmd: &[String]) -> Result<String, String> {
     }
 }
 
-/// The Halyard binary the bridge entry should point at.
+/// The Halyard binary the bridge entry should point at. Inside an AppImage that is the
+/// .AppImage file (`$APPIMAGE`): the binary itself sits in a mount that changes each launch.
 pub fn current_exe() -> std::io::Result<PathBuf> {
+    if let Some(image) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(image));
+    }
     let exe = std::env::current_exe()?;
     Ok(exe.canonicalize().unwrap_or(exe))
 }

@@ -1,6 +1,8 @@
-//! PATH from the user's login shell, for an app started from Finder or the Dock.
+//! PATH from the user's login shell, for an app started from Finder, the Dock or a Linux
+//! app launcher.
 //!
-//! macOS starts GUI apps with the minimal PATH `/usr/bin:/bin:/usr/sbin:/sbin`, where
+//! macOS starts GUI apps with the minimal PATH `/usr/bin:/bin:/usr/sbin:/sbin` (Linux
+//! desktops with the session's, without what ~/.zshrc or ~/.bashrc add), where
 //! `claude`, `grok`, `agy` (in ~/.local/bin, Homebrew, nvm, …) are not found. Like Zed, ask
 //! the login shell for its PATH once at startup and put it in front of ours.
 

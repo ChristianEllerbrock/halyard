@@ -54,6 +54,8 @@ pub fn run(open: Option<std::path::PathBuf>) {
             let options = WindowOptions {
                 window_bounds: Some(window_bounds),
                 titlebar: Some(gpui_kit::component::TitleBar::title_bar_options()),
+                // Linux: matches the desktop entry (halyard.desktop), for the dock icon.
+                app_id: Some("halyard".into()),
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {

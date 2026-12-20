@@ -28,4 +28,26 @@ workspace's in `Cargo.toml`). The .dmg holds the app and an Applications link to
 
 ## Linux (AppImage)
 
-Not written yet.
+```sh
+scripts/package-linux.sh
+```
+
+Runs on Linux (x86_64 or aarch64) and writes `dist/Halyard-<version>-<arch>.AppImage`. Not yet
+built or run on a Linux machine: expect a first round of fixes.
+
+- **Build dependencies** (Debian/Ubuntu): `build-essential pkg-config libxkbcommon-dev
+  libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev
+  libfreetype-dev libvulkan-dev libzstd-dev`. At run time GPUI needs Vulkan (Mesa or the GPU
+  driver) and an X11 or Wayland session.
+- **appimagetool:** taken from `$APPIMAGETOOL`, from PATH, or downloaded once to
+  `target/appimagetool-<arch>.AppImage`. It runs with `APPIMAGE_EXTRACT_AND_RUN=1`, so no FUSE
+  is needed to build.
+- **Desktop entry and icon:** `halyard.desktop` and `assets/halyard-512.png`. The window's
+  `app_id` is `halyard`, matching the entry, so docks show the icon.
+- **MCP registration:** inside an AppImage the binary lives in a mount that changes on every
+  launch, so grok and agy are registered with the `.AppImage` file itself (`$APPIMAGE`). Moving
+  that file means connecting again in Settings → AIs.
+- **Data:** `$XDG_DATA_HOME/halyard` (`~/.local/share/halyard`); agents in
+  `~/.config/halyard/agents.toml`.
+- **PATH:** as on macOS, the GUI takes PATH from the login shell at startup, so CLIs installed
+  through ~/.zshrc or ~/.bashrc are found when Halyard is started from an app launcher.
