@@ -125,8 +125,11 @@ impl Workspace {
         })
         .detach();
 
-        cx.subscribe_in(&dock, window, |this, _, ev: &DockEvent, _, cx| {
+        cx.subscribe_in(&dock, window, |this, _, ev: &DockEvent, window, cx| {
             if matches!(ev, DockEvent::LayoutChanged) {
+                if this.sync_graph_placement(cx) {
+                    this.report_center(window, cx);
+                }
                 this.schedule_save(cx);
             }
         })
@@ -370,6 +373,58 @@ impl Workspace {
         );
     }
 
+    /// Tell each Graph tab whether it is in the center (only there does it report its view).
+    /// True when one moved into the center.
+    fn sync_graph_placement(&self, cx: &mut Context<Self>) -> bool {
+        let mut graphs = Vec::new();
+        {
+            let area = self.dock.read(cx);
+            for placement in [
+                DockPlacement::Center,
+                DockPlacement::Left,
+                DockPlacement::Right,
+                DockPlacement::Bottom,
+            ] {
+                let Some(tree) = area.layout(placement) else {
+                    continue;
+                };
+                for id in tree.panels() {
+                    if let Some(view) = area.panel(id)
+                        && let Ok(p) = view.view().downcast::<HistoryPanel>()
+                    {
+                        graphs.push((p, placement == DockPlacement::Center));
+                    }
+                }
+            }
+        }
+        let mut entered = false;
+        for (p, center) in graphs {
+            entered |= p.update(cx, |p, cx| p.set_in_center(center, cx));
+        }
+        entered
+    }
+
+    /// Have the center's displayed tabs report their view again.
+    fn report_center(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut shown = Vec::new();
+        {
+            let area = self.dock.read(cx);
+            if let Some(tree) = area.layout(DockPlacement::Center) {
+                tree.root().walk(&mut |node| {
+                    if let PaneRef::Tabs { panels, active_ix } = node.kind()
+                        && let Some(id) = panels.get(active_ix)
+                        && let Some(view) = area.panel(*id)
+                    {
+                        shown.push(view.clone());
+                    }
+                });
+            }
+        }
+        for view in shown {
+            view.set_active(true, window, cx);
+        }
+    }
+
     /// Bring back the layout of the last run. False when there is none (or it is unusable),
     /// and the default layout should be built.
     fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -437,6 +492,11 @@ impl Workspace {
         if let Some(p) = self.shown_project {
             model.update(cx, |m, cx| m.select_project(p, cx));
         }
+        // A Graph rebuilt in a side dock may have reported its view already: tell it where
+        // it is, then have the center's top tabs report, so the sidebar highlights what
+        // the middle shows.
+        self.sync_graph_placement(cx);
+        self.report_center(window, cx);
         true
     }
 

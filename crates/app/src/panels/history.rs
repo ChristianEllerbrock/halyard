@@ -101,12 +101,34 @@ pub struct HistoryPanel {
     fingerprint: Option<u64>,
     generation: u64,
     _load: Option<Task<()>>,
+    /// In the center tabs. A Graph docked at a side is not "what the middle shows", so it
+    /// does not report its view (the workspace keeps this current).
+    in_center: bool,
     _poll: Task<()>,
 }
 
 impl HistoryPanel {
     pub fn project(&self) -> ProjectId {
         self.project
+    }
+
+    /// Whether the panel sits in the center; leaving it withdraws its view. True when it
+    /// just moved into the center (its view is reported by the caller then).
+    pub fn set_in_center(&mut self, in_center: bool, cx: &mut Context<Self>) -> bool {
+        if self.in_center == in_center {
+            return false;
+        }
+        self.in_center = in_center;
+        if !in_center {
+            AppModel::report_view(
+                CenterView::Target(OpenTarget::History {
+                    project: self.project,
+                }),
+                false,
+                cx,
+            );
+        }
+        in_center
     }
 
     pub fn new(project: ProjectId, _window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -132,6 +154,7 @@ impl HistoryPanel {
             }
         });
         let mut this = Self {
+            in_center: true,
             model,
             project,
             focus_handle: cx.focus_handle(),
@@ -263,6 +286,9 @@ impl gpui_kit::base::dock::Panel for HistoryPanel {
     }
 
     fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        if active && !self.in_center {
+            return;
+        }
         AppModel::report_view(
             CenterView::Target(OpenTarget::History {
                 project: self.project,
