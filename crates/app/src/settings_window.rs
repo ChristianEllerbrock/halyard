@@ -1,6 +1,6 @@
 //! The global settings window: settings that apply to every project (agents for now).
 //! One window at a time; opening it again brings the open one to the front. Project
-//! settings will live with the project, not here.
+//! settings live with the project (see `panels/project_settings.rs`), not here.
 
 use crate::format::selection_bg;
 use crate::panels::SettingsPanel;

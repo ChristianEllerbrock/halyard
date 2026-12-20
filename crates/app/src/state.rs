@@ -110,6 +110,8 @@ pub enum OpenTarget {
     History { project: ProjectId },
     /// A task's changes: its branch while in review, the merge once merged.
     TaskDiff { task: TaskId },
+    /// The project's settings page.
+    ProjectSettings { project: ProjectId },
     /// The board, which always shows the selected project.
     Board,
 }
@@ -120,13 +122,18 @@ struct MergeRequest {
     reply: oneshot::Sender<bool>,
 }
 
-/// Approver that defers to the user through the UI.
+/// Approver that defers to the user through the UI, unless the project allows auto-merge.
 struct UiApprover {
     tx: mpsc::UnboundedSender<MergeRequest>,
+    rt: Arc<Runtime>,
 }
 
 impl MergeApprover for UiApprover {
     fn approve(&self, task: &Task) -> Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
+        // Read at request time, so turning the setting on or off applies to the next merge.
+        if self.rt.auto_merge(task.project_id) {
+            return Box::pin(async { true });
+        }
         let (reply, rx) = oneshot::channel();
         let sent = self
             .tx
@@ -634,6 +641,7 @@ impl AppModel {
         }
         let approver: Arc<dyn MergeApprover> = Arc::new(UiApprover {
             tx: self.approvals.clone(),
+            rt: self.rt.clone(),
         });
         let rt = self.rt.clone();
         let server = self
@@ -795,6 +803,35 @@ impl AppModel {
         async move { job.await.map_err(|e| anyhow!("diff failed: {e}"))? }
     }
 
+    /// The project's "Allow auto-merge when no conflicts" setting.
+    pub fn auto_merge(&self, project: ProjectId) -> bool {
+        self.rt.auto_merge(project)
+    }
+
+    /// Turn auto-merge on or off. Turning it on also approves the project's merges that are
+    /// waiting for the user, since they would have merged on their own.
+    pub fn set_auto_merge(
+        &mut self,
+        project: ProjectId,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.rt.set_auto_merge(project, on)?;
+        if on {
+            let waiting: Vec<TaskId> = self
+                .pending_merges
+                .keys()
+                .filter(|t| self.tasks.get(t).is_some_and(|t| t.project_id == project))
+                .copied()
+                .collect();
+            for id in waiting {
+                self.answer_merge(id, true, cx);
+            }
+        }
+        cx.notify();
+        Ok(())
+    }
+
     /// Answer a pending merge request from the orchestrator.
     pub fn answer_merge(&mut self, id: TaskId, approve: bool, cx: &mut Context<Self>) {
         if let Some(reply) = self.pending_merges.remove(&id) {
@@ -818,21 +855,23 @@ pub enum Lane {
     Working,
     NeedsYou,
     InReview,
+    ReadyToMerge,
     Done,
 }
 
 impl Lane {
-    pub const ALL: [Lane; 5] = [
+    pub const ALL: [Lane; 6] = [
         Lane::Queued,
         Lane::Working,
         Lane::NeedsYou,
         Lane::InReview,
+        Lane::ReadyToMerge,
         Lane::Done,
     ];
 
     pub fn of(task: &Task, merge_pending: bool) -> Lane {
         if merge_pending {
-            return Lane::NeedsYou;
+            return Lane::ReadyToMerge;
         }
         match task.state {
             TaskState::Backlog => Lane::Queued,
@@ -849,6 +888,7 @@ impl Lane {
             Lane::Working => "Working",
             Lane::NeedsYou => "Needs you",
             Lane::InReview => "In review",
+            Lane::ReadyToMerge => "Ready to merge",
             Lane::Done => "Done",
         }
     }

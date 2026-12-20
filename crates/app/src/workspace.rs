@@ -4,8 +4,8 @@
 use crate::format::fmt_tokens;
 use crate::layout;
 use crate::panels::{
-    BoardPanel, CodePanel, DiffPanel, GitPanel, HistoryPanel, InspectorPanel, ProjectsPanel,
-    TerminalPanel, ThreadPanel,
+    BoardPanel, CodePanel, DiffPanel, GitPanel, HistoryPanel, InspectorPanel, ProjectSettingsPanel,
+    ProjectsPanel, TerminalPanel, ThreadPanel,
 };
 use crate::state::{AppModel, Lane, ModelEvent, OpenTarget};
 use crate::tab_menu::CloseTabs;
@@ -236,6 +236,11 @@ impl Workspace {
             OpenTarget::History { project: p } => {
                 let p = *p;
                 let panel = cx.new(|cx| HistoryPanel::new(p, window, cx));
+                self.add_center(panel, project, window, cx)
+            }
+            OpenTarget::ProjectSettings { project: p } => {
+                let p = *p;
+                let panel = cx.new(|cx| ProjectSettingsPanel::new(p, window, cx));
                 self.add_center(panel, project, window, cx)
             }
             _ => {
@@ -481,6 +486,12 @@ impl Workspace {
             let project = p.read(cx).project();
             self.own(p, view, project, placement);
             self.tabs.insert(OpenTarget::History { project }, id);
+        } else if let Ok(p) = any.clone().downcast::<ProjectSettingsPanel>() {
+            self.closers.insert(id, closer(p.clone()));
+            let project = p.read(cx).project();
+            self.own(p, view, project, placement);
+            self.tabs
+                .insert(OpenTarget::ProjectSettings { project }, id);
         } else if let Ok(p) = any.downcast::<DiffPanel>() {
             self.closers.insert(id, closer(p.clone()));
             let (target, preview) = {
@@ -540,7 +551,8 @@ impl Workspace {
             OpenTarget::File { project, .. }
             | OpenTarget::WorkingDiff { project, .. }
             | OpenTarget::CommitDiff { project, .. }
-            | OpenTarget::History { project } => Some(*project),
+            | OpenTarget::History { project }
+            | OpenTarget::ProjectSettings { project } => Some(*project),
             OpenTarget::TaskDiff { task } => self.model.read(cx).task(*task).map(|t| t.project_id),
             OpenTarget::Board => None,
         }
@@ -919,7 +931,7 @@ impl Workspace {
             for t in model.tasks_of(p.id) {
                 match Lane::of(t, model.merge_pending(t.id)) {
                     Lane::Working => working += 1,
-                    Lane::NeedsYou => needs_you += 1,
+                    Lane::NeedsYou | Lane::ReadyToMerge => needs_you += 1,
                     _ => {}
                 }
                 cost += t.cost_usd.unwrap_or(0.0);

@@ -466,3 +466,23 @@ async fn removing_a_project_without_cleanup_leaves_git_alone() {
         assert!(repo.branch_exists(t.branch.as_ref().unwrap()));
     }
 }
+
+#[test]
+fn auto_merge_is_per_project_off_by_default_and_goes_with_the_project() {
+    let (rt, p) = setup(vec![]);
+    assert!(!rt.auto_merge(p.id), "off until the user turns it on");
+    rt.set_auto_merge(p.id, true).unwrap();
+    assert!(rt.auto_merge(p.id));
+    assert!(
+        !rt.auto_merge(ProjectId::new()),
+        "other projects are not affected"
+    );
+    rt.set_auto_merge(p.id, false).unwrap();
+    assert!(!rt.auto_merge(p.id));
+    rt.set_auto_merge(p.id, true).unwrap();
+    rt.remove_project(p.id, false).unwrap();
+    assert!(
+        !rt.auto_merge(p.id),
+        "the setting is removed with the project"
+    );
+}

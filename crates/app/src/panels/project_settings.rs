@@ -1,0 +1,177 @@
+//! Center tab: one project's settings (auto-merge for now).
+
+use crate::state::{AppModel, CenterView, OpenTarget};
+use gpui_kit::base::dock::PanelEvent;
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::dock::Panel;
+use gpui_kit::gpui::prelude::FluentBuilder as _;
+use gpui_kit::gpui::{
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+};
+use orch_core::model::ProjectId;
+
+pub struct ProjectSettingsPanel {
+    project: ProjectId,
+    model: Entity<AppModel>,
+    focus_handle: FocusHandle,
+    error: Option<String>,
+}
+
+impl ProjectSettingsPanel {
+    pub fn project(&self) -> ProjectId {
+        self.project
+    }
+
+    pub fn new(project: ProjectId, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let model = AppModel::global(cx);
+        cx.observe(&model, |_, _, cx| cx.notify()).detach();
+        Self {
+            project,
+            model,
+            focus_handle: cx.focus_handle(),
+            error: None,
+        }
+    }
+
+    fn view(&self) -> CenterView {
+        CenterView::Target(OpenTarget::ProjectSettings {
+            project: self.project,
+        })
+    }
+}
+
+impl gpui_kit::base::dock::Panel for ProjectSettingsPanel {
+    fn panel_name(&self) -> &'static str {
+        "project_settings"
+    }
+
+    fn dump(&self, _: &App) -> gpui_kit::base::dock::PanelState {
+        crate::layout::panel_state(
+            self.panel_name(),
+            &crate::layout::ProjectInfo {
+                project: self.project,
+            },
+        )
+    }
+
+    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        AppModel::report_view(self.view(), active, cx);
+    }
+
+    fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        AppModel::report_view(self.view(), false, cx);
+    }
+}
+
+impl Panel for ProjectSettingsPanel {
+    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let closable = gpui_kit::base::dock::Panel::closable(self, cx);
+        crate::tab_menu::tab_title(SharedString::from("Settings"), cx.entity_id(), closable)
+    }
+}
+
+impl EventEmitter<PanelEvent> for ProjectSettingsPanel {}
+
+impl Focusable for ProjectSettingsPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for ProjectSettingsPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let root = div()
+            .id("project-settings")
+            .size_full()
+            .bg(theme.background)
+            .overflow_y_scroll()
+            .track_focus(&self.focus_handle);
+        let project = self.project;
+        let m = self.model.read(cx);
+        let Some(p) = m.project(project) else {
+            return root.child(
+                div()
+                    .p_6()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("This project was removed."),
+            );
+        };
+        let (name, path) = (p.name.clone(), p.root.display().to_string());
+        let auto = m.auto_merge(project);
+        let error = self.error.clone();
+
+        root.child(
+            div()
+                .max_w(px(640.))
+                .p_6()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child("Project settings"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .font_family(theme.mono_font_family.clone())
+                                .child(path),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("MERGING"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            Checkbox::new("auto-merge")
+                                .checked(auto)
+                                .label("Allow auto-merge when no conflicts")
+                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                    let on = *checked;
+                                    let res = this
+                                        .model
+                                        .update(cx, |m, cx| m.set_auto_merge(project, on, cx));
+                                    this.error = res.err().map(|e| e.to_string());
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().text_sm().text_color(theme.muted_foreground).child(
+                            "The orchestrator merges reviewed tasks without asking you. A merge \
+                             that would conflict is not made: the task stays in review and the \
+                             orchestrator has the agent resolve it. Turning this on also \
+                             approves merges that are waiting for you.",
+                        ))
+                        .when_some(error, |d, e| {
+                            d.child(div().text_sm().text_color(theme.danger).child(e))
+                        }),
+                ),
+        )
+    }
+}

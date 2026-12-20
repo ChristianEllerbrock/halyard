@@ -72,6 +72,16 @@ pub fn fmt_tokens(n: u64) -> String {
     }
 }
 
+/// An extra-small spinning loader, for work in progress (a running task or tool call).
+pub fn spinner(color: Hsla) -> gpui_kit::component::spinner::Spinner {
+    use gpui_kit::component::Sizable as _;
+    gpui_kit::component::spinner::Spinner::new()
+        .icon(gpui_kit::assets::IconName::LoaderCircle)
+        .xsmall()
+        .color(color)
+        .ease(gpui_kit::gpui::linear)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{fmt_tokens, initials};

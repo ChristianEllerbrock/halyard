@@ -59,6 +59,11 @@ fn default_model_key(agent: &str) -> String {
     format!("agent.{agent}.default_model")
 }
 
+/// Settings key of a project's "Allow auto-merge when no conflicts".
+fn auto_merge_key(project: ProjectId) -> String {
+    format!("project.{project}.auto_merge")
+}
+
 impl Runtime {
     pub fn new(store: Arc<Store>, bus: EventBus, agents: Vec<AgentSpec>) -> Arc<Self> {
         Arc::new(Self {
@@ -117,6 +122,16 @@ impl Runtime {
         }
         self.store.set_setting(&default_model_key(agent), model)?;
         Ok(())
+    }
+
+    /// Whether the orchestrator may merge this project's reviewed tasks without asking the
+    /// user. A merge that conflicts is still not made (see `Repo::merge`).
+    pub fn auto_merge(&self, project: ProjectId) -> bool {
+        self.setting(&auto_merge_key(project)).as_deref() == Some("true")
+    }
+
+    pub fn set_auto_merge(&self, project: ProjectId, on: bool) -> Result<()> {
+        self.set_setting(&auto_merge_key(project), on.then_some("true"))
     }
 
     /// The models an agent's CLI accepts. The first call may run the CLI's list command
@@ -669,6 +684,7 @@ impl Runtime {
             }
         }
         self.store.delete_project(project)?;
+        let _ = self.set_auto_merge(project, false);
         self.bus.publish(BusEvent::ProjectRemoved(project));
         Ok(problems)
     }

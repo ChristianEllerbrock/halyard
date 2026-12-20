@@ -318,6 +318,13 @@ impl ProjectsPanel {
                     OpenTarget::History { project },
                     cx,
                 ))
+                .child(self.nav_row(
+                    "nav-settings",
+                    IconName::Settings,
+                    "Settings",
+                    OpenTarget::ProjectSettings { project },
+                    cx,
+                ))
             });
 
         let mut list = div()

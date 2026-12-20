@@ -512,7 +512,8 @@ impl OrchestratorTools {
 
     #[tool(
         description = "Merge a reviewed task's branch into the main branch. Only works for \
-        tasks in review, and asks the user for approval first."
+        tasks in review. Asks the user for approval first, unless the project allows \
+        auto-merge; then it merges at once. A merge that conflicts is never made."
     )]
     async fn merge_task(&self, Parameters(p): Parameters<TaskIdParams>) -> Result<String, String> {
         let task = self.own_task(&p.id)?;

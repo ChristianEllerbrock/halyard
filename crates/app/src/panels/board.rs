@@ -2,22 +2,22 @@
 // Not wired into the workspace yet.
 
 use crate::format::fmt_tokens;
+use crate::panels::tool_view::{self, ToolKind};
 use crate::state::{AppModel, CenterView, Lane, ModelEvent, OpenTarget};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
+use gpui_kit::component::{ActiveTheme as _, Icon, Theme};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, font, px,
 };
 use orch_core::model::{AgentEventKind, Task, TaskId, TaskState};
-// serde_json is not a direct dependency of this crate; reuse gpui's re-export.
-use serde_json::Value as Json;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -25,7 +25,8 @@ const DONE_LIMIT: usize = 10;
 
 pub struct BoardPanel {
     model: Entity<AppModel>,
-    activity: HashMap<TaskId, String>,
+    activity: HashMap<TaskId, (String, DateTime<Utc>)>,
+    show_done: bool,
     focus_handle: FocusHandle,
 }
 
@@ -36,7 +37,7 @@ impl BoardPanel {
             if let ModelEvent::Agent(e) = event
                 && let Some(line) = activity_line(&e.kind)
             {
-                this.activity.insert(e.task_id, line);
+                this.activity.insert(e.task_id, (line, Utc::now()));
             }
             cx.notify();
         })
@@ -54,6 +55,7 @@ impl BoardPanel {
         Self {
             model,
             activity: HashMap::new(),
+            show_done: false,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -67,22 +69,41 @@ fn truncate(s: &str, n: usize) -> String {
     }
 }
 
-fn first_string(v: &Json) -> Option<&str> {
-    match v {
-        Json::String(s) => Some(s),
-        Json::Array(a) => a.iter().find_map(first_string),
-        Json::Object(o) => o.values().find_map(first_string),
-        _ => None,
-    }
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\'])
+        .find(|p| !p.is_empty())
+        .unwrap_or(path)
 }
 
-fn activity_line(kind: &AgentEventKind) -> Option<String> {
+/// One-line description of what an agent is doing, for the card footer.
+pub(crate) fn activity_line(kind: &AgentEventKind) -> Option<String> {
     match kind {
         AgentEventKind::ToolStart { name, input, .. } => {
-            let short = first_string(input)
-                .map(|s| truncate(s, 40))
-                .unwrap_or_default();
-            Some(format!("⚙ {name} {short}").trim_end().to_string())
+            let info = tool_view::classify(name, input);
+            let verb = match info.kind {
+                ToolKind::Read => "Reading",
+                ToolKind::Write => "Writing",
+                ToolKind::Edit => "Editing",
+                ToolKind::Run => "Running",
+                ToolKind::Search => "Searching",
+                ToolKind::List => "Listing",
+                ToolKind::Fetch => "Fetching",
+                ToolKind::Plan => "Planning",
+                ToolKind::Other => info.label.as_str(),
+            };
+            let object = match info.kind {
+                ToolKind::Read | ToolKind::Write | ToolKind::Edit => info
+                    .path
+                    .as_deref()
+                    .or(info.target.as_deref())
+                    .map(|p| file_name(p).to_string()),
+                ToolKind::Plan | ToolKind::Other => None,
+                _ => info.target.as_deref().map(|t| truncate(t, 40)),
+            };
+            Some(match object {
+                Some(o) if !o.is_empty() => format!("{verb} {o}"),
+                _ => verb.to_string(),
+            })
         }
         AgentEventKind::Text { text, .. } => text
             .lines()
@@ -90,22 +111,43 @@ fn activity_line(kind: &AgentEventKind) -> Option<String> {
             .map(str::trim)
             .find(|l| !l.is_empty())
             .map(|l| truncate(l, 60)),
-        AgentEventKind::Result { success, .. } => Some(if *success {
-            "✓ finished".into()
-        } else {
-            "✗ failed".into()
-        }),
-        AgentEventKind::Error { message } => Some(format!("! {message}")),
+        AgentEventKind::Error { message } => Some(message.clone()),
         _ => None,
     }
 }
 
-fn elapsed(task: &Task) -> String {
-    let mins = (Utc::now() - task.created_at).num_minutes().max(0);
-    if mins >= 60 {
-        format!("{}h {}m", mins / 60, mins % 60)
+/// Relative time: "now", "5m ago", "3h ago", "2d ago".
+pub(crate) fn ago(t: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let secs = (now - t).num_seconds().max(0);
+    if secs < 60 {
+        "now".into()
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3600)
     } else {
-        format!("{mins}m")
+        format!("{}d ago", secs / 86_400)
+    }
+}
+
+fn lane_color(lane: Lane, theme: &Theme) -> Hsla {
+    match lane {
+        Lane::Queued | Lane::Done => theme.muted_foreground,
+        Lane::Working => theme.info,
+        Lane::NeedsYou => theme.danger,
+        Lane::InReview => theme.warning,
+        Lane::ReadyToMerge => theme.success,
+    }
+}
+
+fn lane_icon(lane: Lane) -> IconName {
+    match lane {
+        // Working draws a spinner instead (see `card`).
+        Lane::Working => IconName::LoaderCircle,
+        Lane::NeedsYou => IconName::CircleAlert,
+        Lane::InReview | Lane::Queued => IconName::Clock,
+        Lane::ReadyToMerge => IconName::GitMerge,
+        Lane::Done => IconName::CircleCheck,
     }
 }
 
@@ -143,157 +185,230 @@ impl Focusable for BoardPanel {
 }
 
 impl BoardPanel {
-    fn card(&self, task: &Task, merge_pending: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn card(&self, task: &Task, lane: Lane, cx: &mut Context<Self>) -> AnyElement {
         let id = task.id;
         let theme = cx.theme();
+        let now = Utc::now();
         let selected = self.model.read(cx).selected_task() == Some(id);
-        let failed = task.state == TaskState::Failed;
-        let activity = self
-            .activity
-            .get(&id)
-            .cloned()
-            .or_else(|| if failed { task.error.clone() } else { None })
-            .unwrap_or_default();
-        let border = if merge_pending {
-            theme.accent_foreground
-        } else if failed {
-            theme.danger
+        let color = lane_color(lane, theme);
+        let live = if lane == Lane::Working {
+            self.activity.get(&id)
         } else {
-            theme.border
+            None
         };
+        let status = match lane {
+            Lane::Working => live
+                .map(|(l, _)| l.clone())
+                .unwrap_or_else(|| "Starting\u{2026}".into()),
+            Lane::NeedsYou => task
+                .error
+                .as_deref()
+                .and_then(|e| e.lines().map(str::trim).find(|l| !l.is_empty()))
+                .unwrap_or("Failed")
+                .to_string(),
+            Lane::InReview => "Awaiting review".into(),
+            Lane::ReadyToMerge => "Merge requested".into(),
+            Lane::Done => if task.merged_commit.is_some() {
+                "Merged"
+            } else if task.state == TaskState::Cancelled {
+                "Cancelled"
+            } else {
+                "Done"
+            }
+            .into(),
+            Lane::Queued => match task.depends_on.len() {
+                0 => "Queued".into(),
+                1 => "Waiting on 1 task".into(),
+                n => format!("Waiting on {n} tasks"),
+            },
+        };
+        let time = live.map(|(_, t)| *t).unwrap_or(task.updated_at);
+        let bg = if selected {
+            crate::format::selection_bg(theme)
+        } else if lane == Lane::NeedsYou {
+            theme.danger.opacity(0.08)
+        } else {
+            theme.secondary
+        };
+        let border = match lane {
+            Lane::NeedsYou => theme.danger.opacity(0.6),
+            Lane::ReadyToMerge => theme.success.opacity(0.5),
+            _ => theme.border,
+        };
+        let hover_border = theme.muted_foreground.opacity(0.5);
+        let hash: usize = task.agent.bytes().map(usize::from).sum();
+        let avatar_bg = crate::format::lane_color(hash, theme);
+        let muted = theme.muted_foreground;
         let model = self.model.clone();
-        let mut card = div()
-            .id(SharedString::from(format!("card-{id}")))
+
+        let mut meta: Vec<String> = Vec::new();
+        if let Some(m) = &task.model {
+            meta.push(m.clone());
+        }
+        if let Some(c) = task.cost_usd {
+            meta.push(format!("${c:.2}"));
+        } else if let Some(t) = task.tokens {
+            meta.push(fmt_tokens(t));
+        }
+
+        let body = div()
             .flex()
             .flex_col()
-            .gap_1()
-            .p_2()
-            .rounded_md()
-            .border_1()
-            .border_color(border)
-            .when_failed(failed, theme.danger)
-            .bg(if selected {
-                theme.accent
-            } else {
-                theme.secondary
-            })
-            .cursor_pointer()
-            .on_click(move |_, _, cx| {
-                model.update(cx, |m, cx| m.select_task(Some(id), cx));
-            })
-            .child(
-                div()
-                    .font_weight(FontWeight::BOLD)
-                    .text_sm()
-                    .line_clamp(2)
-                    .text_ellipsis()
-                    .child(truncate(&task.title, 80)),
-            )
+            .gap_1p5()
+            .p_3()
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .items_center()
+                    .items_start()
                     .gap_2()
-                    .text_xs()
                     .child(
                         div()
-                            .px_1()
-                            .rounded_sm()
-                            .bg(theme.muted)
-                            .child(match &task.model {
-                                // The model the user (or orchestrator) chose for the task.
-                                Some(m) => format!("{} \u{b7} {m}", task.agent),
-                                None => task.agent.clone(),
-                            }),
+                            .flex_none()
+                            .size(px(20.))
+                            .rounded_md()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(avatar_bg)
+                            .text_color(theme.background)
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .child(
+                                crate::format::initials(&task.agent)
+                                    .chars()
+                                    .take(1)
+                                    .collect::<String>(),
+                            ),
                     )
-                    .when_some(task.branch.clone(), |el, b| {
-                        el.child(
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .line_clamp(2)
+                            .child(truncate(&task.title, 80)),
+                    ),
+            )
+            .when_some(task.branch.clone(), |el, b| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .pl(px(28.))
+                        .text_xs()
+                        .text_color(muted)
+                        .child(Icon::new(IconName::GitBranch).xsmall().text_color(muted))
+                        .child(
                             div()
+                                .min_w_0()
                                 .font(font(theme.mono_font_family.clone()))
-                                .text_color(theme.muted_foreground)
                                 .overflow_hidden()
                                 .text_ellipsis()
                                 .whitespace_nowrap()
                                 .child(b),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(activity),
-            )
+                        ),
+                )
+            })
+            .when(!meta.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .pl(px(28.))
+                        .text_xs()
+                        .text_color(muted)
+                        .children(meta),
+                )
+            });
+
+        let mut footer = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_t_1()
+            .border_color(theme.border)
+            .text_xs()
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .when_some(task.cost_usd, |el, c| el.child(format!("${c:.2}")))
-                    .when(task.cost_usd.is_none() && task.tokens.is_some(), |el| {
-                        el.child(fmt_tokens(task.tokens.unwrap_or(0)))
-                    })
-                    .child(elapsed(task)),
-            );
-        if merge_pending {
-            let (m1, m2) = (self.model.clone(), self.model.clone());
-            card = card.child(
-                div()
-                    .flex()
-                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
                     .gap_1()
+                    .text_color(color)
+                    .child(if lane == Lane::Working {
+                        crate::format::spinner(color).into_any_element()
+                    } else {
+                        Icon::new(lane_icon(lane))
+                            .xsmall()
+                            .text_color(color)
+                            .into_any_element()
+                    })
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.accent_foreground)
-                            .child("Merge requested"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_2()
-                            .child(
-                                Button::new(SharedString::from(format!("approve-{id}")))
-                                    .xsmall()
-                                    .primary()
-                                    .label("Approve")
-                                    .on_click(move |_, _, cx| {
-                                        m1.update(cx, |m, cx| m.answer_merge(id, true, cx));
-                                    }),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("decline-{id}")))
-                                    .xsmall()
-                                    .label("Decline")
-                                    .on_click(move |_, _, cx| {
-                                        m2.update(cx, |m, cx| m.answer_merge(id, false, cx));
-                                    }),
-                            ),
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(status),
                     ),
-            );
+            )
+            .child(div().flex_none().text_color(muted).child(ago(time, now)));
+        if lane == Lane::ReadyToMerge {
+            let (m1, m2) = (self.model.clone(), self.model.clone());
+            footer = footer
+                .child(
+                    Button::new(SharedString::from(format!("merge-{id}")))
+                        .xsmall()
+                        .success()
+                        .icon(IconName::GitMerge)
+                        .label("Merge")
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            m1.update(cx, |m, cx| m.answer_merge(id, true, cx));
+                        }),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("decline-{id}")))
+                        .xsmall()
+                        .ghost()
+                        .label("Decline")
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            m2.update(cx, |m, cx| m.answer_merge(id, false, cx));
+                        }),
+                );
         }
-        card.into_any_element()
-    }
-}
 
-/// Small helper: red-ish left border for failed cards.
-trait FailedExt: gpui_kit::gpui::Styled + Sized {
-    fn when_failed(mut self, failed: bool, color: gpui_kit::gpui::Hsla) -> Self {
-        if failed {
-            self.style().border_widths.left = Some(px(3.).into());
-            let _ = color;
-        }
-        self
+        div()
+            .id(SharedString::from(format!("card-{id}")))
+            .flex()
+            .flex_none()
+            .flex_col()
+            .rounded_lg()
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .overflow_hidden()
+            .cursor_pointer()
+            .when(!selected, |el| el.hover(|s| s.border_color(hover_border)))
+            .on_click(move |_, _, cx| {
+                model.update(cx, |m, cx| m.select_task(Some(id), cx));
+            })
+            .child(body)
+            .child(footer)
+            .into_any_element()
     }
 }
-impl<T: gpui_kit::gpui::Styled + Sized> FailedExt for T {}
 
 impl Render for BoardPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -308,16 +423,20 @@ impl Render for BoardPanel {
                 .child("Add a project to get started")
                 .into_any_element();
         };
-        let mut tasks: Vec<(Task, bool)> = model
+        let mut tasks: Vec<(Task, Lane)> = model
             .tasks_of(project)
             .into_iter()
-            .map(|t| (t.clone(), model.merge_pending(t.id)))
+            .map(|t| (t.clone(), Lane::of(t, model.merge_pending(t.id))))
             .collect();
         let empty = tasks.is_empty();
         tasks.sort_by_key(|(t, _)| t.created_at);
 
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
+        let foreground = cx.theme().foreground;
+        let hover_bg = cx.theme().list_hover;
+        let done_count = tasks.iter().filter(|(_, l)| *l == Lane::Done).count();
+        let show_done = self.show_done;
         let mut lanes = div()
             .id("board-lanes")
             .flex()
@@ -327,10 +446,10 @@ impl Render for BoardPanel {
             .w_full()
             .overflow_x_scroll();
         for lane in Lane::ALL {
-            let mut items: Vec<&(Task, bool)> = tasks
-                .iter()
-                .filter(|(t, mp)| Lane::of(t, *mp) == lane)
-                .collect();
+            if lane == Lane::Done && !show_done {
+                continue;
+            }
+            let mut items: Vec<&(Task, Lane)> = tasks.iter().filter(|(_, l)| *l == lane).collect();
             let count = items.len();
             if lane == Lane::Done {
                 items.sort_by_key(|(t, _)| std::cmp::Reverse(t.updated_at));
@@ -338,14 +457,15 @@ impl Render for BoardPanel {
             }
             let cards: Vec<_> = items
                 .into_iter()
-                .map(|(t, mp)| self.card(t, *mp, cx))
+                .map(|(t, l)| self.card(t, *l, cx))
                 .collect();
+            let dot = lane_color(lane, cx.theme());
             lanes = lanes.child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
-                    .min_w(px(150.))
+                    .min_w(px(180.))
                     .h_full()
                     .border_r_1()
                     .border_color(border)
@@ -355,17 +475,14 @@ impl Render for BoardPanel {
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .px_2()
-                            .py_1()
-                            .child(div().font_weight(FontWeight::BOLD).child(lane.title()))
-                            .child(
-                                div()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(count.to_string()),
-                            ),
+                            .px_3()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(border)
+                            .child(div().size(px(8.)).rounded_full().bg(dot))
+                            .child(div().text_sm().text_color(foreground).child(lane.title()))
+                            .child(div().flex_1())
+                            .child(div().text_xs().text_color(muted).child(count.to_string())),
                     )
                     .child(
                         div()
@@ -381,6 +498,7 @@ impl Render for BoardPanel {
                     ),
             );
         }
+        let this = cx.entity();
         div()
             .size_full()
             .flex()
@@ -395,6 +513,32 @@ impl Render for BoardPanel {
                         .child("Start the orchestrator and describe a goal."),
                 )
             })
+            .child(
+                div()
+                    .id("board-done-toggle")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .border_t_1()
+                    .border_color(border)
+                    .text_sm()
+                    .text_color(muted)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hover_bg))
+                    .on_click(move |_, _, cx| {
+                        this.update(cx, |b, cx| {
+                            b.show_done = !b.show_done;
+                            cx.notify();
+                        });
+                    })
+                    .child(Icon::new(IconName::Archive).small().text_color(muted))
+                    .child(if show_done { "Hide done" } else { "Done" })
+                    .child(done_count.to_string()),
+            )
             .into_any_element()
     }
 }
@@ -402,5 +546,67 @@ impl Render for BoardPanel {
 impl BoardPanel {
     fn tab_label(&self, _: &App) -> Option<SharedString> {
         Some("Board".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeDelta;
+    use serde_json::json;
+
+    fn tool(name: &str, input: serde_json::Value) -> Option<String> {
+        activity_line(&AgentEventKind::ToolStart {
+            id: "1".into(),
+            name: name.into(),
+            input,
+        })
+    }
+
+    #[test]
+    fn tool_calls_read_as_verbs() {
+        assert_eq!(
+            tool("Edit", json!({"file_path": "/repo/src/main.rs"})).as_deref(),
+            Some("Editing main.rs")
+        );
+        assert_eq!(
+            tool("Bash", json!({"command": "cargo test"})).as_deref(),
+            Some("Running cargo test")
+        );
+        assert_eq!(
+            tool("TodoWrite", json!({"todos": []})).as_deref(),
+            Some("Planning")
+        );
+        assert_eq!(
+            tool("Read", json!({"file_path": "C:\\repo\\lib.rs"})).as_deref(),
+            Some("Reading lib.rs")
+        );
+    }
+
+    #[test]
+    fn text_shows_its_last_line_and_errors_their_message() {
+        let text = AgentEventKind::Text {
+            text: "first\nsecond\n\n".into(),
+            delta: false,
+        };
+        assert_eq!(activity_line(&text).as_deref(), Some("second"));
+        let error = AgentEventKind::Error {
+            message: "boom".into(),
+        };
+        assert_eq!(activity_line(&error).as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn ago_rounds_down_to_the_largest_unit() {
+        let now = Utc::now();
+        let at = |s: i64| ago(now - TimeDelta::seconds(s), now);
+        assert_eq!(at(0), "now");
+        assert_eq!(at(59), "now");
+        assert_eq!(at(60), "1m ago");
+        assert_eq!(at(3599), "59m ago");
+        assert_eq!(at(3600), "1h ago");
+        assert_eq!(at(86_400 * 3), "3d ago");
+        // A clock that ran backwards still reads "now".
+        assert_eq!(at(-30), "now");
     }
 }

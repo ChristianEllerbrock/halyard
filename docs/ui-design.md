@@ -15,13 +15,20 @@ These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (ag
 - **One highlight per sidebar, tied to the middle:** a sidebar or list row that opens a center tab is highlighted only while that tab is the one displayed (`AppModel::shows(&target)` / `center_view()`). Each center panel reports what it shows from its `set_active` and `on_removed` via `AppModel::report_view`. So with the Graph displayed, only "Graph" and the Git row that selected the Graph row are highlighted; a task lights up only while its thread is shown, a file only while it or its diff is shown. Rows inside the displayed view itself (the Graph's selected row) keep their own selection.
 
 ## Board
-- Lanes are **derived** from task state rather than stored separately (as orchestrator.inc does):
+- Inspired by orchestrator.inc's board. Lanes are **derived** from task state rather than stored separately:
   - **Queued** = Backlog
   - **Working** = Running
-  - **Needs you** = Failed, plus tasks with a pending merge approval
+  - **Needs you** = Failed
   - **In review** = Review
-  - **Done** = Done or Cancelled; collapsed by default and shows the 10 most recent
-- **Cards** show one unit of work: the title, an agent badge, the branch and a **live activity line**, which is the last tool call or text, such as "Editing src/main.rs" or "Running cargo test". They also show the cost and the elapsed time. Clicking a card opens its Thread tab and selects it in the Inspector.
+  - **Ready to merge** = tasks with a pending merge approval (green Merge button on the card)
+  - **Done** = Done or Cancelled. A footer bar ("Done" with a count, Archive icon) toggles the Done lane, which shows the 10 most recent.
+- Each lane header has a colored dot (muted, blue, red, amber, green), the title and the count.
+- **Cards** show one unit of work, in a rounded, bordered card:
+  - Body: an agent avatar (one letter on a color picked from the agent name), the title (two lines at most), the branch in mono font, and a meta row with the model and the cost or tokens.
+  - Footer: a status line colored by the lane, with an icon, and the time ("now", "5m ago", "2h ago", "3d ago"). For Working tasks the status is the **live activity** ("Editing main.rs", "Running cargo test", "Planning") and the time is the last activity. Other lanes show "Awaiting review", "Merge requested", "Merged", the first line of the error, and so on.
+  - Ready-to-merge cards carry a green Merge button and a Decline button.
+  - Failed cards have a red tint and border; Ready-to-merge cards have a green border. A selected card uses the standard selection highlight and has no hover effect.
+- Clicking a card opens its Thread tab and selects it in the Inspector.
 
 ## Thread view (agent conversation)
 - A structured timeline:
@@ -35,7 +42,7 @@ These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (ag
 
 ## Review and merge
 - Changed files are shown as a summary list above the diff. The diff is unified first; split view comes later.
-- Merge needs explicit approval. A request from the orchestrator shows as a "Needs you" card plus a dialog: Approve, Decline, or View diff.
+- Merge needs explicit approval. A request from the orchestrator shows as a "Ready to merge" card plus a dialog: Approve, Decline, or View diff.
 
 ## File view
 
@@ -74,7 +81,7 @@ Clicking a commit (or WIP) in the Graph shows it in the Inspector (`panels/commi
 
 - **Global settings** (apply to every project) live in their own window, opened by the toolbar's gear button and by "Connect AIs…" in the Start orchestrator menu (`crates/app/src/settings_window.rs`). One window at a time: opening it again brings it to the front. A section list on the left (under "All projects") picks the page; today there is one, **AIs** (connect/disconnect the CLIs). New global settings get a `Section`.
 - **Default model per AI** (AIs page): a menu of the models the CLI lists, or "CLI default". Stored in the database's `settings` table (`agent.<name>.default_model`). It is used for tasks that name no model (the task then records it, so the board shows it) and for that AI's orchestrator runs; `list_agents` tells the orchestrator. A model named for a task always wins.
-- **Project settings** are not in this window; they will belong to the project (planned).
+- **Project settings** are not in this window. They open as a center tab from "Settings" in the Project sidebar (under Board and Graph), one tab per project, saved in the layout. First setting: **Allow auto-merge when no conflicts** (Merging), stored in the settings table as `project.<id>.auto_merge`. When on, the orchestrator's `merge_task` merges without the Ready-to-merge approval; a conflicting merge is aborted and the task stays in review. Turning it on approves that project's waiting merges.
 
 ## Removing a project
 
