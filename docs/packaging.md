@@ -14,7 +14,9 @@ workspace's in `Cargo.toml`). The .dmg holds the app and an Applications link to
   Gatekeeper blocks it until it is opened once with right-click → Open. For distribution, set
   `SIGN_IDENTITY` to a "Developer ID Application" identity (hardened runtime, timestamp) and
   `NOTARY_PROFILE` to a `xcrun notarytool store-credentials` profile to notarize and staple.
-- **Icon:** copied from `assets/Halyard.icns` when that file exists.
+- **Icon:** `assets/Halyard.icns`, drawn by `scripts/make-icon.swift` (a sail hoisted by its
+  halyard, in the One Dark colors). After changing the drawing, run `scripts/make-icon.sh`, which
+  rebuilds the .icns and `assets/halyard-512.png`.
 - **PATH:** an app started from Finder or the Dock gets only `/usr/bin:/bin:/usr/sbin:/sbin`.
   At startup the GUI asks the login shell (`$SHELL -l -i`) for its PATH and puts it first
   (`bin/halyard/src/shell_env.rs`), so `claude`, `grok`, `agy` and `git` are found as in a
