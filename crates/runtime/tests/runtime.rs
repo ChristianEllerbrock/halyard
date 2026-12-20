@@ -486,3 +486,74 @@ fn auto_merge_is_per_project_off_by_default_and_goes_with_the_project() {
         "the setting is removed with the project"
     );
 }
+
+/// The real `agy` over ACP: a task, then a follow-up that continues its session.
+/// Needs agy installed and signed in; run with `cargo test -p orch-runtime -- --ignored acp`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn acp_task_and_follow_up_with_real_agy() {
+    let agy = AgentSpec {
+        name: "agy".into(),
+        kind: AgentKind::Agy,
+        command: "agy".into(),
+        mode: AgentMode::Acp,
+        extra_args: vec![],
+        auto_approve: true,
+        description: String::new(),
+    };
+    let (rt, p) = setup(vec![agy]);
+    let t = rt
+        .create_task(
+            p.id,
+            new_task(
+                "agy",
+                "Create a file hello.txt containing exactly: hi",
+                vec![],
+            ),
+        )
+        .unwrap();
+    assert_eq!(t.mode, AgentMode::Acp);
+    rt.start_ready(p.id).unwrap();
+    let wait = Duration::from_secs(240);
+    let t = rt.wait_for(&[t.id], wait).await.unwrap().remove(0);
+    assert_eq!(t.state, TaskState::Review, "error: {:?}", t.error);
+    let wt = t.worktree.clone().unwrap();
+    assert_eq!(
+        fs::read_to_string(wt.join("hello.txt")).unwrap().trim(),
+        "hi"
+    );
+    let session = t.session_id.clone().expect("session id recorded");
+    assert!(t.tokens.unwrap_or(0) > 0);
+    let kinds: Vec<_> = rt
+        .events(t.id, None)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    assert!(
+        kinds
+            .iter()
+            .any(|k| matches!(k, AgentEventKind::ToolStart { .. }))
+    );
+    assert!(
+        kinds
+            .iter()
+            .any(|k| matches!(k, AgentEventKind::Result { success: true, .. }))
+    );
+
+    // The follow-up loads the same session, so the agent knows the earlier turn.
+    rt.send_message(
+        t.id,
+        "Append a second line 'there' to the file you just created.".into(),
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let t = rt.wait_for(&[t.id], wait).await.unwrap().remove(0);
+    assert_eq!(t.state, TaskState::Review, "error: {:?}", t.error);
+    assert_eq!(t.session_id.as_deref(), Some(session.as_str()));
+    let text = fs::read_to_string(wt.join("hello.txt")).unwrap();
+    assert!(
+        text.contains("hi") && text.contains("there"),
+        "file: {text:?}"
+    );
+}

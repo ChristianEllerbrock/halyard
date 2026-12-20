@@ -70,6 +70,9 @@ pub enum AgentMode {
     Headless,
     /// The CLI's own TUI inside a PTY.
     Interactive,
+    /// A session over the Agent Client Protocol (JSON-RPC on stdio, e.g. `agy acp`):
+    /// structured updates and permission requests instead of a print-mode stream.
+    Acp,
 }
 
 /// Which built-in adapter parses the CLI's output.

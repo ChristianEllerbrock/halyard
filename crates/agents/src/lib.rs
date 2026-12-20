@@ -6,6 +6,7 @@
 use orch_core::model::{AgentEventKind, AgentKind, AgentSpec};
 use std::path::PathBuf;
 
+pub mod acp;
 pub mod agy;
 pub mod claude;
 pub mod config;
@@ -62,6 +63,11 @@ pub trait AgentAdapter: Send + Sync {
     /// The CLI's interactive TUI, started with `req.prompt` as its first message if non-empty.
     fn interactive_command(&self, req: &RunRequest) -> CommandSpec;
     fn new_parser(&self) -> Box<dyn StreamParser>;
+    /// The CLI's ACP server (see [`acp`]), for agents run in `AgentMode::Acp`; `None` when the
+    /// CLI has none.
+    fn acp_command(&self, _req: &RunRequest) -> Option<CommandSpec> {
+        None
+    }
 }
 
 /// Build the adapter matching `spec.kind`.

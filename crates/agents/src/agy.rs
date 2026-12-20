@@ -56,6 +56,20 @@ impl AgentAdapter for AgyAdapter {
     fn new_parser(&self) -> Box<dyn StreamParser> {
         Box::new(AgyParser::default())
     }
+    /// `agy acp`. The prompt, session and model go over the protocol; `extra_args` are for
+    /// the print-mode command line and are left out.
+    fn acp_command(&self, req: &RunRequest) -> Option<CommandSpec> {
+        let mut args = vec!["acp".to_string()];
+        if self.spec.auto_approve {
+            args.push("--dangerously-skip-permissions".into());
+        }
+        Some(CommandSpec {
+            program: self.spec.command.clone(),
+            args,
+            env: Vec::new(),
+            cwd: req.cwd.clone(),
+        })
+    }
 }
 
 #[derive(Default)]

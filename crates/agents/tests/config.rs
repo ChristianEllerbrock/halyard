@@ -72,3 +72,26 @@ fn rejects_duplicates_bad_kind_and_empty_names() {
     assert!(load(&tmp("noname", Some("[[agent]]\nname=\"\"\nkind=\"agy\"\n"))).is_err());
     assert!(load(&tmp("bad", Some("[[agent"))).is_err());
 }
+
+#[test]
+fn acp_mode_parses_and_agy_has_an_acp_server() {
+    let p = tmp(
+        "acp",
+        Some("[[agent]]\nname = \"agy-acp\"\nkind = \"agy\"\nmode = \"acp\"\n"),
+    );
+    let a = load(&p).unwrap();
+    assert_eq!(a[0].mode, AgentMode::Acp);
+    let req = orch_agents::RunRequest {
+        cwd: "/w".into(),
+        ..Default::default()
+    };
+    let cmd = orch_agents::adapter_for(a[0].clone())
+        .acp_command(&req)
+        .unwrap();
+    assert_eq!(cmd.program, "agy");
+    assert_eq!(cmd.args, ["acp", "--dangerously-skip-permissions"]);
+    // CLIs without an ACP server say so.
+    let mut grok = a[0].clone();
+    grok.kind = AgentKind::Grok;
+    assert!(orch_agents::adapter_for(grok).acp_command(&req).is_none());
+}

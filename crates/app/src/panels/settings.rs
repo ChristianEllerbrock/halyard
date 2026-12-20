@@ -368,6 +368,7 @@ impl Render for SettingsPanel {
             let mode = match agent.mode {
                 AgentMode::Headless => "headless",
                 AgentMode::Interactive => "interactive",
+                AgentMode::Acp => "ACP",
             };
             let (status, status_color) = match &link {
                 None => ("Checking\u{2026}".to_string(), muted),

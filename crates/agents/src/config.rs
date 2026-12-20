@@ -7,7 +7,7 @@
 //! name = "claude"
 //! kind = "claude"            # claude | grok | agy
 //! command = "claude"         # optional, defaults to the kind's binary: claude / grok / agy
-//! mode = "headless"          # optional: headless | interactive
+//! mode = "headless"          # optional: headless | interactive | acp (Agent Client Protocol; agy)
 //! extra_args = ["--model", "opus"]   # optional
 //! auto_approve = true        # optional, default true
 //! description = "Strong at architecture and refactors"  # optional

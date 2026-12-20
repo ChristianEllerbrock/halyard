@@ -20,7 +20,12 @@ pub fn login_path() -> Option<String> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/bin/zsh".into());
     let mut child = Command::new(&shell)
-        .args(["-l", "-i", "-c", &format!("printf '{MARK}%s{MARK}' \"$PATH\"")])
+        .args([
+            "-l",
+            "-i",
+            "-c",
+            &format!("printf '{MARK}%s{MARK}' \"$PATH\""),
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -70,7 +75,10 @@ mod tests {
     #[test]
     fn finds_the_path_among_profile_noise() {
         let out = format!("Welcome!\n{MARK}/opt/homebrew/bin:/usr/bin{MARK}\nbye");
-        assert_eq!(between_marks(&out).as_deref(), Some("/opt/homebrew/bin:/usr/bin"));
+        assert_eq!(
+            between_marks(&out).as_deref(),
+            Some("/opt/homebrew/bin:/usr/bin")
+        );
         assert_eq!(between_marks("no marks here"), None);
         assert_eq!(between_marks(&format!("{MARK}{MARK}")), None);
     }

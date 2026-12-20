@@ -336,14 +336,127 @@ impl Runtime {
 
         let rt = Arc::clone(self);
         let id = task.id;
+        let acp = task.mode == AgentMode::Acp;
         tokio::spawn(async move {
-            let outcome = rt.run_headless(id, adapter.as_ref(), &req, cancel_rx).await;
+            let outcome = if acp {
+                rt.run_acp(id, adapter.as_ref(), &req, cancel_rx).await
+            } else {
+                rt.run_headless(id, adapter.as_ref(), &req, cancel_rx).await
+            };
             rt.running.lock().expect("running lock").remove(&id);
             if let Err(e) = rt.finish(id, outcome) {
                 tracing::error!(task = %id, "finishing task failed: {e:#}");
             }
         });
         Ok(task)
+    }
+
+    /// Run the prompt in an ACP session (`AgentMode::Acp`): spawn the CLI's ACP server, talk
+    /// JSON-RPC over its stdin/stdout, record its updates as events.
+    async fn run_acp(
+        &self,
+        id: TaskId,
+        adapter: &dyn AgentAdapter,
+        req: &RunRequest,
+        mut cancel: oneshot::Receiver<()>,
+    ) -> RunOutcome {
+        let Some(spec) = adapter.acp_command(req) else {
+            return RunOutcome::Failed(format!(
+                "{} has no ACP server; run it headless instead",
+                adapter.spec().name
+            ));
+        };
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args)
+            .current_dir(&spec.cwd)
+            .envs(spec.env.iter().cloned())
+            .env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE_ENTRYPOINT")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return RunOutcome::Failed(format!("could not start '{}': {e}", spec.program));
+            }
+        };
+        let stderr = child.stderr.take().expect("piped stderr");
+        let stderr_tail = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            let mut tail = VecDeque::new();
+            while let Ok(Some(l)) = lines.next_line().await {
+                if tail.len() == STDERR_TAIL_LINES {
+                    tail.pop_front();
+                }
+                tail.push_back(l);
+            }
+            Vec::from(tail).join("\n")
+        });
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let prompt = orch_agents::acp::Prompt {
+            cwd: &req.cwd,
+            text: &req.prompt,
+            resume: req.resume_session.as_deref(),
+            model: req.model.as_deref(),
+            auto_approve: adapter.spec().auto_approve,
+        };
+        let emit = |kind: AgentEventKind| {
+            if let AgentEventKind::SessionStarted { session_id, .. } = &kind {
+                let _ = self.set_session(id, session_id.clone());
+            }
+            if let Err(e) = self.emit(id, kind) {
+                tracing::error!(task = %id, "storing event failed: {e:#}");
+            }
+        };
+        let turn = tokio::select! {
+            _ = &mut cancel => {
+                // Killing the process ends the turn; the agent keeps the session for later.
+                let _ = child.kill().await;
+                return RunOutcome::Cancelled;
+            }
+            t = orch_agents::acp::run(stdout, stdin, prompt, emit) => t,
+        };
+        // One prompt per process: the session lives on in the agent's own storage.
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        match turn {
+            Ok(t) => {
+                let tokens = match (t.input_tokens, t.output_tokens) {
+                    (None, None) => None,
+                    (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+                };
+                let _ = self.emit(
+                    id,
+                    AgentEventKind::Result {
+                        success: t.success,
+                        text: t.text.clone(),
+                        cost_usd: None,
+                        input_tokens: t.input_tokens,
+                        output_tokens: t.output_tokens,
+                    },
+                );
+                if t.success {
+                    RunOutcome::Succeeded {
+                        text: t.text,
+                        cost: None,
+                        tokens,
+                    }
+                } else {
+                    RunOutcome::Failed(format!("the agent stopped: {}", t.stop_reason))
+                }
+            }
+            Err(e) => {
+                let tail = stderr_tail.await.unwrap_or_default();
+                RunOutcome::Failed(if tail.is_empty() {
+                    e
+                } else {
+                    format!("{e}: {tail}")
+                })
+            }
+        }
     }
 
     /// Spawn the CLI, stream its events. Returns how the run ended.

@@ -246,6 +246,7 @@ impl InspectorPanel {
         let mode = match task.mode {
             AgentMode::Headless => "headless",
             AgentMode::Interactive => "interactive",
+            AgentMode::Acp => "ACP",
         };
         let mut col = div()
             .id("inspector-body")
