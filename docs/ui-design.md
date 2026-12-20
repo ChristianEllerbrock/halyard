@@ -28,6 +28,11 @@ These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (ag
   - Footer: a status line colored by the lane, with an icon, and the time ("now", "5m ago", "2h ago", "3d ago"). For Working tasks the status is the **live activity** ("Editing main.rs", "Running cargo test", "Planning") and the time is the last activity. Other lanes show "Awaiting review", "Merge requested", "Merged", the first line of the error, and so on.
   - Ready-to-merge cards carry a green Merge button and a Decline button.
   - Failed cards have a red tint and border; Ready-to-merge cards have a green border. A selected card uses the standard selection highlight and has no hover effect.
+- **Dependencies:** a task with known dependencies (`depends_on`; deleted tasks are ignored) gets an "after" row below the meta row: a muted "after" label and one chip per dependency (three at most, then a muted "+N").
+  - A chip shows the dependency's title (24 characters, then an ellipsis). A dependency is satisfied once its task is in review or done: the chip then has a green check and muted text. Otherwise it has a dot in the dependency's lane color and normal text.
+  - Clicking a chip selects that task; it does not select the card.
+  - The status of a Queued card names what it waits for: "Waiting on <title>", "Waiting on <title> +N" for more, or "Ready to start" when every dependency is satisfied.
+  - Hovering a card gives the cards it depends on, and the cards that depend on it, an info-colored (blue) border. This relation highlight is not a selection: a selected card keeps its selection background.
 - Clicking a card opens its Thread tab and selects it in the Inspector.
 
 ## Thread view (agent conversation)
@@ -95,6 +100,8 @@ Right-clicking a center tab's title opens Close, Close others, Close to the left
 ## Saved layout
 
 The tab layout is saved to `<data dir>/halyard/layout.json` (next to the database) whenever it changes and on quit, and restored on start: open tabs per project, their order and splits, active tabs, dock sizes and which dock is open, and the selected project. See `crates/app/src/layout.rs`.
+
+The main window's size, position and mode (normal, maximized, full screen) are saved in the settings table (`window.main`) half a second after it stops moving or resizing, and reused on start. If the saved title bar is on no display any more (a monitor was unplugged), the window opens centered; a saved size is kept between 640×400 and the display's size. See `crates/app/src/window_state.rs`.
 
 - Each panel's `dump` records what it shows (task, file, diff target); `layout::register` has a builder per panel name that rebuilds it.
 - Orchestrator terminals are not saved (their process ends with the app). Tabs whose task or project is gone are dropped on restore.

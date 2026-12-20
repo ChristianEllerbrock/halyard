@@ -27,6 +27,7 @@ pub struct BoardPanel {
     model: Entity<AppModel>,
     activity: HashMap<TaskId, (String, DateTime<Utc>)>,
     show_done: bool,
+    hovered: Option<TaskId>,
     focus_handle: FocusHandle,
 }
 
@@ -56,6 +57,7 @@ impl BoardPanel {
             model,
             activity: HashMap::new(),
             show_done: false,
+            hovered: None,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -68,6 +70,32 @@ fn truncate(s: &str, n: usize) -> String {
         s.chars().take(n).collect()
     }
 }
+
+/// A dependency is satisfied once its task is in review or done: that is when
+/// the runtime starts the dependent.
+fn satisfied(state: TaskState) -> bool {
+    matches!(state, TaskState::Review | TaskState::Done)
+}
+
+/// Status text of a queued card, from the titles of its unsatisfied dependencies.
+fn waiting_text(unsatisfied_titles: &[&str]) -> String {
+    match unsatisfied_titles {
+        [] => "Ready to start".into(),
+        [one] => format!("Waiting on {}", truncate(one, 30)),
+        [first, rest @ ..] => format!("Waiting on {} +{}", truncate(first, 24), rest.len()),
+    }
+}
+
+/// A dependency title for a chip: cut at 24 characters with an ellipsis.
+fn chip_title(title: &str) -> String {
+    if title.chars().count() > 24 {
+        format!("{}\u{2026}", truncate(title, 24))
+    } else {
+        title.to_string()
+    }
+}
+
+type TaskInfo = HashMap<TaskId, (String, Lane, TaskState)>;
 
 fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\'])
@@ -185,7 +213,14 @@ impl Focusable for BoardPanel {
 }
 
 impl BoardPanel {
-    fn card(&self, task: &Task, lane: Lane, cx: &mut Context<Self>) -> AnyElement {
+    fn card(
+        &self,
+        task: &Task,
+        lane: Lane,
+        info: &TaskInfo,
+        dependents: &HashMap<TaskId, Vec<TaskId>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let id = task.id;
         let theme = cx.theme();
         let now = Utc::now();
@@ -196,6 +231,15 @@ impl BoardPanel {
         } else {
             None
         };
+        let deps: Vec<(TaskId, &String, TaskState, Lane)> = task
+            .depends_on
+            .iter()
+            .filter_map(|d| info.get(d).map(|(t, l, st)| (*d, t, *st, *l)))
+            .collect();
+        let deps_status: Vec<(TaskId, &str, TaskState)> = deps
+            .iter()
+            .map(|(d, t, st, _)| (*d, t.as_str(), *st))
+            .collect();
         let status = match lane {
             Lane::Working => live
                 .map(|(l, _)| l.clone())
@@ -216,11 +260,14 @@ impl BoardPanel {
                 "Done"
             }
             .into(),
-            Lane::Queued => match task.depends_on.len() {
-                0 => "Queued".into(),
-                1 => "Waiting on 1 task".into(),
-                n => format!("Waiting on {n} tasks"),
-            },
+            Lane::Queued => {
+                let titles: Vec<&str> = deps_status
+                    .iter()
+                    .filter(|(_, _, st)| !satisfied(*st))
+                    .map(|(_, t, _)| *t)
+                    .collect();
+                waiting_text(&titles)
+            }
         };
         let time = live.map(|(_, t)| *t).unwrap_or(task.updated_at);
         let bg = if selected {
@@ -230,7 +277,13 @@ impl BoardPanel {
         } else {
             theme.secondary
         };
+        let related = self.hovered.is_some_and(|h| {
+            h != id
+                && (task.depends_on.contains(&h)
+                    || dependents.get(&id).is_some_and(|v| v.contains(&h)))
+        });
         let border = match lane {
+            _ if related => theme.info,
             Lane::NeedsYou => theme.danger.opacity(0.6),
             Lane::ReadyToMerge => theme.success.opacity(0.5),
             _ => theme.border,
@@ -324,6 +377,62 @@ impl BoardPanel {
                         .text_color(muted)
                         .children(meta),
                 )
+            })
+            .when(!deps.is_empty(), |el| {
+                let chip_bg = theme.muted;
+                let mut row = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_1()
+                    .items_center()
+                    .pl(px(28.))
+                    .text_xs()
+                    .child(div().text_color(muted).child("after"));
+                for (dep_id, title, state, dep_lane) in deps.iter().take(3) {
+                    let dep_id = *dep_id;
+                    let done = satisfied(*state);
+                    let m = self.model.clone();
+                    row = row.child(
+                        div()
+                            .id(SharedString::from(format!("dep-{id}-{dep_id}")))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .rounded_sm()
+                            .px_1p5()
+                            .py(px(1.))
+                            .bg(chip_bg)
+                            .text_color(if done { muted } else { theme.foreground })
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                m.update(cx, |m, cx| m.select_task(Some(dep_id), cx));
+                            })
+                            .child(if done {
+                                Icon::new(IconName::Check)
+                                    .xsmall()
+                                    .text_color(theme.success)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(lane_color(*dep_lane, theme))
+                                    .into_any_element()
+                            })
+                            .child(chip_title(title)),
+                    );
+                }
+                if deps.len() > 3 {
+                    row = row.child(
+                        div()
+                            .text_color(muted)
+                            .child(format!("+{}", deps.len() - 3)),
+                    );
+                }
+                el.child(row)
             });
 
         let mut footer = div()
@@ -401,6 +510,14 @@ impl BoardPanel {
             .overflow_hidden()
             .cursor_pointer()
             .when(!selected, |el| el.hover(|s| s.border_color(hover_border)))
+            .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                if *h {
+                    this.hovered = Some(id);
+                } else if this.hovered == Some(id) {
+                    this.hovered = None;
+                }
+                cx.notify();
+            }))
             .on_click(move |_, _, cx| {
                 model.update(cx, |m, cx| m.select_task(Some(id), cx));
             })
@@ -430,6 +547,16 @@ impl Render for BoardPanel {
             .collect();
         let empty = tasks.is_empty();
         tasks.sort_by_key(|(t, _)| t.created_at);
+        let info: TaskInfo = tasks
+            .iter()
+            .map(|(t, l)| (t.id, (t.title.clone(), *l, t.state)))
+            .collect();
+        let mut dependents: HashMap<TaskId, Vec<TaskId>> = HashMap::new();
+        for (t, _) in &tasks {
+            for d in &t.depends_on {
+                dependents.entry(*d).or_default().push(t.id);
+            }
+        }
 
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
@@ -457,7 +584,7 @@ impl Render for BoardPanel {
             }
             let cards: Vec<_> = items
                 .into_iter()
-                .map(|(t, l)| self.card(t, *l, cx))
+                .map(|(t, l)| self.card(t, *l, &info, &dependents, cx))
                 .collect();
             let dot = lane_color(lane, cx.theme());
             lanes = lanes.child(
@@ -594,6 +721,49 @@ mod tests {
             message: "boom".into(),
         };
         assert_eq!(activity_line(&error).as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn only_review_and_done_satisfy_a_dependency() {
+        assert!(satisfied(TaskState::Review));
+        assert!(satisfied(TaskState::Done));
+        for s in [
+            TaskState::Backlog,
+            TaskState::Running,
+            TaskState::Failed,
+            TaskState::Cancelled,
+        ] {
+            assert!(!satisfied(s));
+        }
+    }
+
+    #[test]
+    fn waiting_text_names_the_first_unsatisfied_dependency() {
+        assert_eq!(waiting_text(&[]), "Ready to start");
+        assert_eq!(waiting_text(&["Schema"]), "Waiting on Schema");
+        assert_eq!(
+            waiting_text(&["Schema", "API", "UI"]),
+            "Waiting on Schema +2"
+        );
+        let long = "x".repeat(40);
+        assert_eq!(
+            waiting_text(&[&long]),
+            format!("Waiting on {}", "x".repeat(30))
+        );
+        assert_eq!(
+            waiting_text(&[&long, "b"]),
+            format!("Waiting on {} +1", "x".repeat(24))
+        );
+    }
+
+    #[test]
+    fn chip_titles_are_cut_with_an_ellipsis() {
+        assert_eq!(chip_title("short"), "short");
+        assert_eq!(chip_title(&"y".repeat(24)), "y".repeat(24));
+        assert_eq!(
+            chip_title(&"y".repeat(25)),
+            format!("{}\u{2026}", "y".repeat(24))
+        );
     }
 
     #[test]

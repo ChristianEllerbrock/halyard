@@ -9,6 +9,7 @@ mod run_clock;
 mod settings_window;
 pub mod state;
 mod tab_menu;
+mod window_state;
 mod workspace;
 
 use gpui_kit::gpui::{
@@ -40,9 +41,17 @@ pub fn run(open: Option<std::path::PathBuf>) {
             {
                 eprintln!("halyard: could not open {}: {e:#}", path.display());
             }
-            let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
+            // Reopen where the window was left, if that place is still on a display.
+            let displays: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
+            let window_bounds = window_state::SavedWindow::from_json(
+                model.read(cx).setting(window_state::KEY).as_deref(),
+            )
+            .and_then(|s| s.restore(&displays))
+            .unwrap_or_else(|| {
+                WindowBounds::Windowed(Bounds::centered(None, size(px(1400.), px(900.)), cx))
+            });
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(window_bounds),
                 titlebar: Some(gpui_kit::component::TitleBar::title_bar_options()),
                 ..Default::default()
             };

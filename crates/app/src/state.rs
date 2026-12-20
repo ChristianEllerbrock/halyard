@@ -397,6 +397,15 @@ impl AppModel {
         &self.graph_columns
     }
 
+    /// A value from the settings table.
+    pub fn setting(&self, key: &str) -> Option<String> {
+        self.rt.setting(key)
+    }
+
+    pub fn set_setting(&self, key: &str, value: Option<&str>) -> Result<()> {
+        self.rt.set_setting(key, value)
+    }
+
     /// Change the Graph columns; saved shortly after (a drag saves once at its end).
     pub fn set_graph_columns(&mut self, cols: GraphColumns, cx: &mut Context<Self>) {
         if cols == self.graph_columns {

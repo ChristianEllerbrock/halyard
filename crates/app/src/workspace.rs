@@ -71,6 +71,8 @@ pub struct Workspace {
     error: Option<String>,
     /// The pending layout save (replacing it cancels the previous one).
     save_task: Option<Task<()>>,
+    /// Saves the window's geometry shortly after it stops moving or resizing.
+    save_window: Option<Task<()>>,
     /// How to take each closable tab out of the dock (removal needs the typed entity).
     closers: HashMap<PanelId, RemoveTab>,
 }
@@ -96,11 +98,32 @@ impl Workspace {
             orchestrator_terms: HashMap::new(),
             error: None,
             save_task: None,
+            save_window: None,
             closers: HashMap::new(),
         };
         if !this.restore(window, cx) {
             this.default_layout(window, cx);
         }
+
+        cx.observe_window_bounds(window, |this, window, cx| {
+            let saved = crate::window_state::SavedWindow::from_bounds(window.window_bounds());
+            this.save_window = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    let json = saved.to_json();
+                    if let Err(e) = this
+                        .model
+                        .read(cx)
+                        .set_setting(crate::window_state::KEY, Some(&json))
+                    {
+                        eprintln!("halyard: window size not saved: {e:#}");
+                    }
+                });
+            }));
+        })
+        .detach();
 
         cx.subscribe_in(&dock, window, |this, _, ev: &DockEvent, _, cx| {
             if matches!(ev, DockEvent::LayoutChanged) {
