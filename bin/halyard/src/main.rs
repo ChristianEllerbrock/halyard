@@ -1,5 +1,6 @@
 mod cli;
 mod run;
+mod shell_env;
 
 use cli::Command;
 use std::process::ExitCode;
@@ -59,6 +60,14 @@ fn main() -> ExitCode {
             }
         }
         Command::Gui { open } => {
+            // Started from Finder or the Dock, PATH lacks the agent CLIs: take the login
+            // shell's. SAFETY: still single-threaded here (no runtime or GUI started yet).
+            if cfg!(target_os = "macos")
+                && let Some(login) = shell_env::login_path()
+            {
+                let current = std::env::var("PATH").unwrap_or_default();
+                unsafe { std::env::set_var("PATH", shell_env::merge(&login, &current)) };
+            }
             init_tracing();
             orch_app::run(open);
             ExitCode::SUCCESS
