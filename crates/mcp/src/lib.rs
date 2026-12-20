@@ -4,6 +4,7 @@
 //! bearer token (any local process could otherwise start agents with auto-approve).
 
 pub mod bridge;
+pub mod catalog;
 pub mod launcher;
 mod tools;
 

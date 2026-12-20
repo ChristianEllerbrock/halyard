@@ -208,8 +208,9 @@ impl TerminalPanel {
         }
     }
 
-    /// The wheel scrolls the history; on the alternate screen (less, vim) it is sent
-    /// to the program as arrow keys if it asked for that, as terminals do.
+    /// The wheel goes to a program that asked for mouse reports as wheel buttons; otherwise
+    /// it scrolls the history, and on the alternate screen (less, vim) it is sent to the
+    /// program as arrow keys if it asked for that, as terminals do.
     fn on_scroll(
         &mut self,
         ev: &gpui_kit::gpui::ScrollEvent,
@@ -225,7 +226,17 @@ impl TerminalPanel {
         }
         let lines = lines as i32;
         let snap = s.snapshot();
-        if snap.alt_screen {
+        if snap.mouse_report {
+            // The cell under the pointer, 1-based, as mouse reports count.
+            let origin = self.last_bounds.map(|b| b.origin).unwrap_or_default();
+            let cell = f32::from(self.cell_width.unwrap_or(px(8.)));
+            let x = f32::from(ev.position.x - origin.x) - PADDING;
+            let y = f32::from(ev.position.y - origin.y) - PADDING;
+            let col = ((x / cell).max(0.) as u16).min(snap.size.cols.saturating_sub(1)) + 1;
+            let row = ((y / LINE_HEIGHT).max(0.) as u16).min(snap.size.rows.saturating_sub(1)) + 1;
+            let report = wheel_report(lines > 0, col, row, snap.sgr_mouse);
+            s.write(report.repeat(lines.unsigned_abs() as usize));
+        } else if snap.alt_screen {
             if snap.alternate_scroll {
                 let key: &[u8] = match (lines > 0, snap.app_cursor) {
                     (true, true) => b"\x1bOA",
@@ -589,6 +600,18 @@ fn span_el(
         .child(text.to_string())
 }
 
+/// A mouse-wheel report for one notch at the 1-based cell (`col`, `row`): button 64 up,
+/// 65 down, SGR-encoded or in the legacy X10 form (coordinates capped at 223 there).
+fn wheel_report(up: bool, col: u16, row: u16, sgr: bool) -> Vec<u8> {
+    let button: u16 = if up { 64 } else { 65 };
+    if sgr {
+        format!("\x1b[<{button};{col};{row}M").into_bytes()
+    } else {
+        let enc = |v: u16| (32 + v.min(223)) as u8;
+        vec![0x1b, b'[', b'M', enc(button), enc(col), enc(row)]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::key_to_bytes;
@@ -655,5 +678,25 @@ mod tests {
         assert_eq!(key("5", Some("["), alt), None);
         // Nothing composed: Meta prefix.
         assert_eq!(key("b", Some("b"), alt), Some(b"\x1bb".to_vec()));
+    }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::wheel_report;
+
+    #[test]
+    fn sgr_reports_carry_the_button_and_cell() {
+        assert_eq!(wheel_report(true, 3, 7, true), b"\x1b[<64;3;7M");
+        assert_eq!(wheel_report(false, 1, 1, true), b"\x1b[<65;1;1M");
+    }
+
+    #[test]
+    fn legacy_reports_offset_by_32_and_cap() {
+        assert_eq!(
+            wheel_report(true, 1, 2, false),
+            vec![0x1b, b'[', b'M', 96, 33, 34]
+        );
+        assert_eq!(wheel_report(false, 500, 1, false)[4], 255);
     }
 }

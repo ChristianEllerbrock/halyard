@@ -90,6 +90,11 @@ pub struct Snapshot {
     pub alternate_scroll: bool,
     /// Cursor keys must be sent in application mode (`ESC O A` instead of `ESC [ A`).
     pub app_cursor: bool,
+    /// The program asked for mouse reports (clicks, drags or motion), so the wheel goes to it
+    /// as mouse buttons 4/5 (Claude Code's full-screen interface scrolls this way).
+    pub mouse_report: bool,
+    /// Mouse reports use the SGR encoding (`ESC [ < b ; x ; y M`).
+    pub sgr_mouse: bool,
 }
 
 /// How to move the view through the scrollback history.
@@ -345,6 +350,8 @@ impl TerminalSession {
             alt_screen: mode.contains(alacritty_terminal::term::TermMode::ALT_SCREEN),
             alternate_scroll: mode.contains(alacritty_terminal::term::TermMode::ALTERNATE_SCROLL),
             app_cursor: mode.contains(alacritty_terminal::term::TermMode::APP_CURSOR),
+            mouse_report: mode.intersects(alacritty_terminal::term::TermMode::MOUSE_MODE),
+            sgr_mouse: mode.contains(alacritty_terminal::term::TermMode::SGR_MOUSE),
         }
     }
 

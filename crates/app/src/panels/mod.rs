@@ -14,6 +14,7 @@ mod settings;
 mod terminal;
 mod thread;
 pub(crate) mod tool_view;
+mod tools;
 
 pub use board::BoardPanel;
 pub use code::CodePanel;
@@ -27,3 +28,4 @@ pub use settings::SettingsPanel;
 pub use terminal::TerminalPanel;
 pub use terminal::init as init_terminal;
 pub use thread::ThreadPanel;
+pub use tools::ToolsPanel;

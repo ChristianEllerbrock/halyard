@@ -3,6 +3,8 @@
 use crate::state::{AppModel, CenterView, OpenTarget};
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dock::Panel;
 use gpui_kit::gpui::prelude::FluentBuilder as _;
@@ -168,6 +170,20 @@ impl Render for ProjectSettingsPanel {
                              orchestrator has the agent resolve it. Turning this on also \
                              approves merges that are waiting for you.",
                         ))
+                        .child(
+                            div().child(
+                                Button::new("orchestrator-tools")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("See the orchestrator's tools")
+                                    .on_click(|_, _, cx| {
+                                        crate::settings_window::open_at(
+                                            crate::settings_window::Section::Tools,
+                                            cx,
+                                        )
+                                    }),
+                            ),
+                        )
                         .when_some(error, |d, e| {
                             d.child(div().text_sm().text_color(theme.danger).child(e))
                         }),

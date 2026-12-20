@@ -3,59 +3,76 @@
 //! settings live with the project (see `panels/project_settings.rs`), not here.
 
 use crate::format::selection_bg;
-use crate::panels::SettingsPanel;
+use crate::panels::{SettingsPanel, ToolsPanel};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::TitleBar;
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FontWeight, Global,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, WindowBounds, WindowOptions, div, px,
-    size,
+    App, AppContext as _, Bounds, Context, Entity, FontWeight, Global, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, WindowBounds, WindowHandle, WindowOptions, div, px, size,
 };
 
 /// A page of the global settings, listed on the window's left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     Agents,
+    Tools,
 }
 
 impl Section {
-    const ALL: [Section; 1] = [Section::Agents];
+    const ALL: [Section; 2] = [Section::Agents, Section::Tools];
 
     fn label(self) -> &'static str {
         match self {
             Section::Agents => "AIs",
+            Section::Tools => "Tools",
         }
     }
 }
 
 #[derive(Default)]
-struct OpenSettings(Option<AnyWindowHandle>);
+struct OpenSettings(Option<WindowHandle<SettingsWindow>>);
 
 impl Global for OpenSettings {}
 
 /// Show the settings window: bring it to the front if open, otherwise open it.
 pub fn open(cx: &mut App) {
+    open_with(None, cx);
+}
+
+/// Like `open`, but also shows `section` (in a window that is already open too).
+pub fn open_at(section: Section, cx: &mut App) {
+    open_with(Some(section), cx);
+}
+
+fn open_with(section: Option<Section>, cx: &mut App) {
     if let Some(handle) = cx.try_global::<OpenSettings>().and_then(|g| g.0)
         && handle
-            .update(cx, |_, window, _| window.activate_window())
+            .update(cx, |this, window, cx| {
+                if let Some(section) = section {
+                    this.section = section;
+                    cx.notify();
+                }
+                window.activate_window();
+            })
             .is_ok()
     {
         return;
     }
+    let section = section.unwrap_or(Section::Agents);
     let bounds = Bounds::centered(None, size(px(860.), px(640.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitleBar::title_bar_options()),
         ..Default::default()
     };
-    let opening = gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| SettingsWindow::new(window, cx))
+    let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+        cx.new(|cx| SettingsWindow::new(section, window, cx))
     });
     cx.spawn(async move |cx| {
         if let Ok((handle, _)) = opening.await {
-            cx.update(|cx| cx.set_global(OpenSettings(Some(handle))));
+            cx.update(|cx| cx.set_global(OpenSettings(handle.downcast::<SettingsWindow>())));
         }
     })
     .detach();
@@ -64,14 +81,16 @@ pub fn open(cx: &mut App) {
 pub struct SettingsWindow {
     section: Section,
     agents: Entity<SettingsPanel>,
+    tools: Entity<ToolsPanel>,
 }
 
 impl SettingsWindow {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(section: Section, window: &mut Window, cx: &mut Context<Self>) -> Self {
         window.set_window_title("Settings");
         Self {
-            section: Section::Agents,
+            section,
             agents: cx.new(|cx| SettingsPanel::new(window, cx)),
+            tools: cx.new(|_| ToolsPanel::new()),
         }
     }
 
@@ -130,7 +149,8 @@ impl Render for SettingsWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let content = match self.section {
-            Section::Agents => self.agents.clone(),
+            Section::Agents => self.agents.clone().into_any_element(),
+            Section::Tools => self.tools.clone().into_any_element(),
         };
         div()
             .size_full()

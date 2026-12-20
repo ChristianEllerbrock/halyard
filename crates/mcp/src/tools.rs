@@ -237,7 +237,7 @@ pub struct DiffParams {
     pub max_chars: Option<usize>,
 }
 
-#[tool_router]
+#[tool_router(vis = "pub(crate)")]
 impl OrchestratorTools {
     #[tool(
         description = "List the worker agents you can assign tasks to, with their strengths \

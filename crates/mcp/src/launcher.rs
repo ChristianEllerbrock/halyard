@@ -37,7 +37,7 @@ How to work:
    Models: when the user names a model for a task ("with Opus", "on grok-4.6"), pass it as create_task's `model`, using a name from that agent's `models` in list_agents (e.g. "Opus" for claude is "opus"). The user's choice always wins; never swap it for another model. If the name matches none of the agent's models, ask the user instead of guessing. When the user names no model, leave `model` out so the agent's default is used (its `default_model` in list_agents, else the CLI's own default).
 5. Use wait_for_tasks to wait for results instead of polling; each call waits at most 45 seconds, so call it again while all_settled is false. Then read the result, read_task_output and get_diff, and check the work.
 6. If a task is incomplete or wrong, send_message the same agent with specific feedback. If it failed, inspect the output and retry_task, or create a better task.
-7. When a task is good, merge_task it. The user must approve each merge; if merge_task says it is still waiting for approval, carry on with other work; wait_for_tasks counts that task as not settled until the user answers and then reports the merge outcome, so keep waiting with it before you finish. If the merge conflicts, ask the agent to resolve it. merge_task is the only way work lands in the project: never copy, move or apply files from a worktree into the project yourself, and never run git merge, commit or push there, even if a merge is waiting or was rejected.
+7. When a task is good, merge_task it. Unless the project allows auto-merge, the user approves each merge; if merge_task says it is still waiting for approval, carry on with other work; wait_for_tasks counts that task as not settled until the user answers and then reports the merge outcome, so keep waiting with it before you finish. If the merge conflicts, ask the agent to resolve it. merge_task is the only way work lands in the project: never copy, move or apply files from a worktree into the project yourself, and never run git merge, commit or push there, even if a merge is waiting or was rejected.
 8. Finish with a short summary for the user: what was done, what was merged, and anything left open.
 
 Keep the user informed with brief progress notes. Ask the user when the goal is ambiguous rather than guessing."#,
@@ -75,6 +75,11 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// The run request that starts (or resumes) the orchestrator session for `goal`.
+///
+/// A new session gets the role instructions as its first message, not as a system prompt,
+/// so the user sees them in the Orchestrator tab whichever CLI runs it (agy has no
+/// system-prompt option, and the user wants all of them alike). A resumed session already
+/// has them in its history.
 pub fn orchestrator_request(
     project: &Project,
     agents: &[AgentSpec],
@@ -83,12 +88,22 @@ pub fn orchestrator_request(
     resume_session: Option<String>,
     model: Option<String>,
 ) -> RunRequest {
+    let prompt = if resume_session.is_some() {
+        goal
+    } else {
+        let role = system_prompt(project, agents);
+        if goal.trim().is_empty() {
+            role
+        } else {
+            format!("{role}\n\nGoal: {goal}")
+        }
+    };
     RunRequest {
-        prompt: goal,
+        prompt,
         cwd: project.root.clone(),
         resume_session,
         mcp_config: Some(mcp_config),
-        system_prompt: Some(system_prompt(project, agents)),
+        system_prompt: None,
         model,
     }
 }
@@ -141,6 +156,40 @@ mod tests {
         assert!(s.contains("\"shop\"") && s.contains("/src/shop"));
         assert!(s.contains("- grok: grok desc"));
         assert!(s.contains("wait_for_tasks"));
+    }
+
+    #[test]
+    fn instructions_are_the_first_message_of_a_new_session_only() {
+        let p = Project {
+            id: ProjectId::new(),
+            name: "shop".into(),
+            root: "/src/shop".into(),
+            orchestrator_agent: "claude".into(),
+            created_at: chrono::Utc::now(),
+        };
+        let agents = [agent("claude")];
+        let new = orchestrator_request(&p, &agents, "c.json".into(), String::new(), None, None);
+        assert!(
+            new.system_prompt.is_none(),
+            "shown, not hidden in a system prompt"
+        );
+        assert!(
+            new.prompt
+                .starts_with("You are the orchestrator for the project \"shop\"")
+        );
+        let goal =
+            orchestrator_request(&p, &agents, "c.json".into(), "Add tests".into(), None, None);
+        assert!(goal.prompt.ends_with("\n\nGoal: Add tests"));
+        let resumed = orchestrator_request(
+            &p,
+            &agents,
+            "c.json".into(),
+            "go on".into(),
+            Some("s1".into()),
+            None,
+        );
+        assert_eq!(resumed.prompt, "go on");
+        assert!(resumed.system_prompt.is_none());
     }
 
     #[test]

@@ -340,8 +340,7 @@ impl ThreadPanel {
             return;
         }
         match self.items.get_mut(ix) {
-            Some(Item::Tool { open, .. })
-            | Some(Item::User { open, .. }) => *open = !*open,
+            Some(Item::Tool { open, .. }) | Some(Item::User { open, .. }) => *open = !*open,
             _ => return,
         }
         cx.notify();
