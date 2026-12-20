@@ -58,6 +58,21 @@ impl RowKind {
 /// Rows drawn at most in one file list ("View all files" of a large repository).
 const MAX_ROWS: usize = 2000;
 
+/// Settings keys of the file-list options, kept across restarts ("1" on, "0" off).
+const TREE_KEY: &str = "inspector.tree";
+const SORT_DESC_KEY: &str = "inspector.sort_desc";
+const VIEW_ALL_KEY: &str = "inspector.view_all";
+
+fn flag(model: &AppModel, key: &str) -> bool {
+    model.setting(key).as_deref() == Some("1")
+}
+
+fn save_flag(model: &AppModel, key: &str, on: bool) {
+    if let Err(e) = model.set_setting(key, Some(if on { "1" } else { "0" })) {
+        eprintln!("halyard: could not save {key}: {e:#}");
+    }
+}
+
 pub struct CommitDetailsView {
     model: Entity<AppModel>,
     shown: Option<CommitSelection>,
@@ -119,18 +134,23 @@ impl CommitDetailsView {
                 }
             }
         });
+        let (tree, sort_desc, view_all) = {
+            let m = model.read(cx);
+            (flag(m, TREE_KEY), flag(m, SORT_DESC_KEY), flag(m, VIEW_ALL_KEY))
+        };
         let mut this = Self {
             model,
             shown: None,
             data: None,
             generation: 0,
-            mode: ListMode::Path,
-            sort_desc: false,
-            view_all: false,
+            mode: if tree { ListMode::Tree } else { ListMode::Path },
+            sort_desc,
+            view_all,
             all_files: None,
             _all_load: None,
             filter: None,
-            open_default: true,
+            // All files start folded; only the changes start open.
+            open_default: !view_all,
             toggled: HashSet::new(),
             busy: false,
             op_error: None,
@@ -377,6 +397,7 @@ impl CommitDetailsView {
                     })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.sort_desc = !desc;
+                        save_flag(this.model.read(cx), SORT_DESC_KEY, !desc);
                         cx.notify();
                     })),
             )
@@ -393,6 +414,7 @@ impl CommitDetailsView {
                 let b = if tree { b.primary() } else { b.outline() };
                 b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.mode = if tree { ListMode::Path } else { ListMode::Tree };
+                    save_flag(this.model.read(cx), TREE_KEY, !tree);
                     cx.notify();
                 }))
             })
@@ -404,6 +426,7 @@ impl CommitDetailsView {
                     .label("View all files")
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.view_all = *checked;
+                        save_flag(this.model.read(cx), VIEW_ALL_KEY, *checked);
                         // All files start folded; only the changes start open.
                         this.open_default = !*checked;
                         this.toggled.clear();

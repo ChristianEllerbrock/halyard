@@ -78,7 +78,7 @@ Clicking a commit (or WIP) in the Graph shows it in the Inspector (`panels/commi
 
 - Message, author, parent links, the Halyard task that made it.
 - Change summary with icons: ✎ N modified, + N added, − N deleted, → N renamed; the line totals; a button that opens all changes in one diff.
-- Toolbar: sort A→Z / Z→A, **Tree** toggle (folders instead of paths), **View all files** (commits only: every file of the commit, unchanged ones muted; folders start folded). Clicking an unchanged file opens it as it was in that commit (tab "name @ c73e6ec", read-only); its header's "Open current version" opens the file on disk.
+- Toolbar: sort A→Z / Z→A, **Tree** toggle (folders instead of paths), **View all files** (commits only: every file of the commit, unchanged ones muted; folders start folded). The three options are kept across restarts. Clicking an unchanged file opens it as it was in that commit (tab "name @ c73e6ec", read-only); its header's "Open current version" opens the file on disk.
 - **Filter files** narrows by path (any case); in the tree every folder opens while filtering.
 - Tree: folders first, each with its change counts (✎ 9 + 1); click a folder to fold it; Expand all / Collapse all. Lists stop at 2000 rows.
 
