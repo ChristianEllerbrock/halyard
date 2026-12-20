@@ -14,7 +14,9 @@ use gpui_kit::gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global
 use orch_agents::adapter_for;
 use orch_agents::mcp_link::{self, McpLink};
 use orch_core::bus::{BusEvent, EventBus};
-use orch_core::model::{AgentEvent, AgentSpec, Project, ProjectId, Task, TaskId, TaskState};
+use orch_core::model::{
+    AgentEvent, AgentSpec, Difficulty, Project, ProjectId, Task, TaskId, TaskState,
+};
 use orch_core::store::Store;
 use orch_mcp::launcher::{orchestrator_request, orchestrator_spec, write_claude_mcp_config};
 use orch_mcp::{McpServer, MergeApprover};
@@ -785,6 +787,53 @@ impl AppModel {
 
     pub fn set_default_model(&mut self, agent: &str, model: Option<&str>) -> Result<()> {
         self.rt.set_default_model(agent, model)
+    }
+
+    /// The model an AI runs hard or easy tasks on; `None`: its default model.
+    pub fn difficulty_model(&self, agent: &str, d: Difficulty) -> Option<String> {
+        self.rt.difficulty_model(agent, d)
+    }
+
+    pub fn set_difficulty_model(
+        &mut self,
+        agent: &str,
+        d: Difficulty,
+        model: Option<&str>,
+    ) -> Result<()> {
+        self.rt.set_difficulty_model(agent, d, model)
+    }
+
+    /// The AIs that may take the project's tasks (all unless the user narrowed it).
+    pub fn workers(&self, project: ProjectId) -> Vec<String> {
+        self.rt.workers(project)
+    }
+
+    pub fn set_worker(
+        &mut self,
+        project: ProjectId,
+        agent: &str,
+        allowed: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.rt.set_worker(project, agent, allowed)?;
+        cx.notify();
+        Ok(())
+    }
+
+    /// The AI the project's tasks go to unless the user names another.
+    pub fn preferred_worker(&self, project: ProjectId) -> Option<String> {
+        self.rt.preferred_worker(project)
+    }
+
+    pub fn set_preferred_worker(
+        &mut self,
+        project: ProjectId,
+        agent: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.rt.set_preferred_worker(project, agent)?;
+        cx.notify();
+        Ok(())
     }
 
     pub fn agent_link_async(

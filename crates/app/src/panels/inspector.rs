@@ -288,6 +288,11 @@ impl InspectorPanel {
                     .unwrap_or_else(|| "default".into()),
                 muted,
             ))
+            .child(field(
+                "Difficulty",
+                task.difficulty.map_or("not set", |d| d.as_str()),
+                muted,
+            ))
             .child(field("Mode", mode, muted));
         if let Some(b) = &task.branch {
             details = details.child(field(

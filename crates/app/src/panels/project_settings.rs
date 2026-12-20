@@ -1,12 +1,14 @@
-//! Center tab: one project's settings (auto-merge for now).
+//! Center tab: one project's settings: which AIs take its tasks, auto-merge.
 
 use crate::state::{AppModel, CenterView, OpenTarget};
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dock::Panel;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
@@ -105,7 +107,74 @@ impl Render for ProjectSettingsPanel {
         };
         let (name, path) = (p.name.clone(), p.root.display().to_string());
         let auto = m.auto_merge(project);
+        let agents: Vec<String> = m.agents().into_iter().map(|a| a.name).collect();
+        let workers = m.workers(project);
+        let preferred = m.preferred_worker(project);
         let error = self.error.clone();
+
+        let mut checks = div().flex().flex_row().flex_wrap().gap_4();
+        for (ix, name) in agents.iter().enumerate() {
+            let allowed = workers.contains(name);
+            let n = name.clone();
+            checks = checks.child(
+                Checkbox::new(("worker", ix))
+                    .checked(allowed)
+                    .label(name.clone())
+                    // The last allowed AI stays allowed.
+                    .disabled(allowed && workers.len() == 1)
+                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                        let on = *checked;
+                        let res = this
+                            .model
+                            .update(cx, |m, cx| m.set_worker(project, &n, on, cx));
+                        this.error = res.err().map(|e| e.to_string());
+                        cx.notify();
+                    })),
+            );
+        }
+        let this = cx.entity().downgrade();
+        let menu_workers = workers.clone();
+        let menu_preferred = preferred.clone();
+        let preferred_menu = Button::new("preferred-worker")
+            .small()
+            .outline()
+            .label(
+                preferred
+                    .clone()
+                    .unwrap_or_else(|| "None: the orchestrator chooses".into()),
+            )
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu, _, _| {
+                let options = std::iter::once(None).chain(menu_workers.iter().cloned().map(Some));
+                for option in options {
+                    let this = this.clone();
+                    let text = option
+                        .clone()
+                        .unwrap_or_else(|| "None: the orchestrator chooses".into());
+                    menu = menu.item(
+                        PopupMenuItem::new(text)
+                            .checked(option == menu_preferred)
+                            .on_click(move |_, _, cx| {
+                                let option = option.clone();
+                                let _ = this.update(cx, |this, cx| {
+                                    let res = this.model.update(cx, |m, cx| {
+                                        m.set_preferred_worker(project, option.as_deref(), cx)
+                                    });
+                                    this.error = res.err().map(|e| e.to_string());
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
+        let section = |title: &'static str| {
+            div()
+                .pt_2()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(title)
+        };
 
         root.child(
             div()
@@ -140,12 +209,31 @@ impl Render for ProjectSettingsPanel {
                                 .child(path),
                         ),
                 )
+                .child(section("WORKERS"))
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("MERGING"),
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(div().text_sm().child("AIs that may take tasks"))
+                        .child(checks)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(div().text_sm().child("Preferred AI"))
+                                .child(preferred_menu),
+                        )
+                        .child(div().text_sm().text_color(theme.muted_foreground).child(
+                            "The orchestrator gives every task to the preferred AI unless you \
+                             name another one in the chat, and never to an AI that is not \
+                             ticked. It marks each task hard or easy; the AI's models for hard \
+                             and easy tasks are set in Settings \u{2192} AIs.",
+                        )),
                 )
+                .child(section("MERGING"))
                 .child(
                     div()
                         .flex()

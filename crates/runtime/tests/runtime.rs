@@ -109,6 +109,7 @@ fn new_task(agent: &str, desc: &str, deps: Vec<TaskId>) -> NewTask {
         mode: None,
         depends_on: deps,
         model: None,
+        difficulty: None,
     }
 }
 
@@ -500,6 +501,83 @@ fn auto_merge_is_per_project_off_by_default_and_goes_with_the_project() {
     assert!(
         !rt.auto_merge(p.id),
         "the setting is removed with the project"
+    );
+}
+
+#[test]
+fn workers_are_per_project_and_bound_create_task() {
+    let (rt, p) = setup(vec![fake_agent("a", "", true), fake_agent("b", "", true)]);
+    assert_eq!(rt.workers(p.id), ["a", "b"], "all AIs until narrowed");
+    assert_eq!(rt.preferred_worker(p.id), None);
+    rt.set_worker(p.id, "b", false).unwrap();
+    assert_eq!(rt.workers(p.id), ["a"]);
+    let err = rt
+        .create_task(p.id, new_task("b", "x", vec![]))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Allowed: a"), "{err}");
+    assert!(rt.create_task(p.id, new_task("a", "x", vec![])).is_ok());
+    assert!(
+        rt.set_worker(p.id, "a", false).is_err(),
+        "the last AI stays allowed"
+    );
+    assert!(rt.set_preferred_worker(p.id, Some("b")).is_err());
+    rt.set_worker(p.id, "b", true).unwrap();
+    assert_eq!(rt.workers(p.id), ["a", "b"]);
+    assert_eq!(rt.setting(&format!("project.{}.workers", p.id)), None);
+    rt.set_preferred_worker(p.id, Some("b")).unwrap();
+    assert_eq!(rt.preferred_worker(p.id).as_deref(), Some("b"));
+    // Disallowing the preferred AI clears the preference.
+    rt.set_worker(p.id, "b", false).unwrap();
+    assert_eq!(rt.preferred_worker(p.id), None);
+}
+
+#[test]
+fn difficulty_picks_the_model_unless_one_is_named() {
+    let (rt, p) = setup(vec![fake_agent("a", "", true)]);
+    let task = |d: Option<Difficulty>, m: Option<&str>| {
+        rt.create_task(
+            p.id,
+            NewTask {
+                difficulty: d,
+                model: m.map(str::to_string),
+                ..new_task("a", "x", vec![])
+            },
+        )
+        .unwrap()
+    };
+    assert!(
+        rt.set_difficulty_model("a", Difficulty::Hard, Some("gpt-6"))
+            .is_err()
+    );
+    rt.set_difficulty_model("a", Difficulty::Hard, Some("opus"))
+        .unwrap();
+    rt.set_difficulty_model("a", Difficulty::Easy, Some("haiku"))
+        .unwrap();
+    rt.set_default_model("a", Some("sonnet")).unwrap();
+    let hard = task(Some(Difficulty::Hard), None);
+    assert_eq!(hard.model.as_deref(), Some("opus"));
+    assert_eq!(
+        rt.task(hard.id).unwrap().difficulty,
+        Some(Difficulty::Hard),
+        "stored"
+    );
+    assert_eq!(
+        task(Some(Difficulty::Easy), None).model.as_deref(),
+        Some("haiku")
+    );
+    assert_eq!(task(None, None).model.as_deref(), Some("sonnet"));
+    assert_eq!(
+        task(Some(Difficulty::Easy), Some("opus")).model.as_deref(),
+        Some("opus"),
+        "a named model wins"
+    );
+    rt.set_difficulty_model("a", Difficulty::Easy, None)
+        .unwrap();
+    assert_eq!(
+        task(Some(Difficulty::Easy), None).model.as_deref(),
+        Some("sonnet"),
+        "falls back to the default model"
     );
 }
 

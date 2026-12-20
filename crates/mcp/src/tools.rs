@@ -3,7 +3,7 @@
 //! Every tool returns `Result<String, String>`: Ok is JSON or text for the model, Err becomes an
 //! MCP tool error (is_error = true) with a message the model can act on.
 
-use orch_core::model::{AgentEventKind, AgentMode, ProjectId, Task, TaskId, TaskState};
+use orch_core::model::{AgentEventKind, AgentMode, Difficulty, ProjectId, Task, TaskId, TaskState};
 use orch_runtime::{NewTask, Runtime};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
@@ -149,6 +149,8 @@ pub(crate) struct TaskView {
     tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    difficulty: Option<Difficulty>,
 }
 
 impl From<&Task> for TaskView {
@@ -159,6 +161,7 @@ impl From<&Task> for TaskView {
             title: t.title.clone(),
             agent: t.agent.clone(),
             model: t.model.clone(),
+            difficulty: t.difficulty,
             state: serde_json::to_value(t.state)
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_string))
@@ -183,7 +186,8 @@ pub struct CreateTaskParams {
     /// Complete, self-contained instructions for the worker agent. It cannot see this
     /// conversation; include goals, constraints, relevant files and the definition of done.
     pub description: String,
-    /// Agent name from list_agents.
+    /// Agent name from list_agents: one with `allowed: true`. Use the `preferred` agent unless
+    /// the user named another.
     pub agent: String,
     /// Ids of tasks that must reach review/done before this one starts.
     #[serde(default)]
@@ -192,9 +196,14 @@ pub struct CreateTaskParams {
     #[serde(default)]
     pub start: Option<bool>,
     /// Model to run the task on, one of the agent's `models` from list_agents. Only when the
-    /// user asked for a model; leave out to use the agent's default.
+    /// user asked for a model; leave out to use the model the user set for the task's
+    /// difficulty.
     #[serde(default)]
     pub model: Option<String>,
+    /// "hard" (design, tricky bugs, changes across many files, unclear specs) or "easy"
+    /// (mechanical, well specified, small). Always give it: it picks the model.
+    #[serde(default)]
+    pub difficulty: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -244,8 +253,9 @@ pub struct DiffParams {
 #[tool_router(vis = "pub(crate)")]
 impl OrchestratorTools {
     #[tool(
-        description = "List the worker agents you can assign tasks to, with their strengths \
-        and the models each accepts (for create_task's `model`)."
+        description = "List the worker agents with their strengths, the models each accepts \
+        (for create_task's `model`), which ones the user allows for this project's tasks and \
+        which one is preferred."
     )]
     async fn list_agents(&self) -> Result<String, String> {
         #[derive(Serialize)]
@@ -259,12 +269,28 @@ impl OrchestratorTools {
             /// The model used when create_task names none (the user's setting).
             #[serde(skip_serializing_if = "Option::is_none")]
             default_model: Option<String>,
+            /// The models the user set for hard and easy tasks.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            hard_model: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            easy_model: Option<String>,
+            /// Whether the user lets this agent take tasks in this project.
+            allowed: bool,
+            /// The agent to use unless the user names another.
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            preferred: bool,
         }
-        let rt = self.rt.clone();
+        let (rt, project) = (self.rt.clone(), self.project);
         let agents = tokio::task::spawn_blocking(move || {
+            let workers = rt.workers(project);
+            let preferred = rt.preferred_worker(project);
             rt.agents()
                 .into_iter()
                 .map(|a| AgentView {
+                    allowed: workers.contains(&a.name),
+                    preferred: preferred.as_deref() == Some(a.name.as_str()),
+                    hard_model: rt.difficulty_model(&a.name, Difficulty::Hard),
+                    easy_model: rt.difficulty_model(&a.name, Difficulty::Easy),
                     kind: serde_json::to_value(a.kind)
                         .ok()
                         .and_then(|v| v.as_str().map(str::to_string))
@@ -298,6 +324,13 @@ impl OrchestratorTools {
         &self,
         Parameters(p): Parameters<CreateTaskParams>,
     ) -> Result<String, String> {
+        let difficulty =
+            match p.difficulty.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(d) => Some(Difficulty::parse(d).ok_or_else(|| {
+                    format!("difficulty must be \"hard\" or \"easy\", not \"{d}\"")
+                })?),
+            };
         let mut deps = Vec::new();
         for d in &p.depends_on {
             deps.push(self.own_task(d)?.id);
@@ -319,6 +352,7 @@ impl OrchestratorTools {
                     mode: None,
                     depends_on: deps,
                     model: p.model,
+                    difficulty,
                 },
             )
             .map_err(err)?;

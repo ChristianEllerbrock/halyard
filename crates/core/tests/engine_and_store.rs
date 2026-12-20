@@ -22,6 +22,7 @@ fn task(p: &Project) -> Task {
         id: TaskId::new(),
         project_id: p.id,
         number: 0,
+        difficulty: None,
         title: "t".into(),
         description: "do it".into(),
         agent: "grok".into(),

@@ -7,7 +7,8 @@ use orch_agents::models::{Models, list_models};
 use orch_agents::{AgentAdapter, RunRequest, adapter_for};
 use orch_core::bus::{BusEvent, EventBus};
 use orch_core::model::{
-    AgentEvent, AgentEventKind, AgentMode, AgentSpec, Project, ProjectId, Task, TaskId, TaskState,
+    AgentEvent, AgentEventKind, AgentMode, AgentSpec, Difficulty, Project, ProjectId, Task, TaskId,
+    TaskState,
 };
 use orch_core::store::Store;
 use orch_core::task_engine::{self, TaskAction};
@@ -35,8 +36,11 @@ pub struct NewTask {
     /// Defaults to the agent's configured mode.
     pub mode: Option<AgentMode>,
     pub depends_on: Vec<TaskId>,
-    /// The model to run on; must be one the agent's CLI accepts. `None`: the CLI's default.
+    /// The model to run on; must be one the agent's CLI accepts. `None`: the AI's model for
+    /// the task's difficulty, else its default model, else the CLI's default.
     pub model: Option<String>,
+    /// How demanding the task is; picks the AI's model for it when `model` is `None`.
+    pub difficulty: Option<Difficulty>,
 }
 
 struct Running {
@@ -57,6 +61,21 @@ pub struct Runtime {
 /// Settings key of an AI's default model.
 fn default_model_key(agent: &str) -> String {
     format!("agent.{agent}.default_model")
+}
+
+/// Settings key of an AI's model for tasks of one difficulty.
+fn difficulty_model_key(agent: &str, d: Difficulty) -> String {
+    format!("agent.{agent}.model.{}", d.as_str())
+}
+
+/// Settings key of the AIs that may take a project's tasks (comma separated; unset: all).
+fn workers_key(project: ProjectId) -> String {
+    format!("project.{project}.workers")
+}
+
+/// Settings key of the AI a project's tasks go to unless the user names another.
+fn preferred_worker_key(project: ProjectId) -> String {
+    format!("project.{project}.preferred_worker")
 }
 
 /// Settings key of a project's "Allow auto-merge when no conflicts".
@@ -124,6 +143,78 @@ impl Runtime {
         Ok(())
     }
 
+    /// The AI's model for tasks of difficulty `d`, if the user set one.
+    pub fn difficulty_model(&self, agent: &str, d: Difficulty) -> Option<String> {
+        self.setting(&difficulty_model_key(agent, d))
+    }
+
+    /// Set (or with `None` clear) the AI's model for tasks of difficulty `d`.
+    pub fn set_difficulty_model(
+        &self,
+        agent: &str,
+        d: Difficulty,
+        model: Option<&str>,
+    ) -> Result<()> {
+        let model = model.map(str::trim).filter(|m| !m.is_empty());
+        if let Some(m) = model {
+            let models = self.models(agent)?;
+            if !models.accepts(m) {
+                bail!(
+                    "{agent} has no model \"{m}\". It accepts: {}",
+                    models.describe()
+                );
+            }
+        }
+        self.set_setting(&difficulty_model_key(agent, d), model)
+    }
+
+    /// The AIs that may take this project's tasks, in the agent list's order. All of them
+    /// unless the user narrowed it (names no longer configured are ignored).
+    pub fn workers(&self, project: ProjectId) -> Vec<String> {
+        let all = self.agents().into_iter().map(|a| a.name);
+        match self.setting(&workers_key(project)) {
+            None => all.collect(),
+            Some(list) => {
+                let set: Vec<&str> = list.split(',').map(str::trim).collect();
+                all.filter(|a| set.contains(&a.as_str())).collect()
+            }
+        }
+    }
+
+    /// Allow or disallow an AI for this project's tasks. The last allowed AI cannot be removed.
+    pub fn set_worker(&self, project: ProjectId, agent: &str, allowed: bool) -> Result<()> {
+        let mut list = self.workers(project);
+        list.retain(|a| a != agent);
+        if allowed {
+            list.push(agent.to_string());
+        } else if list.is_empty() {
+            bail!("at least one AI must be allowed to take tasks");
+        }
+        let all: Vec<String> = self.agents().into_iter().map(|a| a.name).collect();
+        let value = (!all.iter().all(|a| list.contains(a))).then(|| list.join(","));
+        self.set_setting(&workers_key(project), value.as_deref())?;
+        if !allowed && self.preferred_worker(project).as_deref() == Some(agent) {
+            self.set_preferred_worker(project, None)?;
+        }
+        Ok(())
+    }
+
+    /// The AI this project's tasks go to unless the user names another; it is always one of
+    /// [`Runtime::workers`].
+    pub fn preferred_worker(&self, project: ProjectId) -> Option<String> {
+        let p = self.setting(&preferred_worker_key(project))?;
+        self.workers(project).contains(&p).then_some(p)
+    }
+
+    pub fn set_preferred_worker(&self, project: ProjectId, agent: Option<&str>) -> Result<()> {
+        if let Some(a) = agent
+            && !self.workers(project).iter().any(|w| w == a)
+        {
+            bail!("{a} is not allowed to take this project's tasks");
+        }
+        self.set_setting(&preferred_worker_key(project), agent)
+    }
+
     /// Whether the orchestrator may merge this project's reviewed tasks without asking the
     /// user. A merge that conflicts is still not made (see `Repo::merge`).
     pub fn auto_merge(&self, project: ProjectId) -> bool {
@@ -186,6 +277,14 @@ impl Runtime {
     pub fn create_task(&self, project_id: ProjectId, new: NewTask) -> Result<Task> {
         self.project(project_id)?;
         let agent = self.agent(&new.agent)?;
+        let workers = self.workers(project_id);
+        if !workers.contains(&agent.name) {
+            bail!(
+                "{} may not take this project's tasks (the user's setting). Allowed: {}",
+                agent.name,
+                workers.join(", ")
+            );
+        }
         for dep in &new.depends_on {
             let d = self
                 .task(*dep)
@@ -198,10 +297,16 @@ impl Runtime {
             .model
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
-        // No model named: the AI's default model from Settings, if one is set.
+        // No model named: the AI's model for the task's difficulty, else its default model
+        // (both from Settings, checked when set).
         let (model, chosen) = match model {
             Some(m) => (Some(m), true),
-            None => (self.default_model(&agent.name), false),
+            None => (
+                new.difficulty
+                    .and_then(|d| self.difficulty_model(&agent.name, d))
+                    .or_else(|| self.default_model(&agent.name)),
+                false,
+            ),
         };
         if let Some(m) = &model
             && chosen
@@ -235,6 +340,7 @@ impl Runtime {
             tokens: None,
             merged_commit: None,
             model,
+            difficulty: new.difficulty,
             created_at: now,
             updated_at: now,
         };
@@ -795,7 +901,13 @@ impl Runtime {
             }
         }
         self.store.delete_project(project)?;
-        let _ = self.set_auto_merge(project, false);
+        for key in [
+            auto_merge_key(project),
+            workers_key(project),
+            preferred_worker_key(project),
+        ] {
+            let _ = self.set_setting(&key, None);
+        }
         self.bus.publish(BusEvent::ProjectRemoved(project));
         Ok(problems)
     }

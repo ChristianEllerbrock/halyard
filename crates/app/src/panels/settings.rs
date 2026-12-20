@@ -17,7 +17,7 @@ use gpui_kit::gpui::{
 };
 use orch_agents::mcp_link::McpLink;
 use orch_agents::models::Models;
-use orch_core::model::{AgentKind, AgentMode, AgentSpec};
+use orch_core::model::{AgentKind, AgentMode, AgentSpec, Difficulty};
 use std::collections::HashMap;
 
 /// Which color a status line gets.
@@ -147,34 +147,89 @@ impl SettingsPanel {
         .detach();
     }
 
-    fn set_default_model(&mut self, agent: &str, model: Option<String>, cx: &mut Context<Self>) {
-        let res = self
-            .model
-            .update(cx, |m, _| m.set_default_model(agent, model.as_deref()));
+    fn set_model(
+        &mut self,
+        agent: &str,
+        slot: Option<Difficulty>,
+        model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let res = self.model.update(cx, |m, _| match slot {
+            None => m.set_default_model(agent, model.as_deref()),
+            Some(d) => m.set_difficulty_model(agent, d, model.as_deref()),
+        });
         self.cards.entry(agent.to_string()).or_default().model_error =
             res.err().map(|e| e.to_string());
         cx.notify();
     }
 
-    /// "Default model" with a menu of the models the CLI lists.
-    fn model_row(
+    /// The AI's model menus: its default model, and the models for hard and easy tasks.
+    fn model_rows(
         &self,
         ix: usize,
         agent: &AgentSpec,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Div {
+        let mut col = div().flex().flex_col().gap_1().pt_1();
+        for slot in [None, Some(Difficulty::Hard), Some(Difficulty::Easy)] {
+            col = col.child(self.model_row(ix, agent, slot, theme, cx));
+        }
+        if let Some(e) = self
+            .cards
+            .get(&agent.name)
+            .and_then(|c| c.model_error.clone())
+        {
+            col = col.child(div().text_sm().text_color(theme.red).child(e));
+        }
+        col
+    }
+
+    /// One model setting (`slot`: the default model, or the one for hard or easy tasks) with
+    /// a menu of the models the CLI lists.
+    fn model_row(
+        &self,
+        ix: usize,
+        agent: &AgentSpec,
+        slot: Option<Difficulty>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let muted = theme.muted_foreground;
         let card = self.cards.get(&agent.name);
-        let current = self.model.read(cx).default_model(&agent.name);
-        let label = current.clone().unwrap_or_else(|| "CLI default".into());
+        let m = self.model.read(cx);
+        let (current, title, unset, tip) = match slot {
+            None => (
+                m.default_model(&agent.name),
+                "Default model",
+                "CLI default",
+                "The model this AI runs on when nothing else picks one",
+            ),
+            Some(Difficulty::Hard) => (
+                m.difficulty_model(&agent.name, Difficulty::Hard),
+                "Hard tasks",
+                "Default model",
+                "For tasks the orchestrator marks hard: design, tricky bugs, wide changes",
+            ),
+            Some(Difficulty::Easy) => (
+                m.difficulty_model(&agent.name, Difficulty::Easy),
+                "Easy tasks",
+                "Default model",
+                "For tasks the orchestrator marks easy: mechanical, small, well specified",
+            ),
+        };
+        let slot_ix = match slot {
+            None => 0,
+            Some(Difficulty::Hard) => 1,
+            Some(Difficulty::Easy) => 2,
+        };
+        let label = current.clone().unwrap_or_else(|| unset.into());
         let mut row = div()
             .flex()
             .flex_row()
             .items_center()
             .gap_2()
-            .pt_1()
-            .child(div().text_sm().child("Default model"));
+            .child(div().w(px(110.)).text_sm().child(title));
         match card.and_then(|c| c.models.as_ref()) {
             None => {
                 row = row.child(
@@ -197,25 +252,25 @@ impl SettingsPanel {
                 let this = cx.entity().downgrade();
                 let name = agent.name.clone();
                 row = row.child(
-                    Button::new(("default-model", ix))
+                    Button::new(("model", ix * 3 + slot_ix))
                         .small()
                         .outline()
                         .label(label)
                         .dropdown_caret(true)
-                        .tooltip("The model this AI runs on when a task names none")
+                        .tooltip(tip)
                         .dropdown_menu(move |mut menu, _, _| {
                             let options =
                                 std::iter::once(None).chain(names.iter().cloned().map(Some));
                             for option in options {
                                 let (this, name) = (this.clone(), name.clone());
-                                let text = option.clone().unwrap_or_else(|| "CLI default".into());
+                                let text = option.clone().unwrap_or_else(|| unset.into());
                                 menu = menu.item(
                                     PopupMenuItem::new(text)
                                         .checked(option == current)
                                         .on_click(move |_, _, cx| {
                                             let option = option.clone();
                                             let _ = this.update(cx, |this, cx| {
-                                                this.set_default_model(&name, option, cx)
+                                                this.set_model(&name, slot, option, cx)
                                             });
                                         }),
                                 );
@@ -223,7 +278,9 @@ impl SettingsPanel {
                             menu
                         }),
                 );
-                if let Some(why) = &models.unknown {
+                if let Some(why) = &models.unknown
+                    && slot.is_none()
+                {
                     row = row.child(
                         div()
                             .text_xs()
@@ -232,9 +289,6 @@ impl SettingsPanel {
                     );
                 }
             }
-        }
-        if let Some(e) = card.and_then(|c| c.model_error.clone()) {
-            row = row.child(div().text_sm().text_color(theme.red).child(e));
         }
         row
     }
@@ -417,7 +471,7 @@ impl Render for SettingsPanel {
                         .child(agent.command.clone()),
                 )
                 .child(div().text_sm().text_color(status_color).child(status))
-                .child(self.model_row(ix, agent, &theme, cx));
+                .child(self.model_rows(ix, agent, &theme, cx));
 
             if let Some((text, ok)) = card.and_then(|c| c.result.clone()) {
                 el = el.child(

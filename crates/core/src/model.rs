@@ -75,6 +75,33 @@ pub enum AgentMode {
     Acp,
 }
 
+/// How demanding a task is, as the orchestrator judged it; picks the AI's model for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Difficulty {
+    /// Design, tricky bugs, changes across many files.
+    Hard,
+    /// Mechanical, well specified, small.
+    Easy,
+}
+
+impl Difficulty {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Difficulty::Hard => "hard",
+            Difficulty::Easy => "easy",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "hard" => Some(Difficulty::Hard),
+            "easy" => Some(Difficulty::Easy),
+            _ => None,
+        }
+    }
+}
+
 /// Which built-in adapter parses the CLI's output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -171,6 +198,9 @@ pub struct Task {
     /// The model the task runs on (`--model`); the CLI's default when `None`.
     #[serde(default)]
     pub model: Option<String>,
+    /// How demanding the orchestrator judged the task (chooses the model); `None`: not said.
+    #[serde(default)]
+    pub difficulty: Option<Difficulty>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

@@ -295,6 +295,9 @@ impl BoardPanel {
         let model = self.model.clone();
 
         let mut meta: Vec<String> = Vec::new();
+        if let Some(d) = task.difficulty {
+            meta.push(d.as_str().to_string());
+        }
         if let Some(m) = self.model.read(cx).task_model(task) {
             meta.push(m);
         }

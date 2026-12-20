@@ -1,7 +1,7 @@
 //! SQLite persistence. Synchronous (rusqlite) behind a mutex; calls are short.
 
 use crate::model::{
-    AgentEvent, AgentEventKind, AgentMode, Project, ProjectId, Task, TaskId, TaskState,
+    AgentEvent, AgentEventKind, AgentMode, Difficulty, Project, ProjectId, Task, TaskId, TaskState,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{OptionalExtension, Row, params};
@@ -76,11 +76,12 @@ CREATE TABLE events (
         WHERE t2.project_id = tasks.project_id
           AND (t2.created_at < tasks.created_at
                OR (t2.created_at = tasks.created_at AND t2.id <= tasks.id)));",
+    "ALTER TABLE tasks ADD COLUMN difficulty TEXT;",
 ];
 
 const TASK_COLUMNS: &str = "id, project_id, title, description, agent, mode, state, branch, \
     worktree, session_id, depends_on, result, error, cost_usd, created_at, updated_at, \
-    merged_commit, tokens, model, number";
+    merged_commit, tokens, model, number, difficulty";
 
 fn conv_err<E>(idx: usize, e: E) -> rusqlite::Error
 where
@@ -161,6 +162,9 @@ fn task_from_row(r: &Row<'_>) -> rusqlite::Result<Task> {
         tokens: r.get::<_, Option<i64>>(17)?.map(|n| n as u64),
         model: r.get(18)?,
         number: r.get::<_, i64>(19)? as u32,
+        difficulty: r
+            .get::<_, Option<String>>(20)?
+            .and_then(|d| Difficulty::parse(&d)),
     })
 }
 
@@ -304,7 +308,7 @@ impl Store {
         let sql = format!(
             "INSERT INTO tasks ({TASK_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, \
              ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, \
-             (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks WHERE project_id = ?2))"
+             (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks WHERE project_id = ?2), ?20)"
         );
         let mode = enum_to_string(&task.mode)?;
         let state = enum_to_string(&task.state)?;
@@ -332,6 +336,7 @@ impl Store {
                 task.merged_commit,
                 task.tokens.map(|n| n as i64),
                 task.model,
+                task.difficulty.map(Difficulty::as_str),
             ],
         )?;
         let number: i64 = conn.query_row(
@@ -351,7 +356,8 @@ impl Store {
             "UPDATE tasks SET project_id = ?2, title = ?3, description = ?4, agent = ?5,
                 mode = ?6, state = ?7, branch = ?8, worktree = ?9, session_id = ?10,
                 depends_on = ?11, result = ?12, error = ?13, cost_usd = ?14,
-                created_at = ?15, updated_at = ?16, merged_commit = ?17, tokens = ?18, model = ?19
+                created_at = ?15, updated_at = ?16, merged_commit = ?17, tokens = ?18, model = ?19,
+                difficulty = ?20
              WHERE id = ?1",
             params![
                 task.id.to_string(),
@@ -373,6 +379,7 @@ impl Store {
                 task.merged_commit,
                 task.tokens.map(|n| n as i64),
                 task.model,
+                task.difficulty.map(Difficulty::as_str),
             ],
         )?;
         if n == 0 {
