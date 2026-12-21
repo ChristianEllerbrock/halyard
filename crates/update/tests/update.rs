@@ -1,6 +1,6 @@
 //! Check, download and install against a small local web server.
 
-use orch_update::{Install, Package, Source, check, download};
+use orch_update::{Install, Package, Source, check, download, fetch_small};
 use sha2::{Digest as _, Sha256};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::TcpListener;
@@ -46,6 +46,19 @@ fn package(base: &str, bytes: &[u8]) -> Package {
 
 fn image(dir: &Path) -> Install {
     Install::AppImage(dir.join("Halyard.AppImage"))
+}
+
+#[test]
+fn fetches_small_files() {
+    let base = serve(vec![("/pic", vec![7; 100])]);
+    let get = |path: &str, limit| fetch_small(&format!("{base}{path}"), false, limit);
+    assert_eq!(get("/pic", 100).unwrap(), Some(vec![7; 100]));
+    assert!(get("/pic", 50).is_err(), "too large");
+    assert_eq!(get("/none", 100).unwrap(), None);
+    assert!(
+        fetch_small(&format!("{base}/pic"), true, 100).is_err(),
+        "not https"
+    );
 }
 
 #[test]

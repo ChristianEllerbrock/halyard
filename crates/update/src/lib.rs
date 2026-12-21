@@ -49,24 +49,40 @@ impl Source {
     }
 
     fn get(&self, url: &str, timeout: Duration) -> Result<ureq::Body> {
-        use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-        let tls = TlsConfig::builder()
-            .provider(TlsProvider::Rustls)
-            .root_certs(RootCerts::PlatformVerifier)
-            .unversioned_rustls_crypto_provider(Arc::new(
-                rustls::crypto::aws_lc_rs::default_provider(),
-            ))
-            .build();
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .https_only(self.https_only)
-            .user_agent("Halyard")
-            .timeout_connect(Some(Duration::from_secs(20)))
-            .timeout_global(Some(timeout))
-            .tls_config(tls)
-            .build()
-            .into();
-        Ok(agent.get(url).call()?.into_body())
+        http_get(url, self.https_only, timeout)
     }
+}
+
+fn http_get(url: &str, https_only: bool, timeout: Duration) -> Result<ureq::Body> {
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .build();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(https_only)
+        .user_agent("Halyard")
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_global(Some(timeout))
+        .tls_config(tls)
+        .build()
+        .into();
+    Ok(agent.get(url).call()?.into_body())
+}
+
+/// A small file, `limit` bytes at most; `None` when the server does not have it (404).
+pub fn fetch_small(url: &str, https_only: bool, limit: u64) -> Result<Option<Vec<u8>>> {
+    match http_get(url, https_only, Duration::from_secs(30)) {
+        Ok(mut body) => Ok(Some(body.with_config().limit(limit).read_to_vec()?)),
+        Err(e) if matches!(e.downcast_ref(), Some(ureq::Error::StatusCode(404))) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// SHA-256 of `text`, in hex.
+pub fn sha256_hex(text: &str) -> String {
+    hex(&Sha256::digest(text.as_bytes()))
 }
 
 /// A build newer than the running one.
