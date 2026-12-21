@@ -92,6 +92,8 @@ Rule: no AI sees a value, and Halyard never saves one. Whatever an AI reads ends
 
 A table, as in GitKraken (`panels/history.rs`, column model in `graph_columns.rs`): Branch / Tag, Graph, Commit message, Author, Date and SHA. Drag a header edge to resize a column; Commit message takes what is left (columns right of it are resized from their left edge). Right-click the header to show or hide columns (Commit message always shows; SHA starts hidden) or to reset the widths. The Graph column is as wide as its lanes need until it is dragged. Widths and visibility are shared by all Graph tabs and saved in the settings table (`graph.columns`).
 
+The circle tells who made a commit, the lines tell the branch: a person's circle has one color in every repository (`format::person_color`, from the email; `.mailmap` applies), an agent's the one of its Board avatar. A person with a Gravatar gets the picture inside the circle, others their initials (`avatars.rs`). Only the SHA-256 of an address goes to gravatar.com, once per run and only for authors on screen. "Pictures from gravatar.com" in the header's right-click menu turns it off (`graph.gravatar`). Merge dots keep the color of their line.
+
 Double-click a branch label, or right-click a row with branches ("Check out develop"), to check a branch out; both use the same switch as the sidebar's branch menu (`AppModel::switch_branch`). Not offered: the current branch, task branches, and a remote branch that has a local one. A refused switch says why above the table, too.
 
 ## Commit details (Inspector)

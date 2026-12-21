@@ -367,8 +367,7 @@ impl BoardPanel {
             _ => theme.border,
         };
         let hover_border = theme.muted_foreground.opacity(0.5);
-        let hash: usize = task.agent.bytes().map(usize::from).sum();
-        let avatar_bg = crate::format::lane_color(hash, theme);
+        let avatar_bg = crate::format::agent_color(&task.agent, theme);
         let muted = theme.muted_foreground;
         let (model, beside) = (self.model.clone(), self.model.clone());
 

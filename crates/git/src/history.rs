@@ -32,6 +32,7 @@ pub struct GraphCommit {
     pub short: String,
     /// First parent first.
     pub parents: Vec<String>,
+    /// Name and email as the repository's `.mailmap` has them, if there is one.
     pub author: String,
     pub email: String,
     /// Author date, ISO 8601.
@@ -116,7 +117,7 @@ impl Repo {
             "--date-order",
             "-n",
             &n,
-            "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%s%x1e",
+            "--format=%H%x1f%h%x1f%P%x1f%aN%x1f%aE%x1f%aI%x1f%s%x1e",
             "--branches",
             "--tags",
             "--remotes",
@@ -246,7 +247,7 @@ impl Repo {
             &[
                 "show",
                 "-s",
-                "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%cn%x1f%cI%x1f%s%x1f%b",
+                "--format=%H%x1f%h%x1f%P%x1f%aN%x1f%aE%x1f%aI%x1f%cN%x1f%cI%x1f%s%x1f%b",
                 rev,
                 "--",
             ],

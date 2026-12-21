@@ -1,7 +1,11 @@
 //! Center tab: the project's commit graph across all branches (GitKraken-style).
 
 use super::projects::{is_task_branch, switch_error_note};
-use crate::format::{initials, lane_color, relative_time, selection_bg, status_color};
+use crate::avatars::Avatars;
+use crate::format::{
+    agent_color, initials, lane_color, person_color, person_key, relative_time, selection_bg,
+    status_color,
+};
 use crate::graph::{self, Row};
 use crate::graph_columns::Column;
 use crate::state::{AppModel, CenterView, CommitSelection, HistoryRev, ModelEvent, OpenTarget};
@@ -17,8 +21,8 @@ use gpui_kit::gpui::{
     App, AppContext as _, ClickEvent, Context, DragMoveEvent, Entity, EventEmitter, FocusHandle,
     Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
     ParentElement as _, PathBuilder, Render, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, UniformListScrollHandle, Window, canvas,
-    div, point, px, uniform_list,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Task, UniformListScrollHandle,
+    Window, canvas, div, img, point, px, uniform_list,
 };
 use orch_core::model::{ProjectId, TaskId};
 use orch_git::{FileChange, GraphCommit, RefKind, RefLabel, Repo, SwitchTo};
@@ -188,6 +192,8 @@ impl HistoryPanel {
 
     pub fn new(project: ProjectId, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = AppModel::global(cx);
+        cx.observe(&Avatars::global(cx), |_, _, cx| cx.notify())
+            .detach();
         cx.subscribe(&model, |this, _, ev: &ModelEvent, cx| match ev {
             ModelEvent::SelectionChanged => {
                 if let Some(ix) = this.selected_index(cx) {
@@ -512,7 +518,8 @@ impl Render for HistoryPanel {
             );
         }
         let menu_cols = cols.clone();
-        let head = head.context_menu(move |mut menu, _, _| {
+        let head = head.context_menu(move |mut menu, _, cx| {
+            let pictures = Avatars::enabled(cx);
             menu = menu.label("Columns");
             for col in Column::ALL {
                 let cols = menu_cols.clone();
@@ -536,6 +543,13 @@ impl Render for HistoryPanel {
                         AppModel::global(cx).update(cx, |m, cx| m.set_graph_columns(c, cx));
                     }),
                 )
+                .item(
+                    PopupMenuItem::new("Pictures from gravatar.com")
+                        .checked(pictures)
+                        .on_click(move |_, _, cx| {
+                            Avatars::global(cx).update(cx, |a, cx| a.set_enabled(!pictures, cx))
+                        }),
+                )
         });
 
         let list = uniform_list(
@@ -546,6 +560,7 @@ impl Render for HistoryPanel {
                 let selected = this.selected_index(cx);
                 let off = this.wip_offset();
                 let project = this.project;
+                let pictures = Avatars::enabled(cx);
                 range
                     .map(|ix| {
                         let row = this.rows[ix].clone();
@@ -707,15 +722,25 @@ impl Render for HistoryPanel {
                                 .rounded_full()
                                 .bg(color)
                         } else {
-                            let author = commit.as_ref().map_or("", |c| c.author.as_str());
-                            let (text, fill, fg) = match &task_commit {
-                                Some(agent) => (
-                                    initials(agent).chars().take(1).collect::<String>(),
-                                    color,
-                                    theme.background,
-                                ),
-                                None => (initials(author), theme.background, color),
+                            // The circle tells who, the lines tell the branch.
+                            let (author, email) = commit
+                                .as_ref()
+                                .map_or(("", ""), |c| (c.author.as_str(), c.email.as_str()));
+                            let person = person_key(author, email);
+                            let (text, fill, fg, ring) = match &task_commit {
+                                Some(agent) => {
+                                    let color = agent_color(agent, &theme);
+                                    let letter: String = initials(agent).chars().take(1).collect();
+                                    (letter, color, theme.background, color)
+                                }
+                                None => {
+                                    let color = person_color(&person, &theme);
+                                    (initials(author), theme.background, color, color)
+                                }
                             };
+                            let picture = (pictures && task_commit.is_none())
+                                .then(|| Avatars::global(cx).update(cx, |a, cx| a.get(&person, cx)))
+                                .flatten();
                             div()
                                 .absolute()
                                 .left(px(dot_left))
@@ -723,7 +748,7 @@ impl Render for HistoryPanel {
                                 .size(px(20.))
                                 .rounded_full()
                                 .border_2()
-                                .border_color(color)
+                                .border_color(ring)
                                 .bg(fill)
                                 .flex()
                                 .items_center()
@@ -731,7 +756,24 @@ impl Render for HistoryPanel {
                                 .text_size(px(9.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(fg)
-                                .child(text)
+                                .map(|d| match picture {
+                                    Some(picture) => d.child(
+                                        img(picture)
+                                            .size_full()
+                                            .rounded_full()
+                                            // One that can't be read.
+                                            .with_fallback(move || {
+                                                div()
+                                                    .size_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(text.clone())
+                                                    .into_any_element()
+                                            }),
+                                    ),
+                                    None => d.child(text),
+                                })
                         };
                         graph_col = graph_col.child(dot);
 

@@ -69,6 +69,47 @@ pub fn lane_color(i: usize, theme: &Theme) -> Hsla {
     palette[i % palette.len()]
 }
 
+/// An agent's color, the same on the Board and in the Graph.
+pub fn agent_color(agent: &str, theme: &Theme) -> Hsla {
+    lane_color(agent.bytes().map(usize::from).sum(), theme)
+}
+
+/// What tells an author apart: the email, or the name if there is none.
+pub fn person_key(name: &str, email: &str) -> String {
+    let email = email.trim();
+    if email.is_empty() { name } else { email }
+        .trim()
+        .to_lowercase()
+}
+
+/// Which of `PERSON_COLORS` a person has. Must not change between builds: the color would.
+fn person_index(key: &str) -> usize {
+    // FNV-1a; the standard library's hasher may change.
+    let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    ((hash ^ (hash >> 32)) % PERSON_COLORS) as usize
+}
+
+/// 12 hues, each strong and soft. Not evenly spaced: greens look alike over a wide range.
+const PERSON_COLORS: u64 = 24;
+const PERSON_HUES: [f32; 12] = [
+    0., 22., 45., 75., 130., 170., 195., 215., 245., 275., 300., 332.,
+];
+
+/// The color of a person's circle in the Graph: the same in every repository.
+pub fn person_color(key: &str, theme: &Theme) -> Hsla {
+    let ix = person_index(key);
+    let hue = PERSON_HUES[ix % 12] / 360.;
+    let (saturation, lightness) = match (theme.mode.is_dark(), ix < 12) {
+        (true, true) => (0.75, 0.65),
+        (true, false) => (0.35, 0.72),
+        (false, true) => (0.75, 0.40),
+        (false, false) => (0.35, 0.45),
+    };
+    gpui_kit::gpui::hsla(hue, saturation, lightness, 1.)
+}
+
 /// Initials for a graph dot: "Jane Doe" → "JD", "grok" → "G".
 pub fn initials(name: &str) -> String {
     let mut words = name.split_whitespace().filter_map(|w| w.chars().next());
@@ -102,7 +143,20 @@ pub fn spinner(color: Hsla) -> gpui_kit::component::spinner::Spinner {
 
 #[cfg(test)]
 mod tests {
-    use super::{fmt_tokens, initials};
+    use super::{fmt_tokens, initials, person_index, person_key};
+
+    #[test]
+    fn a_person_keeps_their_color() {
+        let key = person_key("Jane Doe", " Jane@Example.com ");
+        assert_eq!(key, person_key("J. Doe", "jane@example.com"));
+        assert_eq!(person_key("Jane Doe", ""), "jane doe");
+        // Fixed on purpose: a new number would change everybody's color.
+        assert_eq!(person_index(&key), 5);
+        let used: std::collections::HashSet<usize> = (0..200)
+            .map(|i| person_index(&format!("user{i}@example.com")))
+            .collect();
+        assert_eq!(used.len(), 24);
+    }
 
     #[test]
     fn initials_of_names() {

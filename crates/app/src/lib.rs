@@ -1,6 +1,7 @@
 //! GPUI user interface.
 
 mod arrange;
+mod avatars;
 mod credentials_dialog;
 mod format;
 mod graph;
@@ -46,6 +47,7 @@ pub fn run(open: Option<std::path::PathBuf>) {
                 }
             };
             updater::init(cx);
+            avatars::init(cx);
             // Reopen where the window was left, if that place is still on a display.
             let displays: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
             let window_bounds = window_state::SavedWindow::from_json(
