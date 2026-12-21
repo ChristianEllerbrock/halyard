@@ -615,6 +615,11 @@ impl Render for BoardPanel {
                 items.sort_by_key(|(t, _)| std::cmp::Reverse(t.updated_at));
                 items.truncate(DONE_LIMIT);
             }
+            // Only worth it for several tasks; one opens with a click on its card.
+            let watch: Vec<TaskId> = match lane {
+                Lane::Working if count > 1 => items.iter().map(|(t, _)| t.id).collect(),
+                _ => Vec::new(),
+            };
             let cards: Vec<_> = items
                 .into_iter()
                 .map(|(t, l)| self.card(t, *l, &info, &dependents, linked.get(&t.id).copied(), cx))
@@ -642,6 +647,10 @@ impl Render for BoardPanel {
                             .child(div().size(px(8.)).rounded_full().bg(dot))
                             .child(div().text_sm().text_color(foreground).child(lane.title()))
                             .child(div().flex_1())
+                            .when(!watch.is_empty(), |d| {
+                                d.child(self.open_all(&watch, false))
+                                    .child(self.open_all(&watch, true))
+                            })
                             .child(div().text_xs().text_color(muted).child(count.to_string())),
                     )
                     .child(
@@ -704,6 +713,31 @@ impl Render for BoardPanel {
 }
 
 impl BoardPanel {
+    /// The Working lane's buttons: every thread as a tab, or side by side.
+    fn open_all(&self, tasks: &[TaskId], split: bool) -> Button {
+        let (model, tasks) = (self.model.clone(), tasks.to_vec());
+        let (id, icon, tooltip) = if split {
+            (
+                "open-all-split",
+                IconName::Columns2,
+                "Open all side by side",
+            )
+        } else {
+            ("open-all-tabs", IconName::PanelTop, "Open all as tabs")
+        };
+        Button::new(id)
+            .ghost()
+            .xsmall()
+            .icon(icon)
+            .tooltip(tooltip)
+            .on_click(move |_, _, cx| {
+                let tasks = tasks.clone();
+                model.update(cx, |_, cx| {
+                    cx.emit(ModelEvent::OpenThreads { tasks, split })
+                });
+            })
+    }
+
     fn tab_label(&self, _: &App) -> Option<SharedString> {
         Some("Board".into())
     }

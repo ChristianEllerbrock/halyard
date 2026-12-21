@@ -1,17 +1,20 @@
 //! The main window: toolbar on top, then a dock area with projects (left), board and task
 //! threads (center), inspector (right) and terminals (bottom). See docs/ui-design.md.
 
+use crate::arrange::{self, Beside};
 use crate::format::fmt_tokens;
 use crate::layout;
 use crate::panels::{
     BoardPanel, CodePanel, DiffPanel, HistoryPanel, InspectorPanel, ProjectSettingsPanel,
     ProjectsPanel, StatsPanel, TerminalPanel, ThreadPanel, WorkspaceSettingsPanel,
 };
-use crate::state::{AppModel, Lane, ModelEvent, OpenTarget};
+use crate::state::{AppModel, CenterView, Lane, ModelEvent, OpenTarget};
 use crate::tab_menu::CloseTabs;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::Placement;
+use gpui_kit::base::dock::NodeId;
 use gpui_kit::base::dock::{
-    DockArea, DockEvent, DockLayout, DockPlacement, PaneRef, PanelId, PanelView,
+    DockArea, DockEvent, DockLayout, DockPlacement, InsertTarget, PaneRef, PanelId, PanelView,
 };
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
@@ -81,6 +84,34 @@ pub struct Workspace {
     save_window: Option<Task<()>>,
     /// How to take each closable tab out of the dock (removal needs the typed entity).
     closers: HashMap<PanelId, RemoveTab>,
+}
+
+/// The center's splits in which at least two slots hold one of `panes`, with their slot counts.
+fn splits_with(area: &DockArea, panes: &[PanelId]) -> Vec<(NodeId, usize)> {
+    let mut found = Vec::new();
+    let Some(tree) = area.layout(DockPlacement::Center) else {
+        return found;
+    };
+    tree.root().walk(&mut |node| {
+        if let PaneRef::Split { children, .. } = node.kind() {
+            let holding = children
+                .iter()
+                .filter(|child| {
+                    let mut holds = false;
+                    child.walk(&mut |n| {
+                        if let PaneRef::Tabs { panels, .. } = n.kind() {
+                            holds |= panels.iter().any(|p| panes.contains(p));
+                        }
+                    });
+                    holds
+                })
+                .count();
+            if holding > 1 {
+                found.push((node.id(), children.len()));
+            }
+        }
+    });
+    found
 }
 
 impl Workspace {
@@ -178,6 +209,9 @@ impl Workspace {
                     }
                     ModelEvent::WorkspaceRemoved(w) => this.drop_tabs((*w).into(), window, cx),
                     ModelEvent::Open(target) => this.open_target(target.clone(), window, cx),
+                    ModelEvent::OpenThreads { tasks, split } => {
+                        this.open_threads(tasks, *split, window, cx)
+                    }
                     ModelEvent::Preview(target) => this.preview(target.clone(), window, cx),
                     // The displayed tab changed (the dock does not always report that).
                     ModelEvent::CenterViewChanged | ModelEvent::TabStateChanged => {
@@ -250,6 +284,83 @@ impl Workspace {
         let panel = cx.new(|cx| ThreadPanel::new(task, window, cx));
         let id = self.add_center(panel, project, window, cx);
         self.threads.insert(task, id);
+    }
+
+    /// Open the threads of `tasks` as tabs next to the Board, or side by side; the first then
+    /// shares its pane with the Board. Other open threads move out of the way, next to the
+    /// Board, so that the result is the same whatever was split before.
+    fn open_threads(
+        &mut self,
+        tasks: &[TaskId],
+        split: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for task in tasks {
+            self.open_thread(*task, window, cx);
+        }
+        let ids: Vec<PanelId> = tasks
+            .iter()
+            .filter_map(|t| self.threads.get(t).copied())
+            .collect();
+        let Some(first) = ids.first().copied() else {
+            return;
+        };
+        let board = self.board;
+        let threads: Vec<PanelId> = self.threads.values().copied().collect();
+        self.dock.update(cx, |area, cx| {
+            let node_of = |area: &DockArea, id: PanelId| {
+                area.layout(DockPlacement::Center)
+                    .and_then(|tree| tree.find_panel_node(id))
+            };
+            let others: Vec<PanelId> = area
+                .layout(DockPlacement::Center)
+                .map(|tree| tree.panels().collect::<Vec<_>>())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|id| threads.contains(id) && !ids.contains(id))
+                .collect();
+            for id in others.iter().chain(&ids) {
+                let Some(node) = node_of(area, board) else {
+                    return;
+                };
+                let target = InsertTarget::Tabs {
+                    node,
+                    ix: None,
+                    activate: false,
+                };
+                area.move_panel(*id, target, window, cx);
+            }
+            if split {
+                for (ix, beside) in arrange::splits(ids.len()).into_iter().enumerate() {
+                    let (next_to, placement) = match beside {
+                        Beside::RightOf(pane) => (pane, Placement::Right),
+                        Beside::Below(pane) => (pane, Placement::Bottom),
+                    };
+                    let Some(node) = node_of(area, ids[next_to]) else {
+                        return;
+                    };
+                    area.split_at(node, ids[ix + 1], placement, window, cx);
+                }
+            }
+            area.select_panel(first, window, cx);
+        });
+        // The new panes have no size before they are laid out, so even them out after that.
+        let panes = ids[..ids.len().min(arrange::MAX_PANES)].to_vec();
+        let shown = tasks[0];
+        cx.on_next_frame(window, move |this, window, cx| {
+            if split {
+                this.dock.update(cx, |area, cx| {
+                    for (node, count) in splits_with(area, &panes) {
+                        // Only the proportions count.
+                        area.set_split_sizes(node, vec![px(1000.); count], window, cx);
+                    }
+                });
+            }
+            // Every pane reported its thread; the sidebar highlights the first.
+            AppModel::report_view(CenterView::Thread(shown), true, cx);
+            this.schedule_save(cx);
+        });
     }
 
     /// Show `target` in a center tab, opening it if it is not open.

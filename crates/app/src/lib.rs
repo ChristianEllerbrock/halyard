@@ -1,5 +1,6 @@
 //! GPUI user interface.
 
+mod arrange;
 mod format;
 mod graph;
 mod graph_columns;
@@ -114,6 +115,7 @@ gpui_kit::assets::icon_assets!(
         ListTodo,
         ListTree,
         LoaderCircle,
+        PanelTop,
         Pencil,
         Rows2,
         SquareKanban,

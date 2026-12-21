@@ -43,6 +43,11 @@ pub enum ModelEvent {
     MergeRequested(TaskId),
     /// Show something in a center tab (the workspace opens it, or selects it if open).
     Open(OpenTarget),
+    /// Open the threads of these tasks, as tabs next to the Board or side by side.
+    OpenThreads {
+        tasks: Vec<TaskId>,
+        split: bool,
+    },
     /// Show a diff in the single preview tab, replacing what it showed (like Zed's preview
     /// tabs). A target already open in its own tab is selected instead.
     Preview(OpenTarget),

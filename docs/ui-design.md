@@ -36,6 +36,7 @@ These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (ag
   - The status of a Queued card names what it waits for: "Waiting on <title>", "Waiting on <title> +N" for more, or "Ready to start" when every dependency is satisfied.
   - Hovering a card gives the cards it depends on, and the cards that depend on it, an info-colored (blue) border. This relation highlight is not a selection: a selected card keeps its selection background.
 - Clicking a card opens its Thread tab and selects it in the Inspector.
+- With two or more tasks, the Working lane's header has two buttons: **Open all as tabs** and **Open all side by side** (`ModelEvent::OpenThreads`, `Workspace::open_threads`). Side by side, up to three threads sit in a row and up to six in two rows (`arrange::splits`); more stay tabs. The first shares its pane with the Board. Both buttons first gather all open threads next to the Board, so tabs undoes a split.
 
 ## Thread view (agent conversation)
 - A structured timeline:
