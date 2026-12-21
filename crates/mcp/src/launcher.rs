@@ -2,7 +2,7 @@
 
 use crate::McpServer;
 use orch_agents::RunRequest;
-use orch_core::model::{AgentSpec, Project};
+use orch_core::model::{AgentKind, AgentSpec, Project};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -120,7 +120,7 @@ Keep the user informed with brief progress notes. Ask the user when the goal is 
     )
 }
 
-/// Write the MCP config for `claude --mcp-config` into `dir` (mode 0600: it holds the token).
+/// Write the MCP config for `claude --mcp-config` (copilot reads the same format) into `dir` (mode 0600: it holds the token).
 pub fn write_claude_mcp_config(server: &McpServer, dir: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let path = dir.join(format!("mcp-{}.json", server.addr.port()));
@@ -195,20 +195,27 @@ pub fn orchestrator_request(
     }
 }
 
-/// The agent spec to run as orchestrator: never blanket auto-approve. For claude, allow only
-/// our MCP tools plus read-only file tools, and load no other MCP servers.
+/// The agent spec to run as orchestrator: never blanket auto-approve. claude and copilot may use
+/// our MCP tools and read without asking; claude loads no other MCP servers, copilot none of its
+/// built-in ones.
 pub fn orchestrator_spec(base: &AgentSpec) -> AgentSpec {
     let mut spec = base.clone();
     spec.auto_approve = false;
-    if spec.kind == orch_core::model::AgentKind::Claude {
-        spec.extra_args.extend([
+    match spec.kind {
+        AgentKind::Claude => spec.extra_args.extend([
             "--allowedTools".to_string(),
             format!(
                 "mcp__{SERVER_NAME},Read,Grep,Glob,\
                  Bash(git status:*),Bash(git log:*),Bash(git diff:*),Bash(git show:*)"
             ),
             "--strict-mcp-config".to_string(),
-        ]);
+        ]),
+        // Copilot reads files in the project and runs read-only git without asking anyway.
+        AgentKind::Copilot => spec.extra_args.extend([
+            format!("--allow-tool={SERVER_NAME}"),
+            "--disable-builtin-mcps".to_string(),
+        ]),
+        AgentKind::Grok | AgentKind::Agy => {}
     }
     spec
 }
@@ -216,7 +223,7 @@ pub fn orchestrator_spec(base: &AgentSpec) -> AgentSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch_core::model::{AgentKind, AgentMode, ProjectId};
+    use orch_core::model::{AgentMode, ProjectId};
 
     fn agent(name: &str) -> AgentSpec {
         AgentSpec {

@@ -67,6 +67,7 @@ pub fn kind_binary(kind: AgentKind) -> &'static str {
         AgentKind::Claude => "claude",
         AgentKind::Grok => "grok",
         AgentKind::Agy => "agy",
+        AgentKind::Copilot => "copilot",
     }
 }
 
@@ -84,12 +85,14 @@ pub fn default_config_path() -> PathBuf {
     base.join("halyard").join("agents.toml")
 }
 
-/// Built-in agents used when no config file exists: claude, grok and agy, headless, auto_approve.
+/// Built-in agents used when no config file exists: claude, grok, agy and copilot,
+/// headless, auto_approve.
 pub fn builtin_agents() -> Vec<AgentSpec> {
     [
         (AgentKind::Claude, "Claude Code (Anthropic)"),
         (AgentKind::Grok, "Grok Build (xAI)"),
         (AgentKind::Agy, "Antigravity CLI (Google)"),
+        (AgentKind::Copilot, "GitHub Copilot CLI (GitHub)"),
     ]
     .into_iter()
     .map(|(kind, description)| AgentSpec {

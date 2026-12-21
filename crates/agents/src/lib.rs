@@ -1,4 +1,4 @@
-//! Adapters for AI coding CLIs (claude, grok, agy).
+//! Adapters for AI coding CLIs (claude, grok, agy, copilot).
 //!
 //! An adapter knows how to build the command line for a CLI and how to turn the CLI's
 //! stream-json stdout into normalized [`AgentEventKind`]s.
@@ -10,6 +10,7 @@ pub mod acp;
 pub mod agy;
 pub mod claude;
 pub mod config;
+pub mod copilot;
 pub mod grok;
 pub mod mcp_link;
 pub mod models;
@@ -33,7 +34,7 @@ pub struct RunRequest {
     pub extra_dirs: Vec<PathBuf>,
 }
 
-/// `--add-dir <dir>` per extra folder; all three CLIs take it. Must not come right before a
+/// `--add-dir <dir>` per extra folder; all CLIs take it. Must not come right before a
 /// positional prompt: claude's takes every following value.
 pub(crate) fn dir_args(req: &RunRequest) -> Vec<String> {
     req.extra_dirs
@@ -87,5 +88,6 @@ pub fn adapter_for(spec: AgentSpec) -> Box<dyn AgentAdapter> {
         AgentKind::Claude => Box::new(claude::ClaudeAdapter::new(spec)),
         AgentKind::Grok => Box::new(grok::GrokAdapter::new(spec)),
         AgentKind::Agy => Box::new(agy::AgyAdapter::new(spec)),
+        AgentKind::Copilot => Box::new(copilot::CopilotAdapter::new(spec)),
     }
 }

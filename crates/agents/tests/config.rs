@@ -18,7 +18,7 @@ fn missing_or_empty_file_gives_builtins() {
     let b = builtin_agents();
     assert_eq!(
         b.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
-        ["claude", "grok", "agy"]
+        ["claude", "grok", "agy", "copilot"]
     );
     assert!(
         b.iter()

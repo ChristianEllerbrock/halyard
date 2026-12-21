@@ -373,6 +373,7 @@ fn kind_label(kind: AgentKind) -> &'static str {
         AgentKind::Claude => "Claude Code",
         AgentKind::Grok => "grok",
         AgentKind::Agy => "Antigravity",
+        AgentKind::Copilot => "GitHub Copilot",
     }
 }
 

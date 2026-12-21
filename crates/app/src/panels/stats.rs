@@ -278,7 +278,8 @@ impl Render for StatsPanel {
             )
             .child(div().text_xs().text_color(theme.muted_foreground).child(
                 "Totals of the worker tasks, not the orchestrator. Cost appears only for \
-                 tasks whose CLI reports it (Claude Code does; grok and agy report tokens only). \
+                 tasks whose CLI reports it (Claude Code does; grok and agy report tokens only, \
+                 Copilot only the tokens it writes). \
                  Finished means in review or done.",
             ))
             .child(heading(&theme, "BY AGENT"))

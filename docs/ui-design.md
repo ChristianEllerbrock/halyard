@@ -74,7 +74,7 @@ Modeled on Zed's agent panel (`panels/thread.rs`, tool recognition in `panels/to
 - Thinking is one collapsed "Thinking" line, hidden when the CLI sent no text.
 - The Project tab's task rows show the same time on the right. Time counts each run from its first event to its result, and counts up live while the agent works (`run_clock.rs`).
 - The header shows agent · model · branch · state · time · tokens · cost, totaled over all runs (the first and each follow-up), plus "N runs" when there are several. A failed run leaves a red "Failed" line where it ended; a successful one leaves nothing.
-- The three CLIs name tools differently (claude `Bash/Read/Edit`, grok `grep/search_replace`, agy `run_command/edit_file`); `tool_view::classify` maps them. Add a name there when a new tool shows up as a wrench.
+- The CLIs name tools differently (claude `Bash/Read/Edit`, grok `grep/search_replace`, agy `run_command/edit_file`, copilot `bash/view/create`); `tool_view::classify` maps them. Add a name there when a new tool shows up as a wrench.
 
 ## Graph tab
 
@@ -92,7 +92,7 @@ Clicking a commit (or WIP) in the Graph shows it in the Inspector (`panels/commi
 
 ## Settings
 
-- **Global settings** (apply to every project) live in their own window, opened by the toolbar's gear button and by "Connect AIs…" in the Start orchestrator menu (`crates/app/src/settings_window.rs`). One window at a time: opening it again brings it to the front. A section list on the left (under "All projects") picks the page; there are three pages, **AIs** (connect/disconnect the CLIs), **Tools** and **About**. New global settings get a `Section`.
+- **Global settings** (apply to every project) live in their own window, opened by the toolbar's gear button and by "Connect AIs…" in the Start orchestrator menu (`crates/app/src/settings_window.rs`). One window at a time: opening it again brings it to the front. A section list on the left (under "All projects") picks the page; there are three pages, **AIs** (connect/disconnect the CLIs), **Tools** and **About**. The gear opens it on About, "Connect AIs…" on AIs. New global settings get a `Section`.
 - **Tools page**: lists the orchestrator's MCP tools from the server's own definitions (`orch_mcp::catalog`), grouped by effect (read-only / changes tasks / needs your approval), each with its parameters. The project Settings tab links to it (`settings_window::open_at`).
 - **About page** (`panels/about.rs`): name, version (from `Cargo.toml`), build (commit and date, set by `crates/app/build.rs`, which also marks uncommitted changes) and system, with a button to copy them. "About Halyard" in the app menu opens it; `halyard --version` prints the same.
 - **Default model per AI** (AIs page): a menu of the models the CLI lists, or "CLI default". Stored in the database's `settings` table (`agent.<name>.default_model`). It is used for tasks that name no model (the task then records it, so the board shows it) and for that AI's orchestrator runs; `list_agents` tells the orchestrator. A model named for a task always wins.

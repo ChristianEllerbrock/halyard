@@ -1,4 +1,4 @@
-//! How the thread shows a tool call: what kind of tool it is (the three CLIs name the same
+//! How the thread shows a tool call: what kind of tool it is (the CLIs name the same
 //! tools differently), a short label, and the parts worth showing (file content, a diff, a
 //! command's output). Pure functions, so they are tested without a window.
 
@@ -67,7 +67,7 @@ pub fn classify(name: &str, input: &Value) -> ToolInfo {
     let lower = name.to_ascii_lowercase();
     let kind = match lower.as_str() {
         "read" | "read_file" | "view_file" | "view" | "notebookread" => ToolKind::Read,
-        "write" | "write_file" | "create_file" | "write_to_file" => ToolKind::Write,
+        "write" | "write_file" | "create" | "create_file" | "write_to_file" => ToolKind::Write,
         "edit"
         | "multiedit"
         | "edit_file"
@@ -76,7 +76,9 @@ pub fn classify(name: &str, input: &Value) -> ToolInfo {
         | "replace_file_content"
         | "notebookedit" => ToolKind::Edit,
         "bash" | "run_command" | "run_terminal_cmd" | "shell" | "exec" => ToolKind::Run,
-        "grep" | "search" | "codebase_search" | "grep_search" | "find_by_name" => ToolKind::Search,
+        "grep" | "rg" | "search" | "codebase_search" | "grep_search" | "find_by_name" => {
+            ToolKind::Search
+        }
         "glob" | "ls" | "list_dir" | "list_directory" => ToolKind::List,
         "webfetch" | "web_fetch" | "websearch" | "web_search" | "read_url_content" => {
             ToolKind::Fetch
@@ -328,7 +330,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn the_three_clis_tools_are_recognized() {
+    fn the_clis_tools_are_recognized() {
         let cases = [
             (
                 "Bash",

@@ -171,6 +171,7 @@ pub enum AgentKind {
     Claude,
     Grok,
     Agy,
+    Copilot,
 }
 
 /// A configured agent, loaded from agents.toml.

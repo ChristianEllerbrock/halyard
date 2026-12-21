@@ -3,8 +3,9 @@
 use anyhow::{Context, Result, bail};
 use orch_agents::adapter_for;
 use orch_agents::config::{default_config_path, load};
+use orch_agents::mcp_link::loads_per_session;
 use orch_core::bus::{BusEvent, EventBus};
-use orch_core::model::{AgentEventKind, AgentKind, Project, ProjectId, Task, TaskId, TaskState};
+use orch_core::model::{AgentEventKind, Project, ProjectId, Task, TaskId, TaskState};
 use orch_core::store::Store;
 use orch_mcp::launcher::{
     Subject, orchestrator_request, orchestrator_spec, write_claude_mcp_config,
@@ -104,11 +105,11 @@ pub async fn run(
     let name = orchestrator.unwrap_or_else(|| project.orchestrator_agent.clone());
     let agent = match agents
         .iter()
-        .find(|a| a.name == name && a.kind == AgentKind::Claude)
+        .find(|a| a.name == name && loads_per_session(a.kind))
     {
         Some(a) => a.clone(),
         None => bail!(
-            "only claude can be the orchestrator for now (other CLIs need the MCP stdio bridge)"
+            "only claude or copilot can be the orchestrator here (grok and agy can in the app)"
         ),
     };
 

@@ -4,6 +4,13 @@ use orch_agents::{AgentAdapter, RunRequest, adapter_for};
 use orch_core::model::{AgentEventKind as K, AgentKind, AgentMode, AgentSpec};
 use std::path::PathBuf;
 
+const ALL: [AgentKind; 4] = [
+    AgentKind::Claude,
+    AgentKind::Grok,
+    AgentKind::Agy,
+    AgentKind::Copilot,
+];
+
 fn spec(kind: AgentKind, cmd: &str) -> AgentSpec {
     AgentSpec {
         name: cmd.into(),
@@ -202,7 +209,7 @@ fn agy_fixture() {
 
 #[test]
 fn parsers_never_panic_on_garbage() {
-    for kind in [AgentKind::Claude, AgentKind::Grok, AgentKind::Agy] {
+    for kind in ALL {
         let a = adapter_for(spec(kind, "x"));
         let mut p = a.new_parser();
         assert!(p.parse_line("").is_empty());
@@ -243,7 +250,7 @@ fn req() -> RunRequest {
 
 #[test]
 fn extra_folders_come_before_another_flag() {
-    for kind in [AgentKind::Claude, AgentKind::Grok, AgentKind::Agy] {
+    for kind in ALL {
         let a = adapter_for(spec(kind, "x"));
         let r = RunRequest {
             extra_dirs: vec!["/src/api".into(), "/src/web".into()],
@@ -260,8 +267,7 @@ fn extra_folders_come_before_another_flag() {
 
 #[test]
 fn a_task_model_is_passed_after_the_agents_own_args() {
-    use orch_core::model::{AgentKind, AgentMode, AgentSpec};
-    for kind in [AgentKind::Claude, AgentKind::Grok, AgentKind::Agy] {
+    for kind in ALL {
         let spec = AgentSpec {
             name: "x".into(),
             kind,
@@ -346,6 +352,7 @@ fn no_auto_approve_omits_flags() {
         (AgentKind::Claude, "bypassPermissions"),
         (AgentKind::Grok, "--always-approve"),
         (AgentKind::Agy, "--dangerously-skip-permissions"),
+        (AgentKind::Copilot, "--allow-all"),
     ] {
         let mut s = spec(kind, "x");
         s.auto_approve = false;
@@ -370,4 +377,75 @@ fn grok_drops_nameless_placeholder_tool_calls() {
     let e = r#"{"type":"tool_call","subtype":"completed","call_id":"c3","tool_call":{"function":{"name":"glob","result":{"success":{}}}}}"#;
     assert_eq!(p.parse_line(s).len(), 1);
     assert_eq!(p.parse_line(e).len(), 1);
+}
+
+#[test]
+fn copilot_fixture() {
+    let a = adapter_for(spec(AgentKind::Copilot, "copilot"));
+    let ev = parse_fixture(a.as_ref(), "copilot_basic.jsonl");
+    assert_eq!(
+        summary(&ev),
+        [
+            "session",
+            "tool_start",
+            "tool_end",
+            "tool_start",
+            "tool_end",
+            "text",
+            "result"
+        ]
+    );
+    assert!(matches!(&ev[0], K::SessionStarted { model: Some(m), .. } if m == "claude-sonnet-5.5"));
+    assert!(matches!(&ev[1], K::ToolStart { name, input, .. }
+        if name == "view" && input["path"] == "/work/repo/hello.txt"));
+    assert!(
+        matches!(&ev[2], K::ToolEnd { output: Some(o), is_error: false, .. }
+        if o.contains("heron"))
+    );
+    assert_eq!(final_result(&ev), (true, Some("heron".into())));
+    assert!(matches!(
+        ev.last(),
+        Some(K::Result {
+            output_tokens: Some(190),
+            cost_usd: None,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn copilot_failure_and_resume() {
+    let a = adapter_for(spec(AgentKind::Copilot, "copilot"));
+    let mut p = a.new_parser();
+    let mut ev = Vec::new();
+    // The caller knows the id of a session it resumes: it is not reported again.
+    for l in [
+        r#"{"type":"session.resume","data":{"selectedModel":"m"}}"#,
+        r#"{"type":"session.model_change","data":{"newModel":"m"}}"#,
+        r#"{"type":"session.error","data":{"message":"Model \"x\" is not available."}}"#,
+        r#"{"type":"result","sessionId":"S1","exitCode":1}"#,
+    ] {
+        ev.extend(p.parse_line(l));
+    }
+    assert_eq!(summary(&ev), ["error", "result"]);
+    let (ok, text) = final_result(&ev);
+    assert!(!ok && text.unwrap().contains("not available"));
+}
+
+#[test]
+fn copilot_commands() {
+    let a = adapter_for(spec(AgentKind::Copilot, "copilot"));
+    let c = a.headless_command(&req());
+    assert!(has_pair(&c.args, "-p", "You orchestrate.\n\ndo X"));
+    assert!(has_pair(&c.args, "--output-format", "json"));
+    assert!(c.args.contains(&"--allow-all".into()));
+    assert!(c.args.contains(&"--resume=S1".into()));
+    assert!(has_pair(
+        &c.args,
+        "--additional-mcp-config",
+        "@/tmp/mcp.json"
+    ));
+    let i = a.interactive_command(&req());
+    assert!(has_pair(&i.args, "-i", "You orchestrate.\n\ndo X"));
+    assert!(!i.args.contains(&"-p".into()) && !i.args.contains(&"--no-ask-user".into()));
 }

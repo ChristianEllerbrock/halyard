@@ -18,7 +18,7 @@ pub const BRIDGE_ARG: &str = "mcp-stdio";
 /// Whether an agent can be the orchestrator, and what is missing if not.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpLink {
-    /// Loads Halyard's MCP server per session (claude): nothing to set up.
+    /// Loads Halyard's MCP server per session (claude, copilot): nothing to set up.
     Builtin,
     /// The bridge is registered and points at this Halyard binary.
     Connected,
@@ -60,7 +60,7 @@ pub fn connect_command(agent: &AgentSpec, exe: &Path) -> Option<Vec<String>> {
             exe,
             BRIDGE_ARG.into(),
         ]),
-        AgentKind::Claude => None,
+        AgentKind::Claude | AgentKind::Copilot => None,
     }
 }
 
@@ -81,17 +81,23 @@ pub fn disconnect_command(agent: &AgentSpec) -> Option<Vec<String>> {
             "remove".into(),
             SERVER_NAME.into(),
         ]),
-        AgentKind::Claude => None,
+        AgentKind::Claude | AgentKind::Copilot => None,
     }
 }
 
 /// Read the registration status (runs the CLI or reads its config; blocking, ~1 s).
 pub fn status(agent: &AgentSpec, exe: &Path) -> McpLink {
     match agent.kind {
-        AgentKind::Claude => McpLink::Builtin,
+        AgentKind::Claude | AgentKind::Copilot => McpLink::Builtin,
         AgentKind::Grok => grok_status(agent, exe),
         AgentKind::Agy => agy_status(exe),
     }
+}
+
+/// Whether the CLI takes Halyard's MCP server on its command line (see
+/// [`crate::RunRequest::mcp_config`]) instead of through the registered bridge.
+pub fn loads_per_session(kind: AgentKind) -> bool {
+    matches!(kind, AgentKind::Claude | AgentKind::Copilot)
 }
 
 /// Run a connect/disconnect command; Ok(output) or Err(stderr).

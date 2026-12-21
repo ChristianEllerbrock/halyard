@@ -19,11 +19,11 @@ workspace's in `Cargo.toml`). The .dmg holds the app and an Applications link to
   rebuilds the .icns and `assets/halyard-512.png`.
 - **PATH:** an app started from Finder or the Dock gets only `/usr/bin:/bin:/usr/sbin:/sbin`.
   At startup the GUI asks the login shell (`$SHELL -l -i`) for its PATH and puts it first
-  (`bin/halyard/src/shell_env.rs`), so `claude`, `grok`, `agy` and `git` are found as in a
+  (`bin/halyard/src/shell_env.rs`), so `claude`, `grok`, `agy`, `copilot` and `git` are found as in a
   terminal. A shell that takes longer than 5 s is skipped.
 - **Data:** the packaged app and the dev bundle (`target/bundle/Halyard.app`) share the bundle
   id `dev.halyard.app` and the data in `~/Library/Application Support/halyard`.
-- **MCP registration:** grok and agy are registered with the path of the running binary. After
+- **MCP registration:** (claude and copilot need none.) grok and agy are registered with the path of the running binary. After
   moving the app (for example into /Applications), use Settings → AIs → Connect again.
 
 ## Linux (AppImage)

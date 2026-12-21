@@ -990,7 +990,7 @@ impl AppModel {
             .cloned()
             .ok_or_else(|| anyhow!("no agent named '{name}'"))?;
         // grok and agy reach our server through the registered stdio bridge.
-        let bridged = agent.kind != orch_core::model::AgentKind::Claude;
+        let bridged = !mcp_link::loads_per_session(agent.kind);
         if bridged {
             let exe = mcp_link::current_exe()?;
             let link = mcp_link::status(&agent, &exe);
