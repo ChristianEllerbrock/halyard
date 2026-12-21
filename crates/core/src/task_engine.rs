@@ -93,3 +93,14 @@ pub fn apply(
     }
     Ok(())
 }
+
+/// Whether `task` may start as far as its dependency `dep` goes. Within a project the
+/// dependency only has to reach review; one in another repository must be merged, since the
+/// task builds on that repository's accepted code.
+pub fn dependency_met(task: &Task, dep: &Task) -> bool {
+    match dep.state {
+        TaskState::Done => true,
+        TaskState::Review => dep.project_id == task.project_id,
+        _ => false,
+    }
+}

@@ -1,5 +1,5 @@
-//! Left dock panel: the selected project (a switcher to change or add one), its Board and
-//! Graph, and its tasks.
+//! Left dock panel: the selected project or workspace (a switcher to change or add one), its
+//! Board, Graph, Stats and Settings, and its tasks.
 
 use crate::format::selection_bg;
 use crate::state::{AppModel, CenterView, ModelEvent, OpenTarget};
@@ -17,7 +17,7 @@ use gpui_kit::gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, px,
 };
-use orch_core::model::{ProjectId, TaskId, TaskState};
+use orch_core::model::{ProjectId, Scope, TaskId, TaskState};
 
 const MAX_TASKS: usize = 30;
 const MAX_TITLE: usize = 40;
@@ -46,9 +46,10 @@ impl ProjectsPanel {
                     .await;
                 let alive = this.update(cx, |this, cx| {
                     let m = this.model.read(cx);
-                    let busy = m.selected_project().is_some_and(|p| {
-                        m.tasks_of(p).iter().any(|t| t.state == TaskState::Running)
-                    });
+                    let busy = m
+                        .visible_tasks()
+                        .iter()
+                        .any(|t| t.state == TaskState::Running);
                     if busy {
                         cx.notify();
                     }
@@ -174,6 +175,86 @@ impl ProjectsPanel {
             .child(div().text_sm().child(label))
     }
 
+    /// A workspace's repository with buttons for its Graph, Stats and Settings. Like the nav
+    /// rows, the button whose view is displayed is highlighted; the name opens the Graph.
+    fn repo_row(
+        &self,
+        project: ProjectId,
+        name: String,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let views = [
+            (
+                "graph",
+                IconName::GitGraph,
+                "Graph",
+                OpenTarget::History { project },
+            ),
+            (
+                "stats",
+                IconName::ChartColumn,
+                "Stats",
+                OpenTarget::Stats { project },
+            ),
+            (
+                "settings",
+                IconName::Settings,
+                "Settings",
+                OpenTarget::ProjectSettings { project },
+            ),
+        ];
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .pl_3()
+            .pr_2()
+            .py_0p5()
+            .child(
+                Icon::new(IconName::Folder)
+                    .small()
+                    .text_color(theme.muted_foreground),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("repo-{project}")))
+                    .flex_1()
+                    .min_w_0()
+                    .pl_1()
+                    .truncate()
+                    .text_sm()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.model.update(cx, |m, cx| {
+                            m.open(OpenTarget::History { project }, cx);
+                        });
+                    }))
+                    .child(name),
+            );
+        for (id, icon, tip, target) in views {
+            let active = self.model.read(cx).shows(&target);
+            row = row.child(
+                div()
+                    .rounded(px(4.))
+                    .when(active, |d| d.bg(selection_bg(&theme)))
+                    .child(
+                        Button::new(SharedString::from(format!("repo-{id}-{project}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(icon)
+                            .tooltip(tip)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let t = target.clone();
+                                this.model.update(cx, |m, cx| m.open(t, cx));
+                            })),
+                    ),
+            );
+        }
+        row
+    }
+
     fn render_body(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
         let model = self.model.clone();
@@ -189,9 +270,21 @@ impl ProjectsPanel {
             .iter()
             .map(|p| (p.id, p.name.clone()))
             .collect();
-        let current = selected_project
-            .and_then(|id| m.project(id))
-            .map(|p| p.name.clone());
+        let workspaces: Vec<(Scope, String)> = m
+            .workspaces()
+            .iter()
+            .map(|w| (w.id.into(), w.name.clone()))
+            .collect();
+        let scope = m.scope();
+        let selected_workspace = m.selected_workspace();
+        let current = scope.and_then(|s| m.scope_name(s));
+        // The workspace's repositories, listed with their own views.
+        let repos: Vec<(ProjectId, String)> = selected_workspace
+            .map(|w| m.scope_projects(w.into()))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| Some((p, m.project(p)?.name.clone())))
+            .collect();
 
         struct TaskRow {
             id: TaskId,
@@ -200,25 +293,23 @@ impl ProjectsPanel {
             agent: String,
             model: Option<String>,
             title: String,
+            repo: Option<String>,
         }
-        let tasks: Vec<TaskRow> = selected_project
-            .map(|pid| {
-                let mut tasks = m.tasks_of(pid);
-                tasks.reverse();
-                tasks
-                    .into_iter()
-                    .take(MAX_TASKS)
-                    .map(|t| TaskRow {
-                        id: t.id,
-                        number: t.number,
-                        state: t.state,
-                        agent: t.agent.clone(),
-                        model: m.task_model(t),
-                        title: truncate_chars(&t.title, MAX_TITLE),
-                    })
-                    .collect()
+        let tasks: Vec<TaskRow> = m
+            .visible_tasks()
+            .into_iter()
+            .rev()
+            .take(MAX_TASKS)
+            .map(|t| TaskRow {
+                id: t.id,
+                number: t.number,
+                state: t.state,
+                agent: t.agent.clone(),
+                model: m.task_model(t),
+                title: truncate_chars(&t.title, MAX_TITLE),
+                repo: m.repo_name(t.project_id),
             })
-            .unwrap_or_default();
+            .collect();
 
         if projects.is_empty() {
             return div()
@@ -257,7 +348,14 @@ impl ProjectsPanel {
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(Icon::new(IconName::Folder).small())
+                        .child(
+                            Icon::new(if selected_workspace.is_some() {
+                                IconName::Layers
+                            } else {
+                                IconName::Folder
+                            })
+                            .small(),
+                        )
                         .child(
                             div()
                                 .truncate()
@@ -266,15 +364,28 @@ impl ProjectsPanel {
                         ),
                 )
                 .dropdown_caret(true)
-                .tooltip("Switch project")
+                .tooltip("Switch project or workspace")
                 .dropdown_menu(move |mut menu, _, _| {
                     for (pid, name) in &projects {
                         let (pid, model) = (*pid, switcher_model.clone());
                         menu = menu.item(
                             PopupMenuItem::new(name.clone())
-                                .checked(selected_project == Some(pid))
+                                .checked(scope == Some(pid.into()))
                                 .on_click(move |_, _, cx| {
-                                    model.update(cx, |m, cx| m.select_project(pid, cx));
+                                    model.update(cx, |m, cx| m.select_scope(pid.into(), cx));
+                                }),
+                        );
+                    }
+                    if !workspaces.is_empty() {
+                        menu = menu.separator().label("Workspaces");
+                    }
+                    for (id, name) in &workspaces {
+                        let (id, model) = (*id, switcher_model.clone());
+                        menu = menu.item(
+                            PopupMenuItem::new(name.clone())
+                                .checked(scope == Some(id))
+                                .on_click(move |_, _, cx| {
+                                    model.update(cx, |m, cx| m.select_scope(id, cx));
                                 }),
                         );
                     }
@@ -289,9 +400,30 @@ impl ProjectsPanel {
                                 }),
                         )
                         .item(
+                            // Needs two projects to join.
+                            PopupMenuItem::new("New workspace\u{2026}")
+                                .icon(IconName::Layers)
+                                .disabled(projects.len() < 2)
+                                .on_click(|_, window, cx| {
+                                    crate::workspace_dialogs::ask_new(window, cx)
+                                }),
+                        )
+                        .when_some(selected_workspace, |menu, id| {
+                            menu.item(
+                                PopupMenuItem::new("Delete workspace\u{2026}")
+                                    .icon(IconName::Trash)
+                                    .on_click(move |_, window, cx| {
+                                        crate::workspace_dialogs::ask_delete(id, window, cx)
+                                    }),
+                            )
+                        })
+                        .item(
+                            // With a workspace selected it would be unclear which one.
                             PopupMenuItem::new("Remove project\u{2026}")
                                 .icon(IconName::FolderMinus)
-                                .disabled(selected_project.is_none())
+                                .disabled(
+                                    selected_project.is_none() || selected_workspace.is_some(),
+                                )
                                 .on_click(move |_, _, cx| {
                                     if let Some(p) = selected_project {
                                         model.update(cx, |_, cx| {
@@ -314,29 +446,56 @@ impl ProjectsPanel {
                 OpenTarget::Board,
                 cx,
             ))
-            .when_some(selected_project, |d, project| {
+            .when_some(selected_workspace, |d, workspace| {
                 d.child(self.nav_row(
-                    "nav-graph",
-                    IconName::GitGraph,
-                    "Graph",
-                    OpenTarget::History { project },
-                    cx,
-                ))
-                .child(self.nav_row(
-                    "nav-stats",
-                    IconName::ChartColumn,
-                    "Stats",
-                    OpenTarget::Stats { project },
-                    cx,
-                ))
-                .child(self.nav_row(
-                    "nav-settings",
+                    "nav-workspace-settings",
                     IconName::Settings,
                     "Settings",
-                    OpenTarget::ProjectSettings { project },
+                    OpenTarget::WorkspaceSettings { workspace },
                     cx,
                 ))
-            });
+                .child(
+                    div()
+                        .px_3()
+                        .pt_2()
+                        .pb_1()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("REPOSITORIES"),
+                )
+                .children(
+                    repos
+                        .iter()
+                        .map(|(p, name)| self.repo_row(*p, name.clone(), cx))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .when_some(
+                selected_project.filter(|_| repos.is_empty()),
+                |d, project| {
+                    d.child(self.nav_row(
+                        "nav-graph",
+                        IconName::GitGraph,
+                        "Graph",
+                        OpenTarget::History { project },
+                        cx,
+                    ))
+                    .child(self.nav_row(
+                        "nav-stats",
+                        IconName::ChartColumn,
+                        "Stats",
+                        OpenTarget::Stats { project },
+                        cx,
+                    ))
+                    .child(self.nav_row(
+                        "nav-settings",
+                        IconName::Settings,
+                        "Settings",
+                        OpenTarget::ProjectSettings { project },
+                        cx,
+                    ))
+                },
+            );
 
         let mut list = div()
             .id("tasks-list")
@@ -370,7 +529,10 @@ impl ProjectsPanel {
                 .run_time(tid)
                 .map(|(secs, _)| crate::run_clock::fmt_duration(secs));
             // Agent and model under the title, aligned with it.
-            let mut who = t.agent.clone();
+            let mut who = match &t.repo {
+                Some(repo) => format!("{repo} \u{b7} {}", t.agent),
+                None => t.agent.clone(),
+            };
             if let Some(model) = &t.model {
                 who.push_str(" \u{b7} ");
                 who.push_str(model);
@@ -401,7 +563,7 @@ impl ProjectsPanel {
                                     .rounded_full()
                                     .bg(state_color(t.state, cx)),
                             )
-                            .child(crate::format::number_pill(t.number, &theme))
+                            .child(crate::format::number_pill(format!("#{}", t.number), &theme))
                             .child(div().flex_1().min_w_0().truncate().text_sm().child(t.title))
                             .when_some(time, |d, time| {
                                 d.child(

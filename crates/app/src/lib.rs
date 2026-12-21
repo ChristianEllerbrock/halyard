@@ -4,6 +4,7 @@ mod format;
 mod graph;
 mod graph_columns;
 mod layout;
+mod links;
 mod panels;
 mod run_clock;
 mod settings_window;
@@ -12,6 +13,7 @@ mod stats;
 mod tab_menu;
 mod window_state;
 mod workspace;
+mod workspace_dialogs;
 
 use gpui_kit::gpui::{
     App, AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions, px, size,
@@ -108,12 +110,14 @@ gpui_kit::assets::icon_assets!(
         GitBranch,
         GitGraph,
         GitMerge,
+        Layers,
         ListTodo,
         ListTree,
         LoaderCircle,
         Pencil,
         Rows2,
         SquareKanban,
+        Trash,
         ChartColumn,
         Wrench
     ]

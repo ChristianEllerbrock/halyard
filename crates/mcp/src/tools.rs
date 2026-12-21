@@ -3,7 +3,9 @@
 //! Every tool returns `Result<String, String>`: Ok is JSON or text for the model, Err becomes an
 //! MCP tool error (is_error = true) with a message the model can act on.
 
-use orch_core::model::{AgentEventKind, AgentMode, Difficulty, ProjectId, Task, TaskId, TaskState};
+use orch_core::model::{
+    AgentEventKind, AgentMode, Difficulty, Project, Scope, Task, TaskId, TaskState,
+};
 use orch_runtime::{NewTask, Runtime};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
@@ -43,7 +45,8 @@ impl MergeApprover for NeverApprove {
 #[derive(Clone)]
 pub struct OrchestratorTools {
     pub(crate) rt: Arc<Runtime>,
-    pub(crate) project: ProjectId,
+    /// What this orchestrator works on: one project, or a workspace of several.
+    pub(crate) scope: Scope,
     pub(crate) approver: Arc<dyn MergeApprover>,
     /// Merges waiting for the user or running, shared by all sessions of a server.
     pub(crate) merges: PendingMerges,
@@ -60,10 +63,14 @@ pub(crate) type PendingMerges = Arc<Mutex<HashMap<TaskId, MergeOutcomeRx>>>;
 pub const MAX_CALL_SECS: u64 = 45;
 
 impl OrchestratorTools {
-    pub fn new(rt: Arc<Runtime>, project: ProjectId, approver: Arc<dyn MergeApprover>) -> Self {
+    pub fn new(
+        rt: Arc<Runtime>,
+        scope: impl Into<Scope>,
+        approver: Arc<dyn MergeApprover>,
+    ) -> Self {
         Self {
             rt,
-            project,
+            scope: scope.into(),
             approver,
             merges: PendingMerges::default(),
             call_limit: Duration::from_secs(MAX_CALL_SECS),
@@ -110,14 +117,67 @@ impl OrchestratorTools {
         (done, waiting)
     }
 
-    /// Parse an id and check the task belongs to this server's project.
+    /// The projects this orchestrator works on, read fresh (the user can change a workspace).
+    fn projects(&self) -> Vec<Project> {
+        self.rt.projects_in(self.scope)
+    }
+
+    /// The project a new task goes to: the named repository, or the only one.
+    fn repo(&self, name: Option<&str>) -> Result<Project, String> {
+        let mut projects = self.projects();
+        let known = || {
+            let names: Vec<String> = self
+                .projects()
+                .iter()
+                .map(|p| format!("{} ({})", p.name, p.root.display()))
+                .collect();
+            names.join(", ")
+        };
+        let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
+            return match projects.len() {
+                1 => Ok(projects.remove(0)),
+                0 => Err("this project or workspace was removed from Halyard".to_string()),
+                _ => Err(format!(
+                    "say which repository the task is for (`repo`): {}",
+                    known()
+                )),
+            };
+        };
+        projects.retain(|p| p.name.eq_ignore_ascii_case(name) || p.root.as_os_str() == name);
+        match projects.len() {
+            1 => Ok(projects.remove(0)),
+            0 => Err(format!(
+                "no repository \"{name}\" here. Use one of: {}",
+                known()
+            )),
+            _ => Err(format!(
+                "several repositories are named \"{name}\"; give the folder instead: {}",
+                known()
+            )),
+        }
+    }
+
+    /// The task as the model sees it; in a workspace with its repository's name.
+    fn view(&self, t: &Task) -> TaskView {
+        let mut view = TaskView::from(t);
+        if matches!(self.scope, Scope::Workspace(_)) {
+            view.repo = self
+                .projects()
+                .into_iter()
+                .find(|p| p.id == t.project_id)
+                .map(|p| p.name);
+        }
+        view
+    }
+
+    /// Parse an id and check the task belongs to this server's project or workspace.
     pub(crate) fn own_task(&self, id: &str) -> Result<Task, String> {
         let id: TaskId = id
             .trim()
             .parse()
             .map_err(|_| format!("'{id}' is not a task id"))?;
         let task = self.rt.task(id).map_err(err)?;
-        if task.project_id != self.project {
+        if !self.projects().iter().any(|p| p.id == task.project_id) {
             return Err(format!("task {id} belongs to another project"));
         }
         Ok(task)
@@ -138,6 +198,9 @@ pub(crate) struct TaskView {
     id: String,
     /// The task's number in the project, as the user sees it ("#12").
     number: u32,
+    /// The repository's name, in a workspace (numbers are counted per repository).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
     title: String,
     agent: String,
     state: String,
@@ -158,6 +221,7 @@ impl From<&Task> for TaskView {
         Self {
             id: t.id.to_string(),
             number: t.number,
+            repo: None,
             title: t.title.clone(),
             agent: t.agent.clone(),
             model: t.model.clone(),
@@ -189,7 +253,12 @@ pub struct CreateTaskParams {
     /// Agent name from list_agents: one with `allowed: true`. Use the `preferred` agent unless
     /// the user named another.
     pub agent: String,
-    /// Ids of tasks that must reach review/done before this one starts.
+    /// The repository the task works in, by name. Needed in a workspace with several
+    /// repositories; a task changes only this one.
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// Ids of tasks that must reach review/done before this one starts. One in another
+    /// repository of the workspace must be merged first.
     #[serde(default)]
     pub depends_on: Vec<String>,
     /// Start right away when dependencies allow (default true).
@@ -286,16 +355,37 @@ impl OrchestratorTools {
             /// The agent to use unless the user names another.
             #[serde(skip_serializing_if = "std::ops::Not::not")]
             preferred: bool,
+            /// In a workspace: the repositories whose tasks it may take, and those whose
+            /// tasks go to it unless the user names another.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            allowed_in: Option<Vec<String>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            preferred_in: Option<Vec<String>>,
         }
-        let (rt, project) = (self.rt.clone(), self.project);
+        let rt = self.rt.clone();
+        let projects = self.projects();
+        let workspace = matches!(self.scope, Scope::Workspace(_));
         let agents = tokio::task::spawn_blocking(move || {
-            let workers = rt.workers(project);
-            let preferred = rt.preferred_worker(project);
+            let repos: Vec<_> = projects
+                .into_iter()
+                .map(|p| (p.name, rt.workers(p.id), rt.preferred_worker(p.id)))
+                .collect();
+            let allowed_in = |agent: &String| -> Vec<String> {
+                let of = repos.iter().filter(|(_, w, _)| w.contains(agent));
+                of.map(|(name, ..)| name.clone()).collect()
+            };
+            let preferred_in = |agent: &String| -> Vec<String> {
+                let of = repos.iter().filter(|(_, _, p)| p.as_ref() == Some(agent));
+                of.map(|(name, ..)| name.clone()).collect()
+            };
             rt.agents()
                 .into_iter()
                 .map(|a| AgentView {
-                    allowed: workers.contains(&a.name),
-                    preferred: preferred.as_deref() == Some(a.name.as_str()),
+                    allowed: !allowed_in(&a.name).is_empty(),
+                    // Per repository in a workspace (`preferred_in`).
+                    preferred: !workspace && !preferred_in(&a.name).is_empty(),
+                    allowed_in: workspace.then(|| allowed_in(&a.name)),
+                    preferred_in: workspace.then(|| preferred_in(&a.name)),
                     hard_model: rt.difficulty_model(&a.name, Difficulty::Hard),
                     easy_model: rt.difficulty_model(&a.name, Difficulty::Easy),
                     kind: serde_json::to_value(a.kind)
@@ -338,6 +428,7 @@ impl OrchestratorTools {
                     format!("difficulty must be \"hard\" or \"easy\", not \"{d}\"")
                 })?),
             };
+        let project = self.repo(p.repo.as_deref())?;
         let mut deps = Vec::new();
         for d in &p.depends_on {
             deps.push(self.own_task(d)?.id);
@@ -351,7 +442,7 @@ impl OrchestratorTools {
         let task = self
             .rt
             .create_task(
-                self.project,
+                project.id,
                 NewTask {
                     title: p.title,
                     description: p.description,
@@ -360,22 +451,27 @@ impl OrchestratorTools {
                     depends_on: deps,
                     model: p.model,
                     difficulty,
+                    workspace: match self.scope {
+                        Scope::Workspace(w) => Some(w),
+                        Scope::Project(_) => None,
+                    },
                 },
             )
             .map_err(err)?;
         if p.start.unwrap_or(true) {
-            self.rt.start_ready(self.project).map_err(err)?;
+            self.rt.start_ready(project.id).map_err(err)?;
         }
         let task = self.rt.task(task.id).map_err(err)?;
-        let dirty = self.rt.uncommitted_files(self.project).unwrap_or_default();
+        let dirty = self.rt.uncommitted_files(project.id).unwrap_or_default();
         if dirty.is_empty() {
-            return to_json(&TaskView::from(&task));
+            return to_json(&self.view(&task));
         }
-        let mut view = serde_json::to_value(TaskView::from(&task)).map_err(err)?;
+        let mut view = serde_json::to_value(self.view(&task)).map_err(err)?;
         view["warning"] = serde_json::Value::String(format!(
-            "The project has {} uncommitted file(s) ({}). Workers start from the last commit and \
+            "{} has {} uncommitted file(s) ({}). Workers start from the last commit and \
              do not see them, and merging is blocked while they overlap the task's changes. \
              If the task depends on them, tell the user to commit first.",
+            project.name,
             dirty.len(),
             orch_runtime::list_some(&dirty, 5)
         ));
@@ -412,7 +508,7 @@ impl OrchestratorTools {
             if all_settled || !merges.is_empty() || remaining.is_zero() {
                 return to_json(&serde_json::json!({
                     "all_settled": all_settled,
-                    "tasks": tasks.iter().map(TaskView::from).collect::<Vec<_>>(),
+                    "tasks": tasks.iter().map(|t| self.view(t)).collect::<Vec<_>>(),
                     "merges": merges,
                     "merges_awaiting_approval": waiting,
                 }));
@@ -426,19 +522,23 @@ impl OrchestratorTools {
     }
 
     #[tool(
-        description = "List every task of this project (oldest first) with its state, agent \
-        and result."
+        description = "List every task of this project, or of every repository in the workspace \
+        (oldest first), with its state, agent and result."
     )]
     async fn list_tasks(&self) -> Result<String, String> {
-        let tasks = self.rt.store().list_tasks(self.project).map_err(err)?;
-        let views: Vec<TaskView> = tasks.iter().map(TaskView::from).collect();
+        let mut tasks = Vec::new();
+        for p in self.projects() {
+            tasks.extend(self.rt.store().list_tasks(p.id).map_err(err)?);
+        }
+        tasks.sort_by_key(|t| t.created_at);
+        let views: Vec<TaskView> = tasks.iter().map(|t| self.view(t)).collect();
         to_json(&views)
     }
 
     #[tool(description = "Get the current state, result and error of one task.")]
     async fn get_task(&self, Parameters(p): Parameters<TaskIdParams>) -> Result<String, String> {
         let task = self.own_task(&p.id)?;
-        to_json(&TaskView::from(&task))
+        to_json(&self.view(&task))
     }
 
     #[tool(
@@ -538,33 +638,33 @@ impl OrchestratorTools {
     ) -> Result<String, String> {
         let task = self.own_task(&p.id)?;
         let task = self.rt.send_message(task.id, p.text).map_err(err)?;
-        to_json(&TaskView::from(&task))
+        to_json(&self.view(&task))
     }
 
     #[tool(description = "Cancel a running or waiting task. Returns the task.")]
     async fn cancel_task(&self, Parameters(p): Parameters<TaskIdParams>) -> Result<String, String> {
         let task = self.own_task(&p.id)?;
         let task = self.rt.cancel_task(task.id).map_err(err)?;
-        to_json(&TaskView::from(&task))
+        to_json(&self.view(&task))
     }
 
     #[tool(description = "Run a failed or cancelled task again from scratch. Returns the task.")]
     async fn retry_task(&self, Parameters(p): Parameters<TaskIdParams>) -> Result<String, String> {
         let task = self.own_task(&p.id)?;
         let task = self.rt.retry_task(task.id).map_err(err)?;
-        to_json(&TaskView::from(&task))
+        to_json(&self.view(&task))
     }
 
     #[tool(
         description = "Save a handoff note for the next orchestrator session of this project \
-        (replaces the last one). The next session gets it in its first message. Call it at the \
+        or workspace (replaces the last one). The next session gets it in its first message. Call it at the \
         end of a wrap-up."
     )]
     async fn save_handoff(
         &self,
         Parameters(p): Parameters<SaveHandoffParams>,
     ) -> Result<String, String> {
-        let h = self.rt.save_handoff(self.project, &p.note).map_err(err)?;
+        let h = self.rt.save_handoff(self.scope, &p.note).map_err(err)?;
         Ok(format!(
             "Saved the handoff note ({} characters).",
             h.note.chars().count()
@@ -644,7 +744,7 @@ impl OrchestratorTools {
 }
 
 /// Merge a reviewed task and describe the outcome for the model.
-fn merge_outcome(rt: &Runtime, id: TaskId) -> Result<String, String> {
+fn merge_outcome(rt: &Arc<Runtime>, id: TaskId) -> Result<String, String> {
     match rt.merge_task(id).map_err(err)? {
         orch_git::MergeOutcome::Merged { commit } => Ok(format!("merged as {commit}")),
         orch_git::MergeOutcome::UpToDate => Ok("nothing to merge".to_string()),

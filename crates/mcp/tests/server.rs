@@ -68,7 +68,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"all done",
     }
 }
 
-pub async fn start() -> (Arc<Runtime>, Project, McpServer) {
+fn repo() -> PathBuf {
     let root = tmpdir("repo");
     git(&root, &["init", "-q", "-b", "main"]);
     git(&root, &["config", "user.email", "t@example.com"]);
@@ -77,6 +77,11 @@ pub async fn start() -> (Arc<Runtime>, Project, McpServer) {
     fs::write(root.join("README"), "x\n").unwrap();
     git(&root, &["add", "."]);
     git(&root, &["commit", "-qm", "init"]);
+    root
+}
+
+pub async fn start() -> (Arc<Runtime>, Project, McpServer) {
+    let root = repo();
     let rt = Runtime::new(
         Arc::new(Store::open_in_memory().unwrap()),
         EventBus::default(),
@@ -623,5 +628,128 @@ async fn stdio_bridge_answers_errors_as_json_rpc() {
         r["error"]["message"].as_str().unwrap().contains("401"),
         "{r}"
     );
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workspace_orchestrator_works_on_all_its_repositories() {
+    let (rt, api, own) = start().await;
+    own.shutdown();
+    let web = rt
+        .add_project(Project {
+            id: ProjectId::new(),
+            name: "web".into(),
+            root: repo(),
+            orchestrator_agent: "fake".into(),
+            created_at: chrono::Utc::now(),
+        })
+        .unwrap();
+    let other = rt
+        .add_project(Project {
+            id: ProjectId::new(),
+            name: "other".into(),
+            root: repo(),
+            orchestrator_agent: "fake".into(),
+            created_at: chrono::Utc::now(),
+        })
+        .unwrap();
+    let w = rt
+        .save_workspace(Workspace {
+            id: WorkspaceId::new(),
+            name: "shop".into(),
+            projects: vec![api.id, web.id],
+            orchestrator_agent: "fake".into(),
+            created_at: chrono::Utc::now(),
+        })
+        .unwrap();
+    let server = serve(rt.clone(), w.id, Arc::new(AutoApprove))
+        .await
+        .unwrap();
+    let c = connect(&server).await;
+    let json = |r: &CallToolResult| -> serde_json::Value {
+        serde_json::from_str(&text(r)).unwrap_or_else(|_| panic!("{}", text(r)))
+    };
+    let task = |repo: Option<&str>, deps: Vec<String>| {
+        serde_json::json!({
+            "title": "t", "description": "d", "agent": "fake", "repo": repo, "depends_on": deps,
+        })
+    };
+
+    let agents = json(&call(&c, "list_agents", serde_json::json!({})).await);
+    assert_eq!(agents[0]["allowed_in"], serde_json::json!(["demo", "web"]));
+
+    // The repository must be named, and be one of the workspace's.
+    let r = call(&c, "create_task", task(None, vec![])).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("demo ("), "{}", text(&r));
+    let r = call(&c, "create_task", task(Some("other"), vec![])).await;
+    assert_eq!(r.is_error, Some(true));
+
+    let back = json(&call(&c, "create_task", task(Some("demo"), vec![])).await);
+    assert_eq!(back["repo"], "demo");
+    let back_id = back["id"].as_str().unwrap().to_string();
+    let front = json(&call(&c, "create_task", task(Some("Web"), vec![back_id.clone()])).await);
+    assert_eq!(
+        (&front["repo"], &front["state"]),
+        (&"web".into(), &"backlog".into())
+    );
+    let front_id = front["id"].as_str().unwrap().to_string();
+
+    call(
+        &c,
+        "wait_for_tasks",
+        serde_json::json!({"ids": [back_id], "timeout_seconds": 20}),
+    )
+    .await;
+    let front = json(&call(&c, "get_task", serde_json::json!({"id": front_id})).await);
+    assert_eq!(
+        front["state"], "backlog",
+        "in review is not enough across repositories"
+    );
+    let m = call(&c, "merge_task", serde_json::json!({"id": back_id})).await;
+    assert!(text(&m).starts_with("merged as"), "{}", text(&m));
+    let r = json(
+        &call(
+            &c,
+            "wait_for_tasks",
+            serde_json::json!({"ids": [front_id], "timeout_seconds": 20}),
+        )
+        .await,
+    );
+    assert_eq!(r["tasks"][0]["state"], "review", "{r}");
+
+    // Tasks of a project outside the workspace stay out of reach.
+    let foreign = rt
+        .create_task(
+            other.id,
+            orch_runtime::NewTask {
+                title: "x".into(),
+                description: "x".into(),
+                agent: "fake".into(),
+                mode: None,
+                depends_on: vec![],
+                model: None,
+                difficulty: None,
+                workspace: None,
+            },
+        )
+        .unwrap();
+    let r = call(
+        &c,
+        "get_task",
+        serde_json::json!({"id": foreign.id.to_string()}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    let list = json(&call(&c, "list_tasks", serde_json::json!({})).await);
+    assert_eq!(list.as_array().unwrap().len(), 2);
+
+    call(
+        &c,
+        "save_handoff",
+        serde_json::json!({"note": "both merged"}),
+    )
+    .await;
+    assert_eq!(rt.handoff(w.id).unwrap().note, "both merged");
     server.shutdown();
 }

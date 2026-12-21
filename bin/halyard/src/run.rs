@@ -6,7 +6,9 @@ use orch_agents::config::{default_config_path, load};
 use orch_core::bus::{BusEvent, EventBus};
 use orch_core::model::{AgentEventKind, AgentKind, Project, ProjectId, Task, TaskId, TaskState};
 use orch_core::store::Store;
-use orch_mcp::launcher::{orchestrator_request, orchestrator_spec, write_claude_mcp_config};
+use orch_mcp::launcher::{
+    Subject, orchestrator_request, orchestrator_spec, write_claude_mcp_config,
+};
 use orch_mcp::{AutoApprove, MergeApprover};
 use orch_runtime::{Runtime, default_db_path, migrate_legacy_data};
 use std::collections::HashMap;
@@ -124,7 +126,15 @@ pub async fn run(
 
     let model = rt.default_model(&agent.name);
     let context = rt.session_context(project.id);
-    let req = orchestrator_request(&project, &agents, cfg_path, goal, None, model, context);
+    let req = orchestrator_request(
+        &Subject::Project(project),
+        &agents,
+        cfg_path,
+        goal,
+        None,
+        model,
+        context,
+    );
     let adapter = adapter_for(orchestrator_spec(&agent));
     let spec = adapter.headless_command(&req);
 

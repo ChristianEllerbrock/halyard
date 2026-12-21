@@ -1,13 +1,18 @@
 //! In-process event bus. The UI, MCP server and runtime all subscribe to it.
 
-use crate::model::{AgentEvent, Project, ProjectId, Task, TaskId};
+use crate::model::{AgentEvent, Project, ProjectId, Scope, Task, TaskId, Workspace, WorkspaceId};
 use tokio::sync::broadcast;
 
 #[derive(Debug, Clone)]
+// Events are few and short-lived; boxing the task would only burden every reader.
+#[allow(clippy::large_enum_variant)]
 pub enum BusEvent {
     ProjectChanged(Project),
     /// A project was removed from Halyard, with its tasks.
     ProjectRemoved(ProjectId),
+    /// A workspace was created, renamed, or its projects changed.
+    WorkspaceChanged(Workspace),
+    WorkspaceRemoved(WorkspaceId),
     /// A task was created or any of its fields changed. Carries the full new value.
     TaskChanged(Task),
     Agent(AgentEvent),
@@ -15,8 +20,9 @@ pub enum BusEvent {
     MergeRequested {
         task_id: TaskId,
     },
-    /// The project's orchestrator saved its handoff note (the end of a wrap-up).
-    HandoffSaved(ProjectId),
+    /// The orchestrator of a project or workspace saved its handoff note (the end of a
+    /// wrap-up).
+    HandoffSaved(Scope),
 }
 
 #[derive(Clone)]

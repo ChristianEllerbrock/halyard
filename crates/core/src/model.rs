@@ -48,6 +48,51 @@ macro_rules! id_type {
 
 id_type!(ProjectId);
 id_type!(TaskId);
+id_type!(WorkspaceId);
+
+/// Several projects that belong together (a frontend and its backend, say), worked on by one
+/// orchestrator. Every task still belongs to one project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Workspace {
+    pub id: WorkspaceId,
+    pub name: String,
+    /// Its projects in the user's order; the orchestrator runs in the first one's folder.
+    pub projects: Vec<ProjectId>,
+    /// Name of the agent acting as the workspace's orchestrator.
+    pub orchestrator_agent: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// What an orchestrator (and the main window) works on: one project, or a workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    Project(ProjectId),
+    Workspace(WorkspaceId),
+}
+
+impl Scope {
+    /// Settings key of one of the scope's values: "project.<id>.<name>" or
+    /// "workspace.<id>.<name>".
+    pub fn key(&self, name: &str) -> String {
+        match self {
+            Scope::Project(id) => format!("project.{id}.{name}"),
+            Scope::Workspace(id) => format!("workspace.{id}.{name}"),
+        }
+    }
+}
+
+impl From<ProjectId> for Scope {
+    fn from(id: ProjectId) -> Self {
+        Scope::Project(id)
+    }
+}
+
+impl From<WorkspaceId> for Scope {
+    fn from(id: WorkspaceId) -> Self {
+        Scope::Workspace(id)
+    }
+}
 
 /// A git repository the user works on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -201,6 +246,10 @@ pub struct Task {
     /// How demanding the orchestrator judged the task (chooses the model); `None`: not said.
     #[serde(default)]
     pub difficulty: Option<Difficulty>,
+    /// The workspace whose orchestrator created the task; `None`: the project's own.
+    /// May name a workspace that was deleted since.
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

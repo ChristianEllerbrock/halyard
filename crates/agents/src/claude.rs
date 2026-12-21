@@ -23,6 +23,7 @@ impl ClaudeAdapter {
                 "--verbose".into(),
             ]);
         }
+        args.extend(crate::dir_args(req));
         if self.spec.auto_approve {
             args.extend(["--permission-mode".into(), "bypassPermissions".into()]);
         }

@@ -3,7 +3,7 @@
 use chrono::{TimeZone, Utc};
 use orch_core::model::*;
 use orch_core::store::{Store, StoreError};
-use orch_core::task_engine::{TaskAction, apply, next_state};
+use orch_core::task_engine::{TaskAction, apply, dependency_met, next_state};
 use std::path::PathBuf;
 
 fn project() -> Project {
@@ -23,6 +23,7 @@ fn task(p: &Project) -> Task {
         project_id: p.id,
         number: 0,
         difficulty: None,
+        workspace_id: None,
         title: "t".into(),
         description: "do it".into(),
         agent: "grok".into(),
@@ -331,4 +332,47 @@ fn tasks_are_numbered_per_project() {
     let t = task(&a);
     assert_eq!(s.insert_task(&t).unwrap(), 3);
     assert_eq!(s.get_task(t.id).unwrap().unwrap().number, 3);
+}
+
+#[test]
+fn a_dependency_in_another_repository_must_be_merged() {
+    let (here, there) = (project(), project());
+    let t = task(&here);
+    let met = |p: &Project, state| dependency_met(&t, &Task { state, ..task(p) });
+    use TaskState::*;
+    assert!(met(&here, Review) && met(&here, Done));
+    assert!(!met(&there, Review) && met(&there, Done));
+    for s in [Backlog, Running, Failed, Cancelled] {
+        assert!(!met(&here, s) && !met(&there, s));
+    }
+}
+
+#[test]
+fn workspaces_keep_their_projects_in_order() {
+    let s = Store::open_in_memory().unwrap();
+    let (a, b) = (project(), project());
+    s.upsert_project(&a).unwrap();
+    s.upsert_project(&b).unwrap();
+    let mut w = Workspace {
+        id: WorkspaceId::new(),
+        name: "shop".into(),
+        projects: vec![b.id, a.id],
+        orchestrator_agent: "claude".into(),
+        created_at: a.created_at,
+    };
+    s.upsert_workspace(&w).unwrap();
+    assert_eq!(s.list_workspaces().unwrap(), [w.clone()]);
+    let t = Task {
+        workspace_id: Some(w.id),
+        ..task(&a)
+    };
+    s.insert_task(&t).unwrap();
+    assert_eq!(s.get_task(t.id).unwrap().unwrap().workspace_id, Some(w.id));
+    // A deleted project leaves; the workspace and a task that names it are independent.
+    s.delete_project(b.id).unwrap();
+    w.projects = vec![a.id];
+    assert_eq!(s.list_workspaces().unwrap(), [w.clone()]);
+    s.delete_workspace(w.id).unwrap();
+    assert!(s.list_workspaces().unwrap().is_empty());
+    s.update_task(&t).unwrap();
 }

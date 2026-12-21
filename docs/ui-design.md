@@ -101,6 +101,18 @@ Clicking a commit (or WIP) in the Graph shows it in the Inspector (`panels/commi
 
 "Remove project…" in the project switcher menu removes the selected project from Halyard after a confirmation dialog: its tasks and their threads are deleted from the database, its tabs close, its orchestrator's MCP server stops. The folder and its git history are never touched. A checkbox, ticked by default, also deletes the tasks' worktrees and `halyard/…` branches; branches that were never merged are listed by name, since their work goes with them. The dialog refuses (and says why) while the project's orchestrator or one of its tasks runs; removal is also refused while a merge waits for approval. See `Runtime::remove_project` and `Workspace::ask_remove_project`.
 
+## Workspaces
+A workspace joins two or more projects (repositories) that belong together, such as a frontend and a backend, under one orchestrator. A project may be in several workspaces. In code, whatever can belong to either is keyed by `orch_core::Scope` (`Project` or `Workspace`): orchestrator, MCP server, handoff, wrap-up text, terminal and tabs.
+- **Switcher:** the menu lists projects, then a "Workspaces" group, then "Add project…", "New workspace…" (needs two projects), "Delete workspace…" (only with a workspace selected) and "Remove project…" (disabled with a workspace selected). `AppModel::select_scope` switches; `select_project` only moves the focus and keeps a workspace that holds the project.
+- **Sidebar:** Board and Settings belong to the workspace. Below them, REPOSITORIES lists each project with Graph, Stats and Settings buttons; a button is highlighted while its tab is displayed. Tasks of all repositories follow, with the repository's name in the second line.
+- **Naming:** task numbers are per project, so within a workspace pills and tab titles name the repository ("shop-backend #1", "Settings · shop-backend"). Use `AppModel::task_label`, `repo_name` and `repo_tab`.
+- **Board:** the tasks of all repositories. Tasks linked by dependencies across repositories show "n of m linked tasks merged" (`links::merge_progress`). A dependency in another repository counts only once it is **merged**; within one repository, review is enough (`task_engine::dependency_met`).
+- **Agents:** each task runs and is merged in one repository. Its agent gets the other repositories as extra folders and is told not to change them; this is an instruction, not a sandbox.
+- **One orchestrator per repository:** an orchestrator does not start while another one that covers the same repository runs. The title bar says which one; the message goes away on switching.
+- **Workspace settings:** a center tab with name, repositories (at least two; the orchestrator starts in the first), wrap-up text, last handoff and Delete. AIs and auto-merge stay in each project's settings.
+- **Deleting** a workspace keeps its projects, tasks and files, and is refused while its orchestrator runs. Removing a project takes it out of its workspaces, deletes a workspace left empty, and is refused while tasks elsewhere wait for its tasks.
+- **Tabs:** a workspace shows its own tabs and those of all its projects; others are put away until their project or workspace is selected.
+
 ## Tab menu
 
 Right-clicking a center tab's title opens Close, Close others, Close to the left, Close to the right and Close all (`crates/app/src/tab_menu.rs`). They act on the tab's group; tabs that cannot close (the Board) stay. A center panel draws its title with `tab_menu::tab_title` and returns no `tab_name`, because the dock's tab bar shows `tab_name` instead of the title when it has one.

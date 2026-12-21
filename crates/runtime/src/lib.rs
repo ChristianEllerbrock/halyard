@@ -7,13 +7,13 @@ use orch_agents::models::{Models, list_models};
 use orch_agents::{AgentAdapter, RunRequest, adapter_for};
 use orch_core::bus::{BusEvent, EventBus};
 use orch_core::model::{
-    AgentEvent, AgentEventKind, AgentMode, AgentSpec, Difficulty, Project, ProjectId, Task, TaskId,
-    TaskState,
+    AgentEvent, AgentEventKind, AgentMode, AgentSpec, Difficulty, Project, ProjectId, Scope, Task,
+    TaskId, TaskState, Workspace, WorkspaceId,
 };
 use orch_core::store::Store;
 use orch_core::task_engine::{self, TaskAction};
 use orch_git::{MergeOutcome, Repo};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, RwLock};
@@ -41,6 +41,8 @@ pub struct NewTask {
     pub model: Option<String>,
     /// How demanding the task is; picks the AI's model for it when `model` is `None`.
     pub difficulty: Option<Difficulty>,
+    /// The workspace whose orchestrator creates the task (`None`: the project's own).
+    pub workspace: Option<WorkspaceId>,
 }
 
 struct Running {
@@ -78,19 +80,11 @@ fn preferred_worker_key(project: ProjectId) -> String {
     format!("project.{project}.preferred_worker")
 }
 
-/// Settings keys of a project's handoff note and when it was saved (RFC 3339).
-fn handoff_key(project: ProjectId) -> String {
-    format!("project.{project}.handoff")
-}
-
-fn handoff_at_key(project: ProjectId) -> String {
-    format!("project.{project}.handoff_at")
-}
-
-/// Settings key of a project's own wrap-up request (unset: [`DEFAULT_WRAP_UP`]).
-fn wrap_up_key(project: ProjectId) -> String {
-    format!("project.{project}.wrap_up")
-}
+/// Settings names (see [`Scope::key`]) of the handoff note, when it was saved (RFC 3339) and
+/// the scope's own wrap-up request (unset: [`default_wrap_up`]).
+const HANDOFF: &str = "handoff";
+const HANDOFF_AT: &str = "handoff_at";
+const WRAP_UP: &str = "wrap_up";
 
 /// What "Wrap up" asks the orchestrator, unless the project has its own text.
 pub const DEFAULT_WRAP_UP: &str = "Wrap up this session: the user is about to close Halyard. \
@@ -102,6 +96,28 @@ it, check the result and merge it. Do not start other new work. \
 half done (tasks in review, failed or not started) and why, decisions made and their reasons, \
 and what to do next. Keep it short and concrete: the next orchestrator starts from this note. \
 3) Tell the user in one line that the wrap-up is done.";
+
+/// [`DEFAULT_WRAP_UP`] for a workspace, whose session may have touched several repositories.
+pub const DEFAULT_WORKSPACE_WRAP_UP: &str = "Wrap up this session: the user is about to close \
+Halyard. \
+1) For every repository this session changed, check that the work is reflected in its \
+documentation (CLAUDE.md, ROADMAP.md, README and similar, whichever exist): what changed, new \
+conventions, known issues, and what the repositories expect of each other. If something is \
+missing or outdated, create an easy task in that repository for a worker to update it, check \
+the result and merge it. Do not start other new work. \
+2) Then call save_handoff with a note for the next session, covering all repositories: what \
+was done, what is open or half done (tasks in review, failed or not started) and why, changes \
+merged in one repository that another still lacks, decisions made and their reasons, and what \
+to do next. Keep it short and concrete: the next orchestrator starts from this note. \
+3) Tell the user in one line that the wrap-up is done.";
+
+/// What "Wrap up" asks when the user set no text of their own.
+pub fn default_wrap_up(scope: Scope) -> &'static str {
+    match scope {
+        Scope::Project(_) => DEFAULT_WRAP_UP,
+        Scope::Workspace(_) => DEFAULT_WORKSPACE_WRAP_UP,
+    }
+}
 
 /// The orchestrator's note for its next session.
 #[derive(Debug, Clone, PartialEq)]
@@ -247,11 +263,72 @@ impl Runtime {
         self.set_setting(&preferred_worker_key(project), agent)
     }
 
-    /// The handoff note the project's last orchestrator session saved, if any.
-    pub fn handoff(&self, project: ProjectId) -> Option<Handoff> {
-        let note = self.setting(&handoff_key(project))?;
+    // ----- workspaces -----
+
+    pub fn workspaces(&self) -> Vec<Workspace> {
+        self.store.list_workspaces().unwrap_or_default()
+    }
+
+    pub fn workspace(&self, id: WorkspaceId) -> Option<Workspace> {
+        self.workspaces().into_iter().find(|w| w.id == id)
+    }
+
+    /// Create a workspace or change its name, projects or orchestrator agent.
+    pub fn save_workspace(&self, w: Workspace) -> Result<Workspace> {
+        let mut projects = Vec::new();
+        for p in &w.projects {
+            self.project(*p)?;
+            if !projects.contains(p) {
+                projects.push(*p);
+            }
+        }
+        let name = w.name.trim().to_string();
+        if name.is_empty() {
+            bail!("the workspace needs a name");
+        }
+        if projects.is_empty() {
+            bail!("a workspace needs at least one project");
+        }
+        let w = Workspace {
+            name,
+            projects,
+            ..w
+        };
+        self.store.upsert_workspace(&w)?;
+        self.bus.publish(BusEvent::WorkspaceChanged(w.clone()));
+        Ok(w)
+    }
+
+    /// Delete a workspace and its settings; its projects and their tasks stay.
+    pub fn remove_workspace(&self, id: WorkspaceId) -> Result<()> {
+        self.store.delete_workspace(id)?;
+        for name in [HANDOFF, HANDOFF_AT, WRAP_UP] {
+            let _ = self.set_setting(&Scope::Workspace(id).key(name), None);
+        }
+        self.bus.publish(BusEvent::WorkspaceRemoved(id));
+        Ok(())
+    }
+
+    /// The projects of a scope, in the workspace's order; read fresh, so a change to the
+    /// workspace applies at once. Empty for a removed scope.
+    pub fn projects_in(&self, scope: impl Into<Scope>) -> Vec<Project> {
+        let ids = match scope.into() {
+            Scope::Project(id) => vec![id],
+            Scope::Workspace(id) => self.workspace(id).map(|w| w.projects).unwrap_or_default(),
+        };
+        ids.into_iter()
+            .filter_map(|id| self.project(id).ok())
+            .collect()
+    }
+
+    // ----- handoff and wrap-up -----
+
+    /// The handoff note the scope's last orchestrator session saved, if any.
+    pub fn handoff(&self, scope: impl Into<Scope>) -> Option<Handoff> {
+        let scope = scope.into();
+        let note = self.setting(&scope.key(HANDOFF))?;
         let saved_at = self
-            .setting(&handoff_at_key(project))
+            .setting(&scope.key(HANDOFF_AT))
             .and_then(|t| DateTime::parse_from_rfc3339(&t).ok())
             .map(|t| t.with_timezone(&Utc))
             .unwrap_or_else(Utc::now);
@@ -259,39 +336,59 @@ impl Runtime {
     }
 
     /// Save the orchestrator's note for its next session (replaces the last one).
-    pub fn save_handoff(&self, project: ProjectId, note: &str) -> Result<Handoff> {
-        self.project(project)?;
+    pub fn save_handoff(&self, scope: impl Into<Scope>, note: &str) -> Result<Handoff> {
+        let scope = scope.into();
+        if self.projects_in(scope).is_empty() {
+            bail!("this project or workspace was removed from Halyard");
+        }
         let note = note.trim();
         if note.is_empty() {
             bail!("the handoff note is empty");
         }
         let saved_at = Utc::now();
-        self.set_setting(&handoff_key(project), Some(note))?;
-        self.set_setting(&handoff_at_key(project), Some(&saved_at.to_rfc3339()))?;
-        self.bus.publish(BusEvent::HandoffSaved(project));
+        self.set_setting(&scope.key(HANDOFF), Some(note))?;
+        self.set_setting(&scope.key(HANDOFF_AT), Some(&saved_at.to_rfc3339()))?;
+        self.bus.publish(BusEvent::HandoffSaved(scope));
         Ok(Handoff {
             note: note.to_string(),
             saved_at,
         })
     }
 
-    /// What "Wrap up" asks the project's orchestrator.
-    pub fn wrap_up_prompt(&self, project: ProjectId) -> String {
-        self.setting(&wrap_up_key(project))
-            .unwrap_or_else(|| DEFAULT_WRAP_UP.to_string())
+    /// What "Wrap up" asks the scope's orchestrator.
+    pub fn wrap_up_prompt(&self, scope: impl Into<Scope>) -> String {
+        let scope = scope.into();
+        self.setting(&scope.key(WRAP_UP))
+            .unwrap_or_else(|| default_wrap_up(scope).to_string())
     }
 
-    /// Set the project's own wrap-up request; `None` or the default text: back to the default.
-    pub fn set_wrap_up_prompt(&self, project: ProjectId, text: Option<&str>) -> Result<()> {
+    /// Set the scope's own wrap-up request; `None` or the default text: back to the default.
+    pub fn set_wrap_up_prompt(&self, scope: impl Into<Scope>, text: Option<&str>) -> Result<()> {
+        let scope = scope.into();
         let text = text
             .map(str::trim)
-            .filter(|t| !t.is_empty() && *t != DEFAULT_WRAP_UP);
-        self.set_setting(&wrap_up_key(project), text)
+            .filter(|t| !t.is_empty() && *t != default_wrap_up(scope));
+        self.set_setting(&scope.key(WRAP_UP), text)
     }
 
-    /// The project's unfinished work as Halyard sees it, one line each: tasks not done or
-    /// cancelled, and uncommitted files in the project.
-    pub fn open_work(&self, project: ProjectId) -> Vec<String> {
+    /// The scope's unfinished work as Halyard sees it, one line each: tasks not done or
+    /// cancelled, and uncommitted files. A workspace's lines start with the repository.
+    pub fn open_work(&self, scope: impl Into<Scope>) -> Vec<String> {
+        let scope = scope.into();
+        let mut lines = Vec::new();
+        for project in self.projects_in(scope) {
+            let own = self.open_work_of(project.id);
+            match scope {
+                Scope::Project(_) => lines.extend(own),
+                Scope::Workspace(_) => {
+                    lines.extend(own.into_iter().map(|l| format!("{} {l}", project.name)))
+                }
+            }
+        }
+        lines
+    }
+
+    fn open_work_of(&self, project: ProjectId) -> Vec<String> {
         let mut tasks = self.store.list_tasks(project).unwrap_or_default();
         tasks.sort_by_key(|t| t.number);
         let mut lines: Vec<String> = tasks
@@ -326,16 +423,17 @@ impl Runtime {
 
     /// What a new orchestrator session is told about the last one: its handoff note and the
     /// open work Halyard knows of. `None` when there is neither.
-    pub fn session_context(&self, project: ProjectId) -> Option<String> {
+    pub fn session_context(&self, scope: impl Into<Scope>) -> Option<String> {
+        let scope = scope.into();
         let mut parts = Vec::new();
-        if let Some(h) = self.handoff(project) {
+        if let Some(h) = self.handoff(scope) {
             parts.push(format!(
                 "Handoff from the last session (saved {}):\n{}",
                 h.saved_at.with_timezone(&Local).format("%-d %b %Y, %H:%M"),
                 h.note
             ));
         }
-        let open = self.open_work(project);
+        let open = self.open_work(scope);
         if !open.is_empty() {
             parts.push(format!(
                 "Open work Halyard knows of:\n{}",
@@ -422,8 +520,10 @@ impl Runtime {
             let d = self
                 .task(*dep)
                 .with_context(|| format!("dependency {dep}"))?;
-            if d.project_id != project_id {
-                bail!("dependency {dep} belongs to another project");
+            if d.project_id != project_id && !self.share_workspace(d.project_id, project_id) {
+                bail!(
+                    "dependency {dep} belongs to a project that shares no workspace with this one"
+                );
             }
         }
         let model = new
@@ -474,6 +574,7 @@ impl Runtime {
             merged_commit: None,
             model,
             difficulty: new.difficulty,
+            workspace_id: new.workspace,
             created_at: now,
             updated_at: now,
         };
@@ -482,17 +583,23 @@ impl Runtime {
         Ok(task)
     }
 
-    /// Start every Backlog task of the project whose dependencies are all Review or Done.
+    fn share_workspace(&self, a: ProjectId, b: ProjectId) -> bool {
+        self.workspaces()
+            .iter()
+            .any(|w| w.projects.contains(&a) && w.projects.contains(&b))
+    }
+
+    /// Start every Backlog task of the project whose dependencies are all met (see
+    /// [`task_engine::dependency_met`]).
     /// Returns the started tasks.
     pub fn start_ready(self: &Arc<Self>, project_id: ProjectId) -> Result<Vec<Task>> {
         let tasks = self.store.list_tasks(project_id)?;
-        let state_of: HashMap<TaskId, TaskState> = tasks.iter().map(|t| (t.id, t.state)).collect();
         let mut started = Vec::new();
         for t in tasks.iter().filter(|t| t.state == TaskState::Backlog) {
-            let ready = t
-                .depends_on
-                .iter()
-                .all(|d| matches!(state_of.get(d), Some(TaskState::Review | TaskState::Done)));
+            let ready = t.depends_on.iter().all(|d| {
+                self.task(*d)
+                    .is_ok_and(|d| task_engine::dependency_met(t, &d))
+            });
             if ready {
                 match self.start_task(t.id) {
                     Ok(t) => started.push(t),
@@ -514,8 +621,43 @@ impl Runtime {
     /// Create the worktree (first run) and launch the agent with the task description.
     pub fn start_task(self: &Arc<Self>, id: TaskId) -> Result<Task> {
         let task = self.task(id)?;
-        let prompt = task.description.clone();
+        let mut prompt = task.description.clone();
+        if let Some(note) = self.workspace_note(&task) {
+            prompt.push_str("\n\n");
+            prompt.push_str(&note);
+        }
         self.launch(task, prompt, None)
+    }
+
+    /// The workspace's other projects, for a task its orchestrator created.
+    fn siblings(&self, task: &Task) -> Vec<Project> {
+        task.workspace_id
+            .map(|w| self.projects_in(w))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| p.id != task.project_id)
+            .collect()
+    }
+
+    /// Tells a workspace task's agent where the other repositories are and that they are
+    /// only for reading.
+    fn workspace_note(&self, task: &Task) -> Option<String> {
+        let siblings = self.siblings(task);
+        if siblings.is_empty() {
+            return None;
+        }
+        let own = self.project(task.project_id).ok()?.name;
+        let list = siblings
+            .iter()
+            .map(|p| format!("- {}: {}", p.name, p.root.display()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(format!(
+            "Your working directory is a worktree of the repository \"{own}\": change files only \
+             there. These repositories belong to the same product. Read them where you need to \
+             know how they work, but never change, commit or run anything that writes in them:\n\
+             {list}"
+        ))
     }
 
     /// Send a follow-up message to a task in Review: resumes the agent's session.
@@ -564,6 +706,7 @@ impl Runtime {
             mcp_config: None,
             system_prompt: None,
             model: task.model.clone(),
+            extra_dirs: self.siblings(&task).into_iter().map(|p| p.root).collect(),
         };
         let (cancel_tx, cancel_rx) = oneshot::channel();
         self.running.lock().expect("running lock").insert(
@@ -897,7 +1040,7 @@ impl Runtime {
 
     /// Merge a task in Review into the project's current branch, then remove its worktree
     /// and branch. On conflict, the task stays in Review and the conflict is returned.
-    pub fn merge_task(&self, id: TaskId) -> Result<MergeOutcome> {
+    pub fn merge_task(self: &Arc<Self>, id: TaskId) -> Result<MergeOutcome> {
         let mut task = self.task(id)?;
         if task.state != TaskState::Review {
             bail!(
@@ -943,7 +1086,36 @@ impl Runtime {
             task.updated_at = Utc::now();
             self.save(&task)?;
         }
+        if let Err(e) = self.start_waiting_elsewhere(&task) {
+            tracing::warn!(task = %id, "starting tasks that waited for the merge failed: {e:#}");
+        }
         Ok(outcome)
+    }
+
+    /// Tasks in Backlog of other projects that depend on a task of `project`.
+    fn waiting_elsewhere(&self, project: ProjectId, on: &[TaskId]) -> Result<Vec<Task>> {
+        let mut waiting = Vec::new();
+        for p in self.store.list_projects()? {
+            if p.id != project {
+                waiting.extend(self.store.list_tasks(p.id)?.into_iter().filter(|t| {
+                    t.state == TaskState::Backlog && t.depends_on.iter().any(|d| on.contains(d))
+                }));
+            }
+        }
+        Ok(waiting)
+    }
+
+    /// A merge is what tasks in a workspace's other repositories wait for: start them.
+    fn start_waiting_elsewhere(self: &Arc<Self>, merged: &Task) -> Result<()> {
+        let projects: BTreeSet<ProjectId> = self
+            .waiting_elsewhere(merged.project_id, &[merged.id])?
+            .into_iter()
+            .map(|t| t.project_id)
+            .collect();
+        for p in projects {
+            self.start_ready(p)?;
+        }
+        Ok(())
     }
 
     /// Wait until every task is settled (Review/Done/Failed/Cancelled) or the timeout passes.
@@ -1010,6 +1182,23 @@ impl Runtime {
                 list_some(&running, 8)
             );
         }
+        let ids: Vec<TaskId> = tasks.iter().map(|t| t.id).collect();
+        let waiting: Vec<String> = self
+            .waiting_elsewhere(project, &ids)?
+            .into_iter()
+            .map(|t| t.title)
+            .collect();
+        if !waiting.is_empty() {
+            bail!(
+                "tasks in other projects wait for this project's tasks; cancel them first: {}",
+                list_some(&waiting, 8)
+            );
+        }
+        let workspaces: Vec<Workspace> = self
+            .workspaces()
+            .into_iter()
+            .filter(|w| w.projects.contains(&project))
+            .collect();
         let mut problems = Vec::new();
         if clean_git {
             match Repo::open(&p.root) {
@@ -1038,13 +1227,22 @@ impl Runtime {
             auto_merge_key(project),
             workers_key(project),
             preferred_worker_key(project),
-            handoff_key(project),
-            handoff_at_key(project),
-            wrap_up_key(project),
+            Scope::Project(project).key(HANDOFF),
+            Scope::Project(project).key(HANDOFF_AT),
+            Scope::Project(project).key(WRAP_UP),
         ] {
             let _ = self.set_setting(&key, None);
         }
         self.bus.publish(BusEvent::ProjectRemoved(project));
+        // Its workspaces go on with their other projects; one left empty goes too.
+        for mut w in workspaces {
+            w.projects.retain(|p| *p != project);
+            if w.projects.is_empty() {
+                self.remove_workspace(w.id)?;
+            } else {
+                self.save_workspace(w)?;
+            }
+        }
         Ok(problems)
     }
 

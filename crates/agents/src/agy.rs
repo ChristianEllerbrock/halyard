@@ -26,6 +26,7 @@ impl AgyAdapter {
         } else if !prompt.is_empty() {
             args.extend(["-i".into(), prompt]);
         }
+        args.extend(crate::dir_args(req));
         if self.spec.auto_approve {
             args.push("--dangerously-skip-permissions".into());
         }
@@ -60,6 +61,7 @@ impl AgentAdapter for AgyAdapter {
     /// the print-mode command line and are left out.
     fn acp_command(&self, req: &RunRequest) -> Option<CommandSpec> {
         let mut args = vec!["acp".to_string()];
+        args.extend(crate::dir_args(req));
         if self.spec.auto_approve {
             args.push("--dangerously-skip-permissions".into());
         }

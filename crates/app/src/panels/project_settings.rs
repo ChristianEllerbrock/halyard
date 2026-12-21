@@ -1,5 +1,6 @@
 //! Center tab: one project's settings: which AIs take its tasks, the wrap-up, auto-merge.
 
+use crate::panels::wrap_up::WrapUpSection;
 use crate::state::{AppModel, CenterView, OpenTarget};
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
@@ -8,9 +9,7 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dock::Panel;
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::text::TextView;
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
@@ -24,8 +23,7 @@ pub struct ProjectSettingsPanel {
     model: Entity<AppModel>,
     focus_handle: FocusHandle,
     error: Option<String>,
-    /// What "Wrap up" asks the orchestrator; saved when the field loses focus.
-    wrap_up: Entity<TextareaState>,
+    wrap_up: Entity<WrapUpSection>,
 }
 
 impl ProjectSettingsPanel {
@@ -36,20 +34,7 @@ impl ProjectSettingsPanel {
     pub fn new(project: ProjectId, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = AppModel::global(cx);
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
-        let text = model.read(cx).wrap_up_prompt(project);
-        let wrap_up = cx.new(|cx| TextareaState::new(window, cx).default_value(text));
-        cx.subscribe(&wrap_up, |this, input, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Blur) {
-                let text = input.read(cx).value().to_string();
-                let project = this.project;
-                let res = this
-                    .model
-                    .update(cx, |m, cx| m.set_wrap_up_prompt(project, Some(&text), cx));
-                this.error = res.err().map(|e| e.to_string());
-                cx.notify();
-            }
-        })
-        .detach();
+        let wrap_up = cx.new(|cx| WrapUpSection::new(project.into(), window, cx));
         Self {
             project,
             model,
@@ -57,18 +42,6 @@ impl ProjectSettingsPanel {
             error: None,
             wrap_up,
         }
-    }
-
-    fn reset_wrap_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let project = self.project;
-        let res = self
-            .model
-            .update(cx, |m, cx| m.set_wrap_up_prompt(project, None, cx));
-        self.error = res.err().map(|e| e.to_string());
-        let text = self.model.read(cx).wrap_up_prompt(project);
-        self.wrap_up
-            .update(cx, |i, cx| i.set_value(text, window, cx));
-        cx.notify();
     }
 
     fn view(&self) -> CenterView {
@@ -104,7 +77,11 @@ impl gpui_kit::base::dock::Panel for ProjectSettingsPanel {
 impl Panel for ProjectSettingsPanel {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let closable = gpui_kit::base::dock::Panel::closable(self, cx);
-        crate::tab_menu::tab_title(SharedString::from("Settings"), cx.entity_id(), closable)
+        crate::tab_menu::tab_title(
+            SharedString::from(self.model.read(cx).repo_tab(self.project, "Settings")),
+            cx.entity_id(),
+            closable,
+        )
     }
 }
 
@@ -138,7 +115,6 @@ impl Render for ProjectSettingsPanel {
         };
         let (name, path) = (p.name.clone(), p.root.display().to_string());
         let auto = m.auto_merge(project);
-        let handoff = m.handoff(project);
         let agents: Vec<String> = m.agents().into_iter().map(|a| a.name).collect();
         let workers = m.workers(project);
         let preferred = m.preferred_worker(project);
@@ -265,68 +241,7 @@ impl Render for ProjectSettingsPanel {
                              and easy tasks are set in Settings \u{2192} AIs.",
                         )),
                 )
-                .child(section("WRAP-UP"))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_sm()
-                                .child("What \u{201c}Wrap up\u{201d} asks the orchestrator"),
-                        )
-                        .child(Textarea::new(&self.wrap_up).h(px(150.)))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    Button::new("wrap-up-reset")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Reset to default")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.reset_wrap_up(window, cx)
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("Saved when you leave the field."),
-                                ),
-                        )
-                        .child(div().text_sm().text_color(theme.muted_foreground).child(
-                            "Use Wrap up in the title bar while the orchestrator runs. When you \
-                             quit after the orchestrator has worked, Halyard offers to wrap up \
-                             first. The orchestrator ends with a handoff note, which the next \
-                             new session gets with its instructions, together with the open \
-                             work Halyard knows of.",
-                        ))
-                        .child(div().pt_1().text_sm().child(match &handoff {
-                            Some(h) => format!(
-                                "Last handoff, saved {}",
-                                h.saved_at
-                                    .with_timezone(&chrono::Local)
-                                    .format("%-d %b %Y, %H:%M")
-                            ),
-                            None => "No handoff saved yet.".to_string(),
-                        }))
-                        .when_some(handoff, |d, h| {
-                            d.child(
-                                div()
-                                    .p_3()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .text_sm()
-                                    .child(TextView::markdown("handoff-note", h.note)),
-                            )
-                        }),
-                )
+                .child(self.wrap_up.clone())
                 .child(section("MERGING"))
                 .child(
                     div()

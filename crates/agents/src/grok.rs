@@ -20,6 +20,7 @@ impl GrokAdapter {
             args.extend(["--output-format".into(), "stream-json".into()]);
         }
         args.extend(["--cwd".into(), req.cwd.to_string_lossy().into_owned()]);
+        args.extend(crate::dir_args(req));
         if self.spec.auto_approve {
             args.push("--always-approve".into());
         }

@@ -29,6 +29,17 @@ pub struct RunRequest {
     pub system_prompt: Option<String>,
     /// The model to run (`--model`); the CLI's default when `None`.
     pub model: Option<String>,
+    /// Folders outside `cwd` the agent may also look into (a workspace's other repositories).
+    pub extra_dirs: Vec<PathBuf>,
+}
+
+/// `--add-dir <dir>` per extra folder; all three CLIs take it. Must not come right before a
+/// positional prompt: claude's takes every following value.
+pub(crate) fn dir_args(req: &RunRequest) -> Vec<String> {
+    req.extra_dirs
+        .iter()
+        .flat_map(|d| ["--add-dir".to_string(), d.to_string_lossy().into_owned()])
+        .collect()
 }
 
 /// `--model <m>` for a request that names one. Comes after the agent's `extra_args`, so a

@@ -1,5 +1,5 @@
-//! Kanban board of the selected project's tasks.
-// Not wired into the workspace yet.
+//! Kanban board of the tasks of the selected project, or of all projects of the selected
+//! workspace.
 
 use crate::format::fmt_tokens;
 use crate::panels::tool_view::{self, ToolKind};
@@ -18,6 +18,7 @@ use gpui_kit::gpui::{
     StatefulInteractiveElement as _, Styled as _, Window, div, font, px,
 };
 use orch_core::model::{AgentEventKind, Task, TaskId, TaskState};
+use orch_core::task_engine::dependency_met;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -71,12 +72,6 @@ fn truncate(s: &str, n: usize) -> String {
     }
 }
 
-/// A dependency is satisfied once its task is in review or done: that is when
-/// the runtime starts the dependent.
-fn satisfied(state: TaskState) -> bool {
-    matches!(state, TaskState::Review | TaskState::Done)
-}
-
 /// Status text of a queued card, from the titles of its unsatisfied dependencies.
 fn waiting_text(unsatisfied_titles: &[&str]) -> String {
     match unsatisfied_titles {
@@ -95,7 +90,8 @@ fn chip_title(title: &str) -> String {
     }
 }
 
-type TaskInfo = HashMap<TaskId, (String, Lane, TaskState)>;
+/// The board's tasks and what they depend on (which may be in a project not shown).
+type TaskInfo = HashMap<TaskId, (Task, Lane)>;
 
 fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\'])
@@ -219,6 +215,7 @@ impl BoardPanel {
         lane: Lane,
         info: &TaskInfo,
         dependents: &HashMap<TaskId, Vec<TaskId>>,
+        linked: Option<(usize, usize)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = task.id;
@@ -231,14 +228,12 @@ impl BoardPanel {
         } else {
             None
         };
-        let deps: Vec<(TaskId, &String, TaskState, Lane)> = task
+        // (id, title, whether it no longer holds this task back, lane)
+        let deps: Vec<(TaskId, &str, bool, Lane)> = task
             .depends_on
             .iter()
-            .filter_map(|d| info.get(d).map(|(t, l, st)| (*d, t, *st, *l)))
-            .collect();
-        let deps_status: Vec<(TaskId, &str, TaskState)> = deps
-            .iter()
-            .map(|(d, t, st, _)| (*d, t.as_str(), *st))
+            .filter_map(|d| info.get(d))
+            .map(|(d, l)| (d.id, d.title.as_str(), dependency_met(task, d), *l))
             .collect();
         let status = match lane {
             Lane::Working => live
@@ -261,10 +256,10 @@ impl BoardPanel {
             }
             .into(),
             Lane::Queued => {
-                let titles: Vec<&str> = deps_status
+                let titles: Vec<&str> = deps
                     .iter()
-                    .filter(|(_, _, st)| !satisfied(*st))
-                    .map(|(_, t, _)| *t)
+                    .filter(|(_, _, met, _)| !met)
+                    .map(|(_, t, ..)| *t)
                     .collect();
                 waiting_text(&titles)
             }
@@ -293,6 +288,23 @@ impl BoardPanel {
         let avatar_bg = crate::format::lane_color(hash, theme);
         let muted = theme.muted_foreground;
         let model = self.model.clone();
+
+        // In a workspace the repository goes with the number, on its own line.
+        let repo = self.model.read(cx).repo_name(task.project_id);
+        let label = self.model.read(cx).task_label(task);
+        let title = div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD)
+            .line_clamp(2)
+            .text_ellipsis()
+            .child(truncate(&task.title, 80));
+        let (title, title_below) = match repo {
+            Some(_) => (div().flex_1(), Some(title.flex_none().pl(px(28.)))),
+            None => (title, None),
+        };
 
         let mut meta: Vec<String> = Vec::new();
         if let Some(d) = task.difficulty {
@@ -341,20 +353,11 @@ impl BoardPanel {
                         div()
                             .flex_none()
                             .pt(px(1.))
-                            .child(crate::format::number_pill(task.number, theme)),
+                            .child(crate::format::number_pill(label, theme)),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .line_clamp(2)
-                            .text_ellipsis()
-                            .child(truncate(&task.title, 80)),
-                    ),
+                    .child(title),
             )
+            .children(title_below)
             .when_some(task.branch.clone(), |el, b| {
                 el.child(
                     div()
@@ -389,6 +392,21 @@ impl BoardPanel {
                         .children(meta),
                 )
             })
+            // Tasks linked across repositories: how far their merges are.
+            .when_some(linked, |el, (merged, total)| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .pl(px(28.))
+                        .text_xs()
+                        .text_color(if merged > 0 { theme.warning } else { muted })
+                        .child(Icon::new(IconName::GitMerge).xsmall())
+                        .child(format!("{merged} of {total} linked tasks merged")),
+                )
+            })
             .when(!deps.is_empty(), |el| {
                 let chip_bg = theme.muted;
                 let mut row = div()
@@ -400,9 +418,8 @@ impl BoardPanel {
                     .pl(px(28.))
                     .text_xs()
                     .child(div().text_color(muted).child("after"));
-                for (dep_id, title, state, dep_lane) in deps.iter().take(3) {
-                    let dep_id = *dep_id;
-                    let done = satisfied(*state);
+                for (dep_id, title, done, dep_lane) in deps.iter().take(3) {
+                    let (dep_id, done) = (*dep_id, *done);
                     let m = self.model.clone();
                     row = row.child(
                         div()
@@ -541,7 +558,7 @@ impl BoardPanel {
 impl Render for BoardPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.model.read(cx);
-        let Some(project) = model.selected_project() else {
+        if model.scope().is_none() {
             return div()
                 .size_full()
                 .flex()
@@ -550,18 +567,23 @@ impl Render for BoardPanel {
                 .text_color(cx.theme().muted_foreground)
                 .child("Add a project to get started")
                 .into_any_element();
-        };
+        }
         let mut tasks: Vec<(Task, Lane)> = model
-            .tasks_of(project)
+            .visible_tasks()
             .into_iter()
             .map(|t| (t.clone(), Lane::of(t, model.merge_pending(t.id))))
             .collect();
         let empty = tasks.is_empty();
         tasks.sort_by_key(|(t, _)| t.created_at);
-        let info: TaskInfo = tasks
-            .iter()
-            .map(|(t, l)| (t.id, (t.title.clone(), *l, t.state)))
-            .collect();
+        let mut info: TaskInfo = tasks.iter().map(|(t, l)| (t.id, (t.clone(), *l))).collect();
+        for d in tasks.iter().flat_map(|(t, _)| &t.depends_on) {
+            if !info.contains_key(d)
+                && let Some(t) = model.task(*d)
+            {
+                info.insert(*d, (t.clone(), Lane::of(t, model.merge_pending(*d))));
+            }
+        }
+        let linked = crate::links::merge_progress(info.values().map(|(t, _)| t));
         let mut dependents: HashMap<TaskId, Vec<TaskId>> = HashMap::new();
         for (t, _) in &tasks {
             for d in &t.depends_on {
@@ -595,7 +617,7 @@ impl Render for BoardPanel {
             }
             let cards: Vec<_> = items
                 .into_iter()
-                .map(|(t, l)| self.card(t, *l, &info, &dependents, cx))
+                .map(|(t, l)| self.card(t, *l, &info, &dependents, linked.get(&t.id).copied(), cx))
                 .collect();
             let dot = lane_color(lane, cx.theme());
             lanes = lanes.child(
@@ -732,20 +754,6 @@ mod tests {
             message: "boom".into(),
         };
         assert_eq!(activity_line(&error).as_deref(), Some("boom"));
-    }
-
-    #[test]
-    fn only_review_and_done_satisfy_a_dependency() {
-        assert!(satisfied(TaskState::Review));
-        assert!(satisfied(TaskState::Done));
-        for s in [
-            TaskState::Backlog,
-            TaskState::Running,
-            TaskState::Failed,
-            TaskState::Cancelled,
-        ] {
-            assert!(!satisfied(s));
-        }
     }
 
     #[test]

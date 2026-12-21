@@ -8,7 +8,7 @@
 
 use crate::panels::{
     BoardPanel, CodePanel, DiffPanel, HistoryPanel, InspectorPanel, ProjectSettingsPanel,
-    ProjectsPanel, StatsPanel, TerminalPanel, ThreadPanel,
+    ProjectsPanel, StatsPanel, TerminalPanel, ThreadPanel, WorkspaceSettingsPanel,
 };
 use crate::state::{AppModel, OpenTarget};
 use gpui_kit::base::dock::{
@@ -16,7 +16,7 @@ use gpui_kit::base::dock::{
 };
 use gpui_kit::component::dock::panel_handle;
 use gpui_kit::gpui::{App, AppContext as _};
-use orch_core::model::{ProjectId, TaskId};
+use orch_core::model::{ProjectId, TaskId, WorkspaceId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,6 +31,9 @@ pub struct SavedLayout {
     pub dock: DockAreaState,
     /// The project whose tabs are in `dock`; selected again on start.
     pub shown_project: Option<ProjectId>,
+    /// The workspace selected with it, whose projects' tabs are all in `dock`.
+    #[serde(default)]
+    pub shown_workspace: Option<WorkspaceId>,
     /// Tabs of the other projects, out of the dock until their project is selected.
     #[serde(default)]
     pub stashed: Vec<SavedTab>,
@@ -52,6 +55,11 @@ pub struct ThreadInfo {
 #[derive(Serialize, Deserialize)]
 pub struct ProjectInfo {
     pub project: ProjectId,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct WorkspaceInfo {
+    pub workspace: WorkspaceId,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -112,6 +120,9 @@ pub fn restorable(state: &PanelState, model: &AppModel) -> bool {
         "thread" => info::<ThreadInfo>(state).is_some_and(|i| has_task(i.task)),
         "history" => info::<ProjectInfo>(state).is_some_and(|i| has_project(i.project)),
         "project_settings" => info::<ProjectInfo>(state).is_some_and(|i| has_project(i.project)),
+        "workspace_settings" => {
+            info::<WorkspaceInfo>(state).is_some_and(|i| model.workspace(i.workspace).is_some())
+        }
         "stats" => info::<ProjectInfo>(state).is_some_and(|i| has_project(i.project)),
         "code" => info::<FileInfo>(state).is_some_and(|i| has_project(i.project)),
         "diff" => info::<DiffInfo>(state).is_some_and(|i| match i.target {
@@ -122,6 +133,7 @@ pub fn restorable(state: &PanelState, model: &AppModel) -> bool {
             | OpenTarget::ProjectSettings { project }
             | OpenTarget::Stats { project } => has_project(project),
             OpenTarget::TaskDiff { task } => has_task(task),
+            OpenTarget::WorkspaceSettings { workspace } => model.workspace(workspace).is_some(),
             OpenTarget::Board => true,
         }),
         _ => false,
@@ -262,12 +274,14 @@ pub fn write(layout: &SavedLayout) {
 pub fn new_layout(
     dock: DockAreaState,
     shown_project: Option<ProjectId>,
+    shown_workspace: Option<WorkspaceId>,
     stashed: Vec<SavedTab>,
 ) -> SavedLayout {
     SavedLayout {
         version: LAYOUT_VERSION,
         dock,
         shown_project,
+        shown_workspace,
         stashed,
     }
 }
@@ -304,6 +318,12 @@ pub fn register(cx: &mut App) {
             .map(|i| i.project)
             .unwrap_or_default();
         panel_handle(cx.new(|cx| ProjectSettingsPanel::new(project, window, cx)))
+    });
+    register_panel(cx, "workspace_settings", |ctx, window, cx| {
+        let workspace = info::<WorkspaceInfo>(ctx.state())
+            .map(|i| i.workspace)
+            .unwrap_or_default();
+        panel_handle(cx.new(|cx| WorkspaceSettingsPanel::new(workspace, window, cx)))
     });
     register_panel(cx, "stats", |ctx, window, cx| {
         let project = info::<ProjectInfo>(ctx.state())
@@ -478,6 +498,7 @@ mod tests {
                 ),
                 ..Default::default()
             },
+            None,
             None,
             vec![],
         );

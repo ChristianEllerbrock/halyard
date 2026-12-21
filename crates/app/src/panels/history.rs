@@ -814,8 +814,9 @@ impl Render for DragGhost {
 }
 
 impl HistoryPanel {
-    fn tab_label(&self, _: &App) -> Option<SharedString> {
-        Some("Graph".into())
+    fn tab_label(&self, cx: &App) -> Option<SharedString> {
+        let label = self.model.read(cx).repo_tab(self.project, "Graph");
+        Some(label.into())
     }
 }
 

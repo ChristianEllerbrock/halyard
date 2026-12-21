@@ -73,7 +73,11 @@ impl gpui_kit::base::dock::Panel for StatsPanel {
 impl Panel for StatsPanel {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let closable = gpui_kit::base::dock::Panel::closable(self, cx);
-        crate::tab_menu::tab_title(SharedString::from("Stats"), cx.entity_id(), closable)
+        crate::tab_menu::tab_title(
+            SharedString::from(self.model.read(cx).repo_tab(self.project, "Stats")),
+            cx.entity_id(),
+            closable,
+        )
     }
 }
 

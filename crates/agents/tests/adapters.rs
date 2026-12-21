@@ -237,6 +237,24 @@ fn req() -> RunRequest {
         mcp_config: Some("/tmp/mcp.json".into()),
         system_prompt: Some("You orchestrate.".into()),
         model: None,
+        extra_dirs: vec![],
+    }
+}
+
+#[test]
+fn extra_folders_come_before_another_flag() {
+    for kind in [AgentKind::Claude, AgentKind::Grok, AgentKind::Agy] {
+        let a = adapter_for(spec(kind, "x"));
+        let r = RunRequest {
+            extra_dirs: vec!["/src/api".into(), "/src/web".into()],
+            ..req()
+        };
+        for c in [a.headless_command(&r), a.interactive_command(&r)] {
+            assert!(has_pair(&c.args, "--add-dir", "/src/api"), "{:?}", c.args);
+            let last = c.args.iter().position(|a| a == "/src/web").unwrap();
+            // claude would take a prompt that follows as one more folder.
+            assert!(c.args[last + 1].starts_with("--"), "{:?}", c.args);
+        }
     }
 }
 

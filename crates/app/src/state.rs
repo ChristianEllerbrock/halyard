@@ -6,19 +6,23 @@
 //! and are forwarded onto the GPUI thread.
 
 use crate::graph_columns::GraphColumns;
+use crate::panels::TerminalPanel;
 use crate::run_clock::RunClock;
 use crate::tab_menu::CloseTabs;
 use anyhow::{Context as _, Result, anyhow};
 use gpui_kit::base::dock::PanelId;
-use gpui_kit::gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global};
+use gpui_kit::gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global, WeakEntity};
 use orch_agents::adapter_for;
 use orch_agents::mcp_link::{self, McpLink};
 use orch_core::bus::{BusEvent, EventBus};
 use orch_core::model::{
-    AgentEvent, AgentSpec, Difficulty, Project, ProjectId, Task, TaskId, TaskState,
+    AgentEvent, AgentSpec, Difficulty, Project, ProjectId, Scope, Task, TaskId, TaskState,
+    Workspace, WorkspaceId,
 };
 use orch_core::store::Store;
-use orch_mcp::launcher::{orchestrator_request, orchestrator_spec, write_claude_mcp_config};
+use orch_mcp::launcher::{
+    Subject, orchestrator_request, orchestrator_spec, write_claude_mcp_config,
+};
 use orch_mcp::{McpServer, MergeApprover};
 use orch_pty::SpawnOptions;
 use orch_runtime::{Runtime, default_db_path, migrate_legacy_data};
@@ -55,12 +59,14 @@ pub enum ModelEvent {
     AskInitRepo(PathBuf),
     /// A project was removed from Halyard: its tabs close.
     ProjectRemoved(ProjectId),
+    /// A workspace was deleted: its tabs close.
+    WorkspaceRemoved(WorkspaceId),
     /// The Graph tabs' columns changed.
     GraphColumnsChanged,
     /// A tab changed what it saves in the layout (e.g. a Markdown file's preview).
     TabStateChanged,
-    /// The project's orchestrator saved its handoff note: a wrap-up is done.
-    HandoffSaved(ProjectId),
+    /// The orchestrator of a project or workspace saved its handoff note: a wrap-up is done.
+    HandoffSaved(Scope),
 }
 
 /// What the displayed center tab shows. Sidebars highlight only the row whose view this
@@ -120,6 +126,8 @@ pub enum OpenTarget {
     ProjectSettings { project: ProjectId },
     /// The project's token and cost totals.
     Stats { project: ProjectId },
+    /// A workspace's settings page.
+    WorkspaceSettings { workspace: WorkspaceId },
     /// The board, which always shows the selected project.
     Board,
 }
@@ -154,7 +162,7 @@ impl MergeApprover for UiApprover {
     }
 }
 
-/// A live orchestrator for a project: its MCP server, kept while Halyard runs.
+/// A live orchestrator for a project or workspace: its MCP server, kept while Halyard runs.
 pub struct OrchestratorSession {
     pub server: McpServer,
     /// When the server was started (the first orchestrator start in this run of Halyard).
@@ -166,13 +174,18 @@ pub struct AppModel {
     tokio: tokio::runtime::Runtime,
     projects: Vec<Project>,
     tasks: HashMap<TaskId, Task>,
+    workspaces: Vec<Workspace>,
+    /// The project in focus; with a workspace selected, the one of its projects last used.
     selected_project: Option<ProjectId>,
+    selected_workspace: Option<WorkspaceId>,
     selected_task: Option<TaskId>,
     selected_commit: Option<CommitSelection>,
     center_view: Option<CenterView>,
     pending_merges: HashMap<TaskId, oneshot::Sender<bool>>,
     approvals: mpsc::UnboundedSender<MergeRequest>,
-    orchestrators: HashMap<ProjectId, OrchestratorSession>,
+    orchestrators: HashMap<Scope, OrchestratorSession>,
+    /// The orchestrators' terminals (owned by the main window).
+    terminals: HashMap<Scope, WeakEntity<TerminalPanel>>,
     /// How long each task's agent has worked.
     clocks: HashMap<TaskId, RunClock>,
     /// The Graph tabs' columns (shared, saved in the settings table).
@@ -202,6 +215,7 @@ impl AppModel {
         let rt = Runtime::new(store.clone(), EventBus::default(), agents);
 
         let projects = store.list_projects()?;
+        let workspaces = store.list_workspaces()?;
         let mut tasks = HashMap::new();
         let mut clocks: HashMap<TaskId, RunClock> = HashMap::new();
         for p in &projects {
@@ -240,13 +254,16 @@ impl AppModel {
             tokio,
             projects,
             tasks,
+            workspaces,
             selected_project,
+            selected_workspace: None,
             selected_task: None,
             selected_commit: None,
             center_view: None,
             pending_merges: HashMap::new(),
             approvals,
             orchestrators: HashMap::new(),
+            terminals: HashMap::new(),
             clocks,
             graph_columns,
             _save_columns: None,
@@ -304,6 +321,8 @@ impl AppModel {
                 cx.emit(ModelEvent::ProjectsChanged);
             }
             BusEvent::ProjectRemoved(id) => self.forget_project(id, cx),
+            BusEvent::WorkspaceChanged(w) => self.put_workspace(w, cx),
+            BusEvent::WorkspaceRemoved(id) => self.forget_workspace(id, cx),
             BusEvent::TaskChanged(t) => {
                 let id = t.id;
                 self.tasks.insert(id, t);
@@ -314,8 +333,8 @@ impl AppModel {
                 cx.emit(ModelEvent::Agent(e))
             }
             BusEvent::MergeRequested { task_id } => cx.emit(ModelEvent::MergeRequested(task_id)),
-            BusEvent::HandoffSaved(project) => {
-                cx.emit(ModelEvent::HandoffSaved(project));
+            BusEvent::HandoffSaved(scope) => {
+                cx.emit(ModelEvent::HandoffSaved(scope));
                 cx.notify();
             }
         }
@@ -402,6 +421,192 @@ impl AppModel {
         self.selected_project
     }
 
+    // ----- workspaces -----
+
+    pub fn workspaces(&self) -> &[Workspace] {
+        &self.workspaces
+    }
+
+    pub fn workspace(&self, id: WorkspaceId) -> Option<&Workspace> {
+        self.workspaces.iter().find(|w| w.id == id)
+    }
+
+    /// What the window shows: the selected workspace, else the selected project.
+    pub fn scope(&self) -> Option<Scope> {
+        self.selected_workspace
+            .map(Scope::Workspace)
+            .or(self.selected_project.map(Scope::Project))
+    }
+
+    pub fn selected_workspace(&self) -> Option<WorkspaceId> {
+        self.selected_workspace
+    }
+
+    pub fn scope_name(&self, scope: Scope) -> Option<String> {
+        match scope {
+            Scope::Project(id) => self.project(id).map(|p| p.name.clone()),
+            Scope::Workspace(id) => self.workspace(id).map(|w| w.name.clone()),
+        }
+    }
+
+    /// The projects of a scope, in the workspace's order.
+    pub fn scope_projects(&self, scope: Scope) -> Vec<ProjectId> {
+        match scope {
+            Scope::Project(id) => vec![id],
+            Scope::Workspace(id) => self
+                .workspace(id)
+                .map(|w| w.projects.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The tasks of the selected project, or of all the workspace's projects; oldest first.
+    pub fn visible_tasks(&self) -> Vec<&Task> {
+        let projects = self
+            .scope()
+            .map(|s| self.scope_projects(s))
+            .unwrap_or_default();
+        let mut v: Vec<&Task> = self
+            .tasks
+            .values()
+            .filter(|t| projects.contains(&t.project_id))
+            .collect();
+        v.sort_by_key(|t| t.created_at);
+        v
+    }
+
+    /// The project's name while a workspace is selected, where several are on screen.
+    pub fn repo_name(&self, project: ProjectId) -> Option<String> {
+        self.selected_workspace?;
+        self.project(project).map(|p| p.name.clone())
+    }
+
+    /// A task's number as shown: "#12", in a workspace "backend #12".
+    pub fn task_label(&self, task: &Task) -> String {
+        match self.repo_name(task.project_id) {
+            Some(repo) => format!("{repo} #{}", task.number),
+            None => format!("#{}", task.number),
+        }
+    }
+
+    /// The name of a project's tab: `what`, in a workspace with the project's name.
+    pub fn repo_tab(&self, project: ProjectId, what: &str) -> String {
+        match self.repo_name(project) {
+            Some(repo) => format!("{what} \u{b7} {repo}"),
+            None => what.to_string(),
+        }
+    }
+
+    /// Create a workspace, or change its name or projects.
+    pub fn save_workspace(&mut self, w: Workspace, cx: &mut Context<Self>) -> Result<WorkspaceId> {
+        // A project gained must not bring its own running orchestrator along.
+        let scope = Scope::Workspace(w.id);
+        if self.orchestrator_alive(scope, cx)
+            && let Some(other) = self.running_beside(scope, &w.projects, cx)
+        {
+            return Err(anyhow!(
+                "the orchestrator of {other} is still running; quit it before adding its project"
+            ));
+        }
+        let w = self.rt.save_workspace(w)?;
+        let id = w.id;
+        self.put_workspace(w, cx);
+        Ok(id)
+    }
+
+    /// Delete a workspace; its projects and their tasks stay.
+    pub fn remove_workspace(&mut self, id: WorkspaceId, cx: &mut Context<Self>) -> Result<()> {
+        if self.orchestrator_alive(id.into(), cx) {
+            return Err(anyhow!(
+                "its orchestrator is still running; quit it in its terminal tab first"
+            ));
+        }
+        self.rt.remove_workspace(id)?;
+        self.forget_workspace(id, cx);
+        Ok(())
+    }
+
+    fn put_workspace(&mut self, w: Workspace, cx: &mut Context<Self>) {
+        match self.workspaces.iter_mut().find(|x| x.id == w.id) {
+            Some(x) if *x == w => return,
+            Some(x) => *x = w,
+            None => self.workspaces.push(w),
+        }
+        self.keep_focus_in_workspace();
+        cx.emit(ModelEvent::ProjectsChanged);
+        cx.notify();
+    }
+
+    fn forget_workspace(&mut self, id: WorkspaceId, cx: &mut Context<Self>) {
+        let Some(ix) = self.workspaces.iter().position(|w| w.id == id) else {
+            return;
+        };
+        self.workspaces.remove(ix);
+        self.terminals.remove(&id.into());
+        if let Some(s) = self.orchestrators.remove(&id.into()) {
+            s.server.shutdown();
+        }
+        if self.selected_workspace == Some(id) {
+            self.selected_workspace = None;
+            cx.emit(ModelEvent::SelectionChanged);
+        }
+        cx.emit(ModelEvent::WorkspaceRemoved(id));
+        cx.emit(ModelEvent::ProjectsChanged);
+        cx.notify();
+    }
+
+    /// With a workspace selected, the project in focus is one of its projects.
+    fn keep_focus_in_workspace(&mut self) {
+        let Some(w) = self.selected_workspace.and_then(|w| self.workspace(w)) else {
+            return;
+        };
+        if !self
+            .selected_project
+            .is_some_and(|p| w.projects.contains(&p))
+        {
+            self.selected_project = w.projects.first().copied();
+        }
+    }
+
+    /// Put `project` in focus. A selected workspace stays selected if it holds the project.
+    fn focus_project(&mut self, project: ProjectId) {
+        self.selected_project = Some(project);
+        if let Some(w) = self.selected_workspace.and_then(|w| self.workspace(w))
+            && !w.projects.contains(&project)
+        {
+            self.selected_workspace = None;
+        }
+    }
+
+    // ----- running orchestrators -----
+
+    pub fn set_terminal(&mut self, scope: Scope, terminal: &Entity<TerminalPanel>) {
+        self.terminals.insert(scope, terminal.downgrade());
+    }
+
+    /// Whether the scope's orchestrator CLI is still running.
+    pub fn orchestrator_alive(&self, scope: Scope, cx: &App) -> bool {
+        self.terminals
+            .get(&scope)
+            .and_then(|t| t.upgrade())
+            .and_then(|t| t.read(cx).session().cloned())
+            .is_some_and(|s| s.exit_status().is_none())
+    }
+
+    /// The name of another scope whose running orchestrator works on one of `projects`. Two
+    /// of them would plan conflicting work in the same repository.
+    pub fn running_beside(&self, scope: Scope, projects: &[ProjectId], cx: &App) -> Option<String> {
+        self.terminals
+            .keys()
+            .filter(|s| **s != scope && self.orchestrator_alive(**s, cx))
+            .find(|s| {
+                self.scope_projects(**s)
+                    .iter()
+                    .any(|p| projects.contains(p))
+            })
+            .and_then(|s| self.scope_name(*s))
+    }
+
     pub fn selected_task(&self) -> Option<TaskId> {
         self.selected_task
     }
@@ -410,8 +615,8 @@ impl AppModel {
         self.pending_merges.contains_key(&task)
     }
 
-    pub fn has_orchestrator(&self, project: ProjectId) -> bool {
-        self.orchestrators.contains_key(&project)
+    pub fn has_orchestrator(&self, scope: Scope) -> bool {
+        self.orchestrators.contains_key(&scope)
     }
 
     // ----- Graph columns -----
@@ -498,14 +703,28 @@ impl AppModel {
             self.tasks.remove(t);
             self.clocks.remove(t);
         }
-        if let Some(s) = self.orchestrators.remove(&project) {
+        self.terminals.remove(&project.into());
+        if let Some(s) = self.orchestrators.remove(&project.into()) {
             s.server.shutdown();
+        }
+        for w in &mut self.workspaces {
+            w.projects.retain(|p| *p != project);
+        }
+        let empty: Vec<WorkspaceId> = self
+            .workspaces
+            .iter()
+            .filter(|w| w.projects.is_empty())
+            .map(|w| w.id)
+            .collect();
+        for id in empty {
+            self.forget_workspace(id, cx);
         }
         if self.selected_task.is_some_and(|t| gone.contains(&t)) {
             self.selected_task = None;
         }
         if self.selected_project == Some(project) {
             self.selected_project = self.projects.first().map(|p| p.id);
+            self.keep_focus_in_workspace();
             self.selected_commit = None;
             cx.emit(ModelEvent::SelectionChanged);
         }
@@ -516,9 +735,31 @@ impl AppModel {
 
     // ----- selection -----
 
+    /// Show a project or a workspace in the window (the sidebar's switcher).
+    pub fn select_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        if self.scope() == Some(scope) {
+            return;
+        }
+        match scope {
+            Scope::Project(id) => {
+                self.selected_workspace = None;
+                self.selected_project = Some(id);
+            }
+            Scope::Workspace(id) => {
+                self.selected_workspace = Some(id);
+                self.keep_focus_in_workspace();
+            }
+        }
+        self.selected_task = None;
+        self.selected_commit = None;
+        cx.emit(ModelEvent::SelectionChanged);
+        cx.notify();
+    }
+
+    /// Put a project in focus; a workspace that holds it stays selected.
     pub fn select_project(&mut self, id: ProjectId, cx: &mut Context<Self>) {
         if self.selected_project != Some(id) {
-            self.selected_project = Some(id);
+            self.focus_project(id);
             self.selected_task = None;
             self.selected_commit = None;
             cx.emit(ModelEvent::SelectionChanged);
@@ -530,8 +771,8 @@ impl AppModel {
     /// `SelectionChanged`, so a closed thread tab can be reopened by clicking it.
     pub fn select_task(&mut self, id: Option<TaskId>, cx: &mut Context<Self>) {
         if self.selected_task != id || id.is_some() {
-            if let Some(t) = id.and_then(|id| self.tasks.get(&id)) {
-                self.selected_project = Some(t.project_id);
+            if let Some(p) = id.and_then(|id| self.tasks.get(&id)).map(|t| t.project_id) {
+                self.focus_project(p);
             }
             self.selected_task = id;
             if id.is_some() {
@@ -582,7 +823,7 @@ impl AppModel {
     pub fn select_commit(&mut self, sel: Option<CommitSelection>, cx: &mut Context<Self>) {
         if self.selected_commit != sel {
             if let Some(sel) = &sel {
-                self.selected_project = Some(sel.project);
+                self.focus_project(sel.project);
                 self.selected_task = None;
             }
             self.selected_commit = sel;
@@ -620,7 +861,7 @@ impl AppModel {
             .with_context(|| format!("{}", root.display()))?;
         if let Some(p) = self.projects.iter().find(|p| p.root == root) {
             let id = p.id;
-            self.select_project(id, cx);
+            self.select_scope(id.into(), cx);
             return Ok(id);
         }
         let name = root
@@ -661,20 +902,35 @@ impl AppModel {
         }
     }
 
-    /// The command for a new orchestrator session of the project, run interactively in a
-    /// terminal panel; starts the project's MCP server the first time. `goal` is sent with
+    /// The command for a new orchestrator session of the project or workspace, run
+    /// interactively in a terminal panel; starts its MCP server the first time. `goal` is sent with
     /// the instructions and the last session's handoff (empty: none).
-    pub fn orchestrator_spawn(&mut self, project: ProjectId, goal: String) -> Result<SpawnOptions> {
-        let p = self
-            .project(project)
-            .cloned()
-            .ok_or_else(|| anyhow!("unknown project"))?;
+    pub fn orchestrator_spawn(&mut self, scope: Scope, goal: String) -> Result<SpawnOptions> {
+        let name = self
+            .scope_agent(scope)
+            .ok_or_else(|| anyhow!("unknown project or workspace"))?;
+        let repos: Vec<Project> = self
+            .scope_projects(scope)
+            .into_iter()
+            .filter_map(|p| self.project(p).cloned())
+            .collect();
+        let subject = match scope {
+            Scope::Project(id) => Subject::Project(
+                self.project(id)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("unknown project"))?,
+            ),
+            Scope::Workspace(_) => Subject::Workspace {
+                name: self.scope_name(scope).unwrap_or_default(),
+                repos,
+            },
+        };
         let agents = self.rt.agents();
         let agent = agents
             .iter()
-            .find(|a| a.name == p.orchestrator_agent)
+            .find(|a| a.name == name)
             .cloned()
-            .ok_or_else(|| anyhow!("no agent named '{}'", p.orchestrator_agent))?;
+            .ok_or_else(|| anyhow!("no agent named '{name}'"))?;
         // grok and agy reach our server through the registered stdio bridge.
         let bridged = agent.kind != orch_core::model::AgentKind::Claude;
         if bridged {
@@ -687,24 +943,22 @@ impl AppModel {
                 ));
             }
         }
-        if !self.orchestrators.contains_key(&project) {
+        if !self.orchestrators.contains_key(&scope) {
             let approver: Arc<dyn MergeApprover> = Arc::new(UiApprover {
                 tx: self.approvals.clone(),
                 rt: self.rt.clone(),
             });
             let rt = self.rt.clone();
-            let server = self
-                .tokio
-                .block_on(orch_mcp::serve(rt, project, approver))?;
+            let server = self.tokio.block_on(orch_mcp::serve(rt, scope, approver))?;
             self.orchestrators.insert(
-                project,
+                scope,
                 OrchestratorSession {
                     server,
                     started: chrono::Utc::now(),
                 },
             );
         }
-        let server = &self.orchestrators[&project].server;
+        let server = &self.orchestrators[&scope].server;
         let run_dir = default_db_path()
             .parent()
             .map(|d| d.join("run"))
@@ -712,8 +966,8 @@ impl AppModel {
         let cfg = write_claude_mcp_config(server, &run_dir)?;
         // The orchestrator runs on its AI's default model from Settings, if one is set.
         let model = self.rt.default_model(&agent.name);
-        let context = self.rt.session_context(project);
-        let req = orchestrator_request(&p, &agents, cfg, goal, None, model, context);
+        let context = self.rt.session_context(scope);
+        let req = orchestrator_request(&subject, &agents, cfg, goal, None, model, context);
         let cmd = adapter_for(orchestrator_spec(&agent)).interactive_command(&req);
         let mut env = cmd.env;
         if bridged {
@@ -731,40 +985,66 @@ impl AppModel {
 
     // ----- Wrap-up -----
 
-    /// The handoff note the project's last orchestrator session saved.
-    pub fn handoff(&self, project: ProjectId) -> Option<orch_runtime::Handoff> {
-        self.rt.handoff(project)
+    /// The handoff note the scope's last orchestrator session saved.
+    pub fn handoff(&self, scope: Scope) -> Option<orch_runtime::Handoff> {
+        self.rt.handoff(scope)
     }
 
-    /// What "Wrap up" asks the project's orchestrator.
-    pub fn wrap_up_prompt(&self, project: ProjectId) -> String {
-        self.rt.wrap_up_prompt(project)
+    /// What "Wrap up" asks the scope's orchestrator.
+    pub fn wrap_up_prompt(&self, scope: Scope) -> String {
+        self.rt.wrap_up_prompt(scope)
     }
 
     pub fn set_wrap_up_prompt(
         &mut self,
-        project: ProjectId,
+        scope: Scope,
         text: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        self.rt.set_wrap_up_prompt(project, text)?;
+        self.rt.set_wrap_up_prompt(scope, text)?;
         cx.notify();
         Ok(())
     }
 
-    /// Whether quitting should offer a wrap-up: the project's orchestrator ran in this run
-    /// of Halyard and a task changed since then and since the last handoff.
-    pub fn wrap_up_due(&self, project: ProjectId) -> bool {
-        let Some(s) = self.orchestrators.get(&project) else {
-            return false;
-        };
-        let since = self
-            .rt
-            .handoff(project)
-            .map_or(s.started, |h| h.saved_at.max(s.started));
-        self.tasks
-            .values()
-            .any(|t| t.project_id == project && t.updated_at > since)
+    /// The scopes quitting should offer a wrap-up for: their orchestrator ran in this run of
+    /// Halyard, and a task changed since then and since the last handoff. No two of them
+    /// share a project, since their orchestrators could not run side by side: a running one
+    /// goes first, then a workspace before its projects.
+    pub fn wrap_ups_due(&self, cx: &App) -> Vec<Scope> {
+        let mut due: Vec<Scope> = self
+            .orchestrators
+            .iter()
+            .filter(|(scope, session)| {
+                let projects = self.scope_projects(**scope);
+                let since = self
+                    .rt
+                    .handoff(**scope)
+                    .map_or(session.started, |h| h.saved_at.max(session.started));
+                self.running_beside(**scope, &projects, cx).is_none()
+                    && self
+                        .tasks
+                        .values()
+                        .any(|t| projects.contains(&t.project_id) && t.updated_at > since)
+            })
+            .map(|(scope, _)| *scope)
+            .collect();
+        due.sort_by_key(|s| {
+            (
+                !self.orchestrator_alive(*s, cx),
+                matches!(s, Scope::Project(_)),
+                *s,
+            )
+        });
+        let mut taken: Vec<ProjectId> = Vec::new();
+        due.retain(|s| {
+            let projects = self.scope_projects(*s);
+            let free = !projects.iter().any(|p| taken.contains(p));
+            if free {
+                taken.extend(projects);
+            }
+            free
+        });
+        due
     }
 
     pub fn cancel_task(&mut self, id: TaskId) -> Result<()> {
@@ -790,16 +1070,39 @@ impl AppModel {
         self.rt.diff(id)
     }
 
-    /// Choose which agent runs as a project's orchestrator (takes effect on the next start).
+    /// The agent that runs as the scope's orchestrator.
+    pub fn scope_agent(&self, scope: Scope) -> Option<String> {
+        match scope {
+            Scope::Project(id) => self.project(id).map(|p| p.orchestrator_agent.clone()),
+            Scope::Workspace(id) => self.workspace(id).map(|w| w.orchestrator_agent.clone()),
+        }
+    }
+
+    /// Choose which agent runs as the scope's orchestrator (takes effect on the next start).
     pub fn set_orchestrator_agent(
         &mut self,
-        project: ProjectId,
+        scope: Scope,
         agent: &str,
         cx: &mut Context<Self>,
     ) -> Result<()> {
         if !self.rt.agents().iter().any(|a| a.name == agent) {
             return Err(anyhow!("no agent named '{agent}'"));
         }
+        let project = match scope {
+            Scope::Project(id) => id,
+            Scope::Workspace(id) => {
+                let w = Workspace {
+                    orchestrator_agent: agent.to_string(),
+                    ..self
+                        .workspace(id)
+                        .cloned()
+                        .ok_or_else(|| anyhow!("unknown workspace"))?
+                };
+                let w = self.rt.save_workspace(w)?;
+                self.put_workspace(w, cx);
+                return Ok(());
+            }
+        };
         let p = self
             .projects
             .iter_mut()

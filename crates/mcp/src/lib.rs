@@ -1,6 +1,6 @@
 //! MCP server exposed to the orchestrator AI.
 //!
-//! One server per open project, on `127.0.0.1:<random port>/mcp`, protected by a random
+//! One server per orchestrator (of a project or a workspace), on `127.0.0.1:<random port>/mcp`, protected by a random
 //! bearer token (any local process could otherwise start agents with auto-approve).
 
 pub mod bridge;
@@ -14,7 +14,7 @@ pub use tools::{AutoApprove, MAX_CALL_SECS, MergeApprover, NeverApprove, Orchest
 use anyhow::Result;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
-use orch_core::model::ProjectId;
+use orch_core::model::Scope;
 use orch_runtime::Runtime;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -64,15 +64,15 @@ impl McpServer {
     }
 }
 
-/// Start serving the tools for `project` on an ephemeral localhost port.
+/// Start serving the tools for a project or workspace on an ephemeral localhost port.
 pub async fn serve(
     runtime: Arc<Runtime>,
-    project: ProjectId,
+    scope: impl Into<Scope>,
     approver: Arc<dyn MergeApprover>,
 ) -> Result<McpServer> {
     serve_with_call_limit(
         runtime,
-        project,
+        scope,
         approver,
         std::time::Duration::from_secs(tools::MAX_CALL_SECS),
     )
@@ -82,7 +82,7 @@ pub async fn serve(
 /// Like [`serve`], with a different longest wait for one tool call (tests use a short one).
 pub async fn serve_with_call_limit(
     runtime: Arc<Runtime>,
-    project: ProjectId,
+    scope: impl Into<Scope>,
     approver: Arc<dyn MergeApprover>,
     call_limit: std::time::Duration,
 ) -> Result<McpServer> {
@@ -99,11 +99,12 @@ pub async fn serve_with_call_limit(
             format!("127.0.0.1:{}", addr.port()),
             format!("localhost:{}", addr.port()),
         ]);
+    let scope = scope.into();
     let merges = tools::PendingMerges::default();
     let service = StreamableHttpService::new(
         move || {
             Ok(
-                OrchestratorTools::new(runtime.clone(), project, approver.clone())
+                OrchestratorTools::new(runtime.clone(), scope, approver.clone())
                     .with_merges(merges.clone())
                     .with_call_limit(call_limit),
             )

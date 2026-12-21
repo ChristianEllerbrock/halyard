@@ -3,13 +3,76 @@
 use crate::McpServer;
 use orch_agents::RunRequest;
 use orch_core::model::{AgentSpec, Project};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Name the MCP server is registered under in the orchestrator CLI.
 pub const SERVER_NAME: &str = "halyard";
 
+/// What an orchestrator session works on.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Subject {
+    Project(Project),
+    /// A workspace's name and its projects; the first one's folder is the working directory.
+    Workspace {
+        name: String,
+        repos: Vec<Project>,
+    },
+}
+
+impl Subject {
+    fn repos(&self) -> &[Project] {
+        match self {
+            Subject::Project(p) => std::slice::from_ref(p),
+            Subject::Workspace { repos, .. } => repos,
+        }
+    }
+
+    /// The first sentence of the instructions, naming what the orchestrator works on.
+    fn intro(&self) -> String {
+        match self {
+            Subject::Project(p) => format!(
+                "You are the orchestrator for the project \"{}\" ({}).",
+                p.name,
+                p.root.display()
+            ),
+            Subject::Workspace { name, repos } => {
+                let mut s = format!(
+                    "You are the orchestrator for the workspace \"{name}\": {} git repositories \
+                     that belong to one product.\n\nRepositories:",
+                    repos.len()
+                );
+                for p in repos {
+                    let _ = write!(s, "\n- {}: {}", p.name, p.root.display());
+                }
+                s.push('\n');
+                s
+            }
+        }
+    }
+
+    /// What is different when several repositories are worked on together.
+    fn rules(&self) -> &'static str {
+        match self {
+            Subject::Project(_) => "",
+            Subject::Workspace { .. } => {
+                r##"
+Working across repositories:
+- Read every repository you plan work for, including its CLAUDE.md or similar notes, not only the one you started in.
+- Every task belongs to one repository: name it in create_task's `repo`. Its worker can read the other repositories but change only its own, so split a change that touches two repositories into one task for each.
+- When one side needs the other (a form needs its endpoint), create the task that provides it first and list it in the other's depends_on. A task that depends on one in another repository starts only when that one is merged.
+- Write what the two sides agree on (paths, fields, types, errors) into both task descriptions, in the same words.
+- Merges are separate per repository. Merge the side the other depends on first, and never leave a repository broken while its counterpart waits: prefer changes that work with both the old and the new counterpart. In your summary, say what is merged in one repository and still missing in another.
+- Tasks are numbered per repository: call them "<repo> #12" when you talk to the user.
+- Which agents may take tasks is set per repository: `allowed_in` and `preferred_in` in list_agents name the repositories. Auto-merge is per repository too.
+"##
+            }
+        }
+    }
+}
+
 /// Role instructions for the orchestrator AI.
-pub fn system_prompt(project: &Project, agents: &[AgentSpec]) -> String {
+pub fn system_prompt(subject: &Subject, agents: &[AgentSpec]) -> String {
     let roster = agents
         .iter()
         .map(|a| {
@@ -23,7 +86,7 @@ pub fn system_prompt(project: &Project, agents: &[AgentSpec]) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        r##"You are the orchestrator for the project "{name}" ({root}).
+        r##"{intro}
 You plan the work and delegate it to worker AI agents through the `{server}` MCP tools. You do not edit files yourself.
 
 Available worker agents:
@@ -41,12 +104,12 @@ How to work:
 6. If a task is incomplete or wrong, send_message the same agent with specific feedback. If it failed, inspect the output and retry_task, or create a better task.
 7. When a task is good, merge_task it. Unless the project allows auto-merge, the user approves each merge; if merge_task says it is still waiting for approval, carry on with other work; wait_for_tasks counts that task as not settled until the user answers and then reports the merge outcome, so keep waiting with it before you finish. If the merge conflicts, ask the agent to resolve it. merge_task is the only way work lands in the project: never copy, move or apply files from a worktree into the project yourself, and never run git merge, commit or push there, even if a merge is waiting or was rejected.
 8. Finish with a short summary for the user: what was done, what was merged, and anything left open.
-
+{rules}
 A handoff from the last session, if there is one, follows these instructions: start from it, and check the open work it names before planning anew. When the user asks you to wrap up, do what that request says and end with save_handoff.
 
 Keep the user informed with brief progress notes. Ask the user when the goal is ambiguous rather than guessing."##,
-        name = project.name,
-        root = project.root.display(),
+        intro = subject.intro(),
+        rules = subject.rules(),
         server = SERVER_NAME,
     )
 }
@@ -85,7 +148,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// system-prompt option, and the user wants all of them alike). A resumed session already
 /// has them in its history.
 pub fn orchestrator_request(
-    project: &Project,
+    subject: &Subject,
     agents: &[AgentSpec],
     mcp_config: PathBuf,
     goal: String,
@@ -97,7 +160,7 @@ pub fn orchestrator_request(
         goal
     } else {
         // The role, what the last session left (see `Runtime::session_context`), the goal.
-        let mut prompt = system_prompt(project, agents);
+        let mut prompt = system_prompt(subject, agents);
         if let Some(c) = context.filter(|c| !c.trim().is_empty()) {
             prompt = format!("{prompt}\n\n{c}");
         }
@@ -108,7 +171,17 @@ pub fn orchestrator_request(
     };
     RunRequest {
         prompt,
-        cwd: project.root.clone(),
+        cwd: subject
+            .repos()
+            .first()
+            .map(|p| p.root.clone())
+            .unwrap_or_default(),
+        extra_dirs: subject
+            .repos()
+            .iter()
+            .skip(1)
+            .map(|p| p.root.clone())
+            .collect(),
         resume_session,
         mcp_config: Some(mcp_config),
         system_prompt: None,
@@ -160,10 +233,43 @@ mod tests {
             orchestrator_agent: "claude".into(),
             created_at: chrono::Utc::now(),
         };
+        let p = Subject::Project(p);
         let s = system_prompt(&p, &[agent("claude"), agent("grok")]);
         assert!(s.contains("\"shop\"") && s.contains("/src/shop"));
         assert!(s.contains("- grok: grok desc"));
         assert!(s.contains("wait_for_tasks"));
+    }
+
+    #[test]
+    fn a_workspace_prompt_names_every_repository() {
+        let repo = |name: &str| Project {
+            id: ProjectId::new(),
+            name: name.into(),
+            root: format!("/src/{name}").into(),
+            orchestrator_agent: "claude".into(),
+            created_at: chrono::Utc::now(),
+        };
+        let subject = Subject::Workspace {
+            name: "shop".into(),
+            repos: vec![repo("web"), repo("api")],
+        };
+        let req = orchestrator_request(
+            &subject,
+            &[agent("claude")],
+            "c.json".into(),
+            String::new(),
+            None,
+            None,
+            None,
+        );
+        assert!(req.prompt.starts_with(
+            "You are the orchestrator for the workspace \"shop\": 2 git repositories"
+        ));
+        assert!(req.prompt.contains("- api: /src/api"));
+        assert!(req.prompt.contains("create_task's `repo`"));
+        // It starts in the first repository and may read the others.
+        assert_eq!(req.cwd, PathBuf::from("/src/web"));
+        assert_eq!(req.extra_dirs, [PathBuf::from("/src/api")]);
     }
 
     #[test]
@@ -175,6 +281,7 @@ mod tests {
             orchestrator_agent: "claude".into(),
             created_at: chrono::Utc::now(),
         };
+        let p = Subject::Project(p);
         let agents = [agent("claude")];
         let new = orchestrator_request(
             &p,

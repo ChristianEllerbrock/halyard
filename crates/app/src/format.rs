@@ -26,8 +26,11 @@ pub fn selection_bg(theme: &Theme) -> Hsla {
     theme.primary.opacity(0.25)
 }
 
-/// A task's number as a small pill: "#12".
-pub fn number_pill(number: u32, theme: &Theme) -> gpui_kit::gpui::Div {
+/// A task's number (see `AppModel::task_label`) as a small pill: "#12" or "backend #12".
+pub fn number_pill(
+    label: impl Into<gpui_kit::gpui::SharedString>,
+    theme: &Theme,
+) -> gpui_kit::gpui::Div {
     use gpui_kit::gpui::{ParentElement as _, Styled as _, div, px};
     div()
         .flex_none()
@@ -38,7 +41,7 @@ pub fn number_pill(number: u32, theme: &Theme) -> gpui_kit::gpui::Div {
         .text_xs()
         .text_color(theme.muted_foreground)
         .font_family(theme.mono_font_family.clone())
-        .child(format!("#{number}"))
+        .child(label.into())
 }
 
 /// Color for a git file status letter (A/M/D/R/C/T/?/U).

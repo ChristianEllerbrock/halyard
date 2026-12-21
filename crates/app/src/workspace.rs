@@ -5,7 +5,7 @@ use crate::format::fmt_tokens;
 use crate::layout;
 use crate::panels::{
     BoardPanel, CodePanel, DiffPanel, HistoryPanel, InspectorPanel, ProjectSettingsPanel,
-    ProjectsPanel, StatsPanel, TerminalPanel, ThreadPanel,
+    ProjectsPanel, StatsPanel, TerminalPanel, ThreadPanel, WorkspaceSettingsPanel,
 };
 use crate::state::{AppModel, Lane, ModelEvent, OpenTarget};
 use crate::tab_menu::CloseTabs;
@@ -26,7 +26,7 @@ use gpui_kit::gpui::{
     AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render,
     Styled as _, Task, Window, div, prelude::FluentBuilder as _, px,
 };
-use orch_core::model::{ProjectId, TaskId};
+use orch_core::model::{ProjectId, Scope, TaskId};
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -34,9 +34,9 @@ use std::sync::Arc;
 
 type RemoveTab = Rc<dyn Fn(&mut DockArea, &mut Window, &mut Context<DockArea>)>;
 
-/// A project's tab (center or bottom), kept alive while it is out of the dock.
+/// A project's or workspace's tab (center or bottom), kept alive while it is out of the dock.
 struct OwnedTab {
-    project: ProjectId,
+    owner: Scope,
     placement: DockPlacement,
     view: Arc<dyn PanelView>,
     /// Takes the tab out of the dock (removal needs the typed entity).
@@ -58,19 +58,22 @@ pub struct Workspace {
     tabs: HashMap<OpenTarget, PanelId>,
     /// Per project, the tab that file clicks in the History details reuse.
     preview: HashMap<ProjectId, (PanelId, Entity<DiffPanel>)>,
-    /// Center and bottom tabs that belong to a project. Only the selected project's tabs
-    /// are in the dock; switching projects takes the others out and keeps them here.
+    /// Center and bottom tabs that belong to a project or workspace. Only the tabs of the
+    /// selected project are in the dock, or those of the selected workspace and all its
+    /// projects; switching takes the others out and keeps them here.
     owned: HashMap<PanelId, OwnedTab>,
-    /// Per project, its tabs in order and the active one, while another project is shown.
-    stashed: HashMap<ProjectId, Stash>,
-    /// The project whose tabs are in the dock.
+    /// Per owner, its tabs in order and the active one, while they are not shown.
+    stashed: HashMap<Scope, Stash>,
+    /// What the dock shows, with the projects whose tabs are in it.
+    shown: Option<(Scope, Vec<ProjectId>)>,
+    /// The project the side docks' Graphs show.
     shown_project: Option<ProjectId>,
     board: PanelId,
     shell: PanelId,
-    orchestrator_terms: HashMap<ProjectId, Entity<TerminalPanel>>,
-    /// "Wrap up, then quit": the projects whose wrap-up is still running. Halyard quits
-    /// when the last one saves its handoff.
-    quit_after: Option<BTreeSet<ProjectId>>,
+    orchestrator_terms: HashMap<Scope, Entity<TerminalPanel>>,
+    /// "Wrap up, then quit": what is still wrapping up. Halyard quits when the last one
+    /// saves its handoff.
+    quit_after: Option<BTreeSet<Scope>>,
     error: Option<String>,
     /// The pending layout save (replacing it cancels the previous one).
     save_task: Option<Task<()>>,
@@ -95,6 +98,7 @@ impl Workspace {
             preview: HashMap::new(),
             owned: HashMap::new(),
             stashed: HashMap::new(),
+            shown: None,
             shown_project: None,
             board: placeholder,
             shell: placeholder,
@@ -168,7 +172,11 @@ impl Workspace {
                     }
                     ModelEvent::AskRemoveProject(p) => this.ask_remove_project(*p, window, cx),
                     ModelEvent::AskInitRepo(path) => this.ask_init_repo(path.clone(), window, cx),
-                    ModelEvent::ProjectRemoved(p) => this.drop_project_tabs(*p, window, cx),
+                    ModelEvent::ProjectRemoved(p) => {
+                        this.preview.remove(p);
+                        this.drop_tabs((*p).into(), window, cx)
+                    }
+                    ModelEvent::WorkspaceRemoved(w) => this.drop_tabs((*w).into(), window, cx),
                     ModelEvent::Open(target) => this.open_target(target.clone(), window, cx),
                     ModelEvent::Preview(target) => this.preview(target.clone(), window, cx),
                     // The displayed tab changed (the dock does not always report that).
@@ -250,6 +258,11 @@ impl Workspace {
             self.select_tab(self.board, window, cx);
             return;
         }
+        if let OpenTarget::WorkspaceSettings { workspace } = target {
+            self.model
+                .update(cx, |m, cx| m.select_scope(workspace.into(), cx));
+            self.sync_project(window, cx);
+        }
         let project = self.target_project(&target, cx);
         self.show_project(project, window, cx);
         if let Some(id) = self.tabs.get(&target).copied()
@@ -284,6 +297,11 @@ impl Workspace {
                 let p = *p;
                 let panel = cx.new(|cx| StatsPanel::new(p, window, cx));
                 self.add_center(panel, project, window, cx)
+            }
+            OpenTarget::WorkspaceSettings { workspace } => {
+                let w = *workspace;
+                let panel = cx.new(|cx| WorkspaceSettingsPanel::new(w, window, cx));
+                self.add_tab(panel, Some(w.into()), DockPlacement::Center, window, cx)
             }
             _ => {
                 let t = target.clone();
@@ -340,13 +358,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PanelId {
-        self.add_tab(panel, project, DockPlacement::Center, window, cx)
+        self.add_tab(
+            panel,
+            project.map(Scope::Project),
+            DockPlacement::Center,
+            window,
+            cx,
+        )
     }
 
     fn add_tab<P: Panel>(
         &mut self,
         panel: Entity<P>,
-        project: Option<ProjectId>,
+        owner: Option<Scope>,
         placement: DockPlacement,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -354,8 +378,8 @@ impl Workspace {
         let view = panel_handle(panel.clone());
         let id = view.panel_id(cx);
         self.closers.insert(id, closer(panel.clone()));
-        if let Some(project) = project {
-            self.own(panel, view.clone(), project, placement);
+        if let Some(owner) = owner {
+            self.own(panel, view.clone(), owner, placement);
         }
         self.dock.update(cx, |area, cx| {
             area.add_panel_view(view, placement, None, window, cx);
@@ -363,12 +387,12 @@ impl Workspace {
         id
     }
 
-    /// Record `panel` as a tab of `project`, so it is hidden while another project is shown.
+    /// Record `panel` as a tab of `owner`, so it is hidden while something else is shown.
     fn own<P: Panel>(
         &mut self,
         panel: Entity<P>,
         view: Arc<dyn PanelView>,
-        project: ProjectId,
+        owner: impl Into<Scope>,
         placement: DockPlacement,
     ) {
         let id = PanelId::from(panel.entity_id());
@@ -376,7 +400,7 @@ impl Workspace {
         self.owned.insert(
             id,
             OwnedTab {
-                project,
+                owner: owner.into(),
                 placement,
                 view,
                 remove,
@@ -489,8 +513,8 @@ impl Workspace {
             };
             let id = view.panel_id(cx);
             self.adopt(view, tab.placement, cx);
-            if let Some(project) = self.owned.get(&id).map(|t| t.project) {
-                let stash = self.stashed.entry(project).or_default();
+            if let Some(owner) = self.owned.get(&id).map(|t| t.owner) {
+                let stash = self.stashed.entry(owner).or_default();
                 stash.tabs.push(id);
                 if tab.active {
                     stash.active.push(id);
@@ -500,8 +524,22 @@ impl Workspace {
         self.shown_project = saved
             .shown_project
             .filter(|p| model.read(cx).project(*p).is_some());
-        if let Some(p) = self.shown_project {
-            model.update(cx, |m, cx| m.select_project(p, cx));
+        let workspace = saved
+            .shown_workspace
+            .filter(|w| model.read(cx).workspace(*w).is_some());
+        model.update(cx, |m, cx| {
+            if let Some(w) = workspace {
+                m.select_scope(w.into(), cx);
+            }
+            if let Some(p) = self.shown_project {
+                m.select_project(p, cx);
+            }
+        });
+        // A workspace deleted since: its projects' tabs are sorted out by `sync_project`.
+        if self.shown_project.is_some() && workspace.is_some() == saved.shown_workspace.is_some() {
+            let m = model.read(cx);
+            self.shown = m.scope().map(|s| (s, m.scope_projects(s)));
+            self.shown_project = m.selected_project();
         }
         // A Graph rebuilt in a side dock may have reported its view already: tell it where
         // it is, then have the center's top tabs report, so the sidebar highlights what
@@ -599,6 +637,12 @@ impl Workspace {
             let project = p.read(cx).project();
             self.own(p, view, project, placement);
             self.tabs.insert(OpenTarget::Stats { project }, id);
+        } else if let Ok(p) = any.clone().downcast::<WorkspaceSettingsPanel>() {
+            self.closers.insert(id, closer(p.clone()));
+            let workspace = p.read(cx).workspace();
+            self.own(p, view, workspace, placement);
+            self.tabs
+                .insert(OpenTarget::WorkspaceSettings { workspace }, id);
         } else if let Ok(p) = any.downcast::<DiffPanel>() {
             self.closers.insert(id, closer(p.clone()));
             let (target, preview) = {
@@ -649,7 +693,16 @@ impl Workspace {
                 }
             }
         }
-        layout::write(&layout::new_layout(dock, self.shown_project, stashed));
+        let shown_workspace = match self.shown {
+            Some((Scope::Workspace(w), _)) => Some(w),
+            _ => None,
+        };
+        layout::write(&layout::new_layout(
+            dock,
+            self.shown_project,
+            shown_workspace,
+            stashed,
+        ));
     }
 
     /// The project a center tab for `target` belongs to.
@@ -662,7 +715,7 @@ impl Workspace {
             | OpenTarget::ProjectSettings { project }
             | OpenTarget::Stats { project } => Some(*project),
             OpenTarget::TaskDiff { task } => self.model.read(cx).task(*task).map(|t| t.project_id),
-            OpenTarget::Board => None,
+            OpenTarget::Board | OpenTarget::WorkspaceSettings { .. } => None,
         }
     }
 
@@ -681,15 +734,33 @@ impl Workspace {
         }
     }
 
-    /// Show only the selected project's center tabs: stash the others, restore its own.
+    /// Show only the tabs of the selected project, or of the selected workspace and its
+    /// projects: stash the others, restore its own.
     fn sync_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project) = self.model.read(cx).selected_project() else {
+        let (Some(scope), Some(project)) = ({
+            let m = self.model.read(cx);
+            (m.scope(), m.selected_project())
+        }) else {
             return;
         };
-        if self.shown_project == Some(project) {
+        let projects = self.model.read(cx).scope_projects(scope);
+        if self.shown_project != Some(project) {
+            self.shown_project = Some(project);
+            self.retarget_side_graphs(project, cx);
+            self.schedule_save(cx);
+        }
+        let shown = Some((scope, projects.clone()));
+        if self.shown == shown {
             return;
         }
-        self.shown_project = Some(project);
+        // An error in the title bar is about what was shown when it happened.
+        if self.shown.as_ref().map(|(s, _)| *s) != Some(scope) {
+            self.error = None;
+        }
+        self.shown = shown;
+        let visible = |owner: Scope| {
+            owner == scope || matches!(owner, Scope::Project(p) if projects.contains(&p))
+        };
 
         // Every tab in the center and bottom, and each tab group's active one.
         let (in_dock, actives) = {
@@ -715,15 +786,15 @@ impl Workspace {
         self.owned
             .retain(|id, _| in_dock.contains(id) || stashed.contains(id));
 
-        // Take out every tab of another project.
+        // Take out every tab that belongs elsewhere.
         let leaving: Vec<PanelId> = in_dock
             .iter()
             .copied()
-            .filter(|id| self.owned.get(id).is_some_and(|t| t.project != project))
+            .filter(|id| self.owned.get(id).is_some_and(|t| !visible(t.owner)))
             .collect();
         for id in &leaving {
             let tab = &self.owned[id];
-            let stash = self.stashed.entry(tab.project).or_default();
+            let stash = self.stashed.entry(tab.owner).or_default();
             stash.tabs.push(*id);
             if actives.contains(id) {
                 stash.active.push(*id);
@@ -732,8 +803,15 @@ impl Workspace {
             self.dock.update(cx, |area, cx| remove(area, window, cx));
         }
 
-        // Bring back this project's tabs, then the tabs that were active.
-        let back = self.stashed.remove(&project).unwrap_or_default();
+        // Bring back the tabs that belong here, then the tabs that were active.
+        let mut back = Stash::default();
+        let owners = projects.iter().copied().map(Scope::Project);
+        for owner in std::iter::once(scope).chain(owners) {
+            if let Some(stash) = self.stashed.remove(&owner) {
+                back.tabs.extend(stash.tabs);
+                back.active.extend(stash.active);
+            }
+        }
         for id in &back.tabs {
             if let Some(tab) = self.owned.get(id) {
                 let (view, placement) = (tab.view.clone(), tab.placement);
@@ -746,15 +824,16 @@ impl Workspace {
             (DockPlacement::Center, self.board),
             (DockPlacement::Bottom, self.shell),
         ] {
-            let active = back
-                .active
+            // One that stays (between a workspace and its projects) keeps its place.
+            let active = actives
                 .iter()
+                .filter(|id| !leaving.contains(id))
+                .chain(&back.active)
                 .copied()
                 .find(|id| self.owned.get(id).map(|t| t.placement) == Some(placement))
                 .unwrap_or(fallback);
             self.select_tab(active, window, cx);
         }
-        self.retarget_side_graphs(project, cx);
         self.schedule_save(cx);
     }
 
@@ -784,7 +863,7 @@ impl Workspace {
             }
             panel.update(cx, |p, cx| p.set_project(project, cx));
             if let Some(tab) = self.owned.get_mut(&id) {
-                tab.project = project;
+                tab.owner = project.into();
             }
             if self.tabs.get(&OpenTarget::History { project: old }) == Some(&id) {
                 self.tabs.remove(&OpenTarget::History { project: old });
@@ -794,14 +873,6 @@ impl Workspace {
                 .entry(OpenTarget::History { project })
                 .or_insert(id);
         }
-    }
-
-    /// Whether the project's orchestrator CLI is still running.
-    fn orchestrator_alive(&self, project: ProjectId, cx: &gpui_kit::gpui::App) -> bool {
-        self.orchestrator_terms
-            .get(&project)
-            .and_then(|t| t.read(cx).session().cloned())
-            .is_some_and(|s| s.exit_status().is_none())
     }
 
     /// The folder to add is not a git repository: offer to make it one.
@@ -887,12 +958,19 @@ impl Workspace {
             .map(|t| t.title.clone())
             .collect();
         let unmerged = model.unmerged_branches(project);
-        let orchestrator = self.orchestrator_alive(project, cx);
+        let orchestrator = model.orchestrator_alive(project.into(), cx);
+        let beside = model.running_beside(project.into(), &[project], cx);
         let mut blockers = Vec::new();
         if orchestrator {
             blockers.push(
                 "Its orchestrator is still running. Quit it in its terminal tab first.".to_string(),
             );
+        }
+        if let Some(workspace) = beside {
+            blockers.push(format!(
+                "The orchestrator of the workspace {workspace} is still running and works on \
+                 this project too. Quit it in its terminal tab first."
+            ));
         }
         if !running.is_empty() {
             blockers.push(format!(
@@ -990,18 +1068,13 @@ impl Workspace {
         });
     }
 
-    /// Close every tab of a removed project, in the dock or stashed.
-    fn drop_project_tabs(
-        &mut self,
-        project: ProjectId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.stashed.remove(&project);
+    /// Close every tab of a removed project or workspace, in the dock or stashed.
+    fn drop_tabs(&mut self, owner: Scope, window: &mut Window, cx: &mut Context<Self>) {
+        self.stashed.remove(&owner);
         let gone: Vec<PanelId> = self
             .owned
             .iter()
-            .filter(|(_, t)| t.project == project)
+            .filter(|(_, t)| t.owner == owner)
             .map(|(id, _)| *id)
             .collect();
         for id in &gone {
@@ -1015,42 +1088,32 @@ impl Workspace {
         }
         self.threads.retain(|_, id| !gone.contains(id));
         self.tabs.retain(|_, id| !gone.contains(id));
-        self.preview.remove(&project);
-        self.orchestrator_terms.remove(&project);
-        if self.shown_project == Some(project) {
-            self.shown_project = None;
-        }
+        self.orchestrator_terms.remove(&owner);
         self.sync_project(window, cx);
         self.schedule_save(cx);
     }
 
-    /// Start the selected project's orchestrator in a bottom terminal tab.
+    /// Start the orchestrator of the selected project or workspace in a bottom terminal tab.
     fn start_orchestrator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(project) = self.model.read(cx).selected_project() {
-            self.run_orchestrator(project, None, window, cx);
+        if let Some(scope) = self.model.read(cx).scope() {
+            self.run_orchestrator(scope, None, window, cx);
         }
     }
 
-    /// Show the project's orchestrator, starting a new session if none is running. A `goal`
+    /// Show the scope's orchestrator, starting a new session if none is running. A `goal`
     /// goes with the new session's instructions, or is typed into the running one.
     fn run_orchestrator(
         &mut self,
-        project: ProjectId,
+        scope: Scope,
         goal: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.error = None;
-        if let Some(term) = self.orchestrator_terms.get(&project).cloned() {
-            if self.orchestrator_alive(project, cx) {
+        if let Some(term) = self.orchestrator_terms.get(&scope).cloned() {
+            if self.model.read(cx).orchestrator_alive(scope, cx) {
                 // Running, maybe with its tab closed: show it again.
-                self.add_tab(
-                    term.clone(),
-                    Some(project),
-                    DockPlacement::Bottom,
-                    window,
-                    cx,
-                );
+                self.add_tab(term.clone(), Some(scope), DockPlacement::Bottom, window, cx);
                 term.read(cx).focus_handle_clone().focus(window, cx);
                 if let Some(goal) = goal {
                     type_line(&term, &goal, cx);
@@ -1059,28 +1122,43 @@ impl Workspace {
                 return;
             }
             // Its CLI has exited: the new session gets a new tab.
-            self.orchestrator_terms.remove(&project);
+            self.orchestrator_terms.remove(&scope);
             let id = PanelId::from(term.entity_id());
             if let Some(close) = self.closers.remove(&id) {
                 self.dock.update(cx, |area, cx| close(area, window, cx));
             }
             self.owned.remove(&id);
         }
+        // Two orchestrators in one repository would plan conflicting work.
+        let beside = {
+            let m = self.model.read(cx);
+            m.running_beside(scope, &m.scope_projects(scope), cx)
+        };
+        if let Some(other) = beside {
+            self.error = Some(format!(
+                "The orchestrator of {other} is running and works on the same repository. \
+                 Quit it first"
+            ));
+            cx.notify();
+            return;
+        }
         let goal = goal.unwrap_or_default();
         match self
             .model
-            .update(cx, |m, _| m.orchestrator_spawn(project, goal))
+            .update(cx, |m, _| m.orchestrator_spawn(scope, goal))
         {
             Ok(spawn) => {
-                let term = cx.new(|cx| TerminalPanel::new("Orchestrator", spawn, cx));
-                self.orchestrator_terms.insert(project, term.clone());
-                self.add_tab(
-                    term.clone(),
-                    Some(project),
-                    DockPlacement::Bottom,
-                    window,
-                    cx,
-                );
+                let title = match scope {
+                    Scope::Project(_) => "Orchestrator".to_string(),
+                    Scope::Workspace(_) => format!(
+                        "Orchestrator \u{b7} {}",
+                        self.model.read(cx).scope_name(scope).unwrap_or_default()
+                    ),
+                };
+                let term = cx.new(|cx| TerminalPanel::new(title, spawn, cx));
+                self.orchestrator_terms.insert(scope, term.clone());
+                self.model.update(cx, |m, _| m.set_terminal(scope, &term));
+                self.add_tab(term.clone(), Some(scope), DockPlacement::Bottom, window, cx);
                 term.read(cx).focus_handle_clone().focus(window, cx);
             }
             Err(e) => self.error = Some(format!("{e:#}")),
@@ -1088,11 +1166,11 @@ impl Workspace {
         cx.notify();
     }
 
-    /// "Start orchestrator · <agent>": starts the project's orchestrator agent; the arrow
-    /// picks another agent, remembers it for the project and starts it.
+    /// "Start orchestrator · <agent>": starts the chosen orchestrator agent; the arrow
+    /// picks another agent, remembers it and starts it.
     fn start_button(
         &self,
-        project: ProjectId,
+        scope: Scope,
         current: &str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -1126,7 +1204,7 @@ impl Workspace {
                             .on_click(move |_, window, cx| {
                                 let name = name.clone();
                                 let _ = this.update(cx, |this, cx| {
-                                    this.start_with(project, &name, window, cx)
+                                    this.start_with(scope, &name, window, cx)
                                 });
                             }),
                     );
@@ -1138,17 +1216,17 @@ impl Workspace {
             })
     }
 
-    /// Make `agent` the project's orchestrator agent, then start it.
+    /// Make `agent` the scope's orchestrator agent, then start it.
     fn start_with(
         &mut self,
-        project: ProjectId,
+        scope: Scope,
         agent: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Err(e) = self
             .model
-            .update(cx, |m, cx| m.set_orchestrator_agent(project, agent, cx))
+            .update(cx, |m, cx| m.set_orchestrator_agent(scope, agent, cx))
         {
             self.error = Some(format!("{e:#}"));
             cx.notify();
@@ -1157,13 +1235,13 @@ impl Workspace {
         self.start_orchestrator(window, cx);
     }
 
-    /// Send the project's wrap-up request to its orchestrator (a new session if none runs).
-    fn wrap_up(&mut self, project: ProjectId, window: &mut Window, cx: &mut Context<Self>) {
-        let prompt = self.model.read(cx).wrap_up_prompt(project);
-        self.run_orchestrator(project, Some(prompt), window, cx);
+    /// Send the scope's wrap-up request to its orchestrator (a new session if none runs).
+    fn wrap_up(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self.model.read(cx).wrap_up_prompt(scope);
+        self.run_orchestrator(scope, Some(prompt), window, cx);
     }
 
-    /// Quit, unless a project's orchestrator did work since its last wrap-up: then ask
+    /// Quit, unless an orchestrator did work since its last wrap-up: then ask
     /// whether to wrap up first. A second Quit while wrap-ups run quits at once.
     fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.quit_after.is_some() {
@@ -1171,11 +1249,10 @@ impl Workspace {
             return;
         }
         let model = self.model.read(cx);
-        let due: Vec<(ProjectId, String)> = model
-            .projects()
-            .iter()
-            .filter(|p| model.wrap_up_due(p.id))
-            .map(|p| (p.id, p.name.clone()))
+        let due: Vec<(Scope, String)> = model
+            .wrap_ups_due(cx)
+            .into_iter()
+            .filter_map(|s| Some((s, model.scope_name(s)?)))
             .collect();
         if due.is_empty() {
             cx.quit();
@@ -1246,11 +1323,11 @@ impl Workspace {
         });
     }
 
-    /// A project's orchestrator saved its handoff: quit if that was the last wrap-up waited
+    /// An orchestrator saved its handoff: quit if that was the last wrap-up waited
     /// for.
-    fn wrap_up_done(&mut self, project: ProjectId, cx: &mut Context<Self>) {
+    fn wrap_up_done(&mut self, scope: Scope, cx: &mut Context<Self>) {
         if let Some(waiting) = &mut self.quit_after {
-            waiting.remove(&project);
+            waiting.remove(&scope);
             if waiting.is_empty() {
                 cx.quit();
             }
@@ -1260,21 +1337,19 @@ impl Workspace {
     fn toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.model.read(cx);
         let theme = cx.theme().clone();
-        let project = model
-            .selected_project()
-            .and_then(|id| model.project(id))
-            .cloned();
+        // The selected project or workspace, its name and its orchestrator agent.
+        let scope = model
+            .scope()
+            .and_then(|s| Some((s, model.scope_name(s)?, model.scope_agent(s)?)));
         let (mut working, mut needs_you, mut cost, mut tokens) = (0, 0, 0.0, 0u64);
-        if let Some(p) = &project {
-            for t in model.tasks_of(p.id) {
-                match Lane::of(t, model.merge_pending(t.id)) {
-                    Lane::Working => working += 1,
-                    Lane::NeedsYou | Lane::ReadyToMerge => needs_you += 1,
-                    _ => {}
-                }
-                cost += t.cost_usd.unwrap_or(0.0);
-                tokens += t.tokens.unwrap_or(0);
+        for t in model.visible_tasks() {
+            match Lane::of(t, model.merge_pending(t.id)) {
+                Lane::Working => working += 1,
+                Lane::NeedsYou | Lane::ReadyToMerge => needs_you += 1,
+                _ => {}
             }
+            cost += t.cost_usd.unwrap_or(0.0);
+            tokens += t.tokens.unwrap_or(0);
         }
         let mut summary = format!("{working} working · {needs_you} need you");
         if cost > 0.0 {
@@ -1283,18 +1358,18 @@ impl Workspace {
         if tokens > 0 {
             summary.push_str(&format!(" · {}", fmt_tokens(tokens)));
         }
-        let term = project
+        let term = scope
             .as_ref()
-            .and_then(|p| self.orchestrator_terms.get(&p.id));
+            .and_then(|(s, ..)| self.orchestrator_terms.get(s));
         // Started and its CLI still running (an exited one can be started again).
-        let started = project
+        let started = scope
             .as_ref()
-            .is_some_and(|p| self.orchestrator_alive(p.id, cx));
+            .is_some_and(|(s, ..)| model.orchestrator_alive(*s, cx));
         let waiting: Vec<String> = self
             .quit_after
             .iter()
             .flatten()
-            .filter_map(|p| model.project(*p).map(|p| p.name.clone()))
+            .filter_map(|s| model.scope_name(*s))
             .collect();
         // A started orchestrator whose tab was closed keeps running; offer to show it.
         let shown = term.is_some_and(|t| {
@@ -1314,15 +1389,15 @@ impl Workspace {
             .h_full()
             .pr_2()
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Halyard"))
-            .when_some(project.clone(), |el, p| {
+            .when_some(scope.clone(), |el, (_, name, _)| {
                 el.child(
                     div()
                         .text_color(theme.muted_foreground)
-                        .child(format!("/ {}", p.name)),
+                        .child(format!("/ {name}")),
                 )
             })
             .child(div().flex_1())
-            .when(project.is_some(), |el| {
+            .when(scope.is_some(), |el| {
                 el.child(
                     div()
                         .text_sm()
@@ -1355,8 +1430,7 @@ impl Workspace {
                         })),
                 )
             })
-            .when_some(project.as_ref().filter(|_| started), |el, p| {
-                let id = p.id;
+            .when_some(scope.clone().filter(|_| started), |el, (id, ..)| {
                 el.child(
                     Button::new("wrap-up")
                         .small()
@@ -1382,8 +1456,8 @@ impl Workspace {
                         ),
                 )
             })
-            .when_some(project.as_ref().filter(|_| !started), |el, p| {
-                el.child(self.start_button(p.id, &p.orchestrator_agent, cx))
+            .when_some(scope.filter(|_| !started), |el, (scope, _, agent)| {
+                el.child(self.start_button(scope, &agent, cx))
             })
             .child(
                 Button::new("open-settings")
@@ -1449,13 +1523,17 @@ pub fn init_quit(cx: &mut gpui_kit::gpui::App) {
             cx.quit();
             return;
         };
-        let asked = handle.update(cx, |_, window, cx| {
-            window.activate_window();
-            workspace.update(cx, |w, cx| w.request_quit(window, cx))
+        // The action arrives while its window is being updated, and that window cannot be
+        // updated again until it is done: ask right after.
+        cx.defer(move |cx| {
+            let asked = handle.update(cx, |_, window, cx| {
+                window.activate_window();
+                workspace.update(cx, |w, cx| w.request_quit(window, cx))
+            });
+            if !matches!(asked, Ok(Ok(()))) {
+                cx.quit();
+            }
         });
-        if !matches!(asked, Ok(Ok(()))) {
-            cx.quit();
-        }
     });
     let key = if cfg!(target_os = "macos") {
         "cmd-q"

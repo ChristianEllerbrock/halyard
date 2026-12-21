@@ -1112,7 +1112,10 @@ impl ThreadPanel {
                     .flex_row()
                     .items_center()
                     .gap_1p5()
-                    .child(crate::format::number_pill(t.number, theme))
+                    .child(crate::format::number_pill(
+                        AppModel::global(cx).read(cx).task_label(t),
+                        theme,
+                    ))
                     .child(
                         div()
                             .min_w_0()
@@ -1250,9 +1253,9 @@ impl ThreadPanel {
         let model = AppModel::global(cx);
         let name = match model.read(cx).task(self.task) {
             Some(t) => format!(
-                "{} #{} {}",
+                "{} {} {}",
                 state_dot(t.state),
-                t.number,
+                model.read(cx).task_label(t),
                 truncate(&t.title, 30)
             ),
             None => "Thread".to_string(),

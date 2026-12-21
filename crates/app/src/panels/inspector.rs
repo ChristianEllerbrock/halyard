@@ -243,6 +243,7 @@ impl InspectorPanel {
         let muted = theme.muted_foreground;
         let mono = theme.mono_font_family.clone();
 
+        let label = self.model.read(cx).task_label(&task);
         let mode = match task.mode {
             AgentMode::Headless => "headless",
             AgentMode::Interactive => "interactive",
@@ -265,7 +266,7 @@ impl InspectorPanel {
                     .child(
                         div()
                             .pt(gpui_kit::gpui::px(2.))
-                            .child(crate::format::number_pill(task.number, &theme)),
+                            .child(crate::format::number_pill(label, &theme)),
                     )
                     .child(
                         div()

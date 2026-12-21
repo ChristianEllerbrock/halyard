@@ -110,6 +110,7 @@ fn new_task(agent: &str, desc: &str, deps: Vec<TaskId>) -> NewTask {
         depends_on: deps,
         model: None,
         difficulty: None,
+        workspace: None,
     }
 }
 
@@ -621,6 +622,119 @@ fn handoff_and_open_work_reach_the_next_session() {
     rt.save_handoff(p.id, "again").unwrap();
     rt.remove_project(p.id, false).unwrap();
     assert_eq!(rt.handoff(p.id), None, "goes with the project");
+}
+
+/// A runtime with two projects, "api" and "web", in the workspace "shop".
+fn shop(agents: Vec<AgentSpec>) -> (Arc<Runtime>, Project, Project, Workspace) {
+    let (rt, api) = setup(agents);
+    let api = rt
+        .add_project(Project {
+            name: "api".into(),
+            ..api
+        })
+        .unwrap();
+    let web = rt
+        .add_project(Project {
+            id: ProjectId::new(),
+            name: "web".into(),
+            root: repo(),
+            orchestrator_agent: "claude".into(),
+            created_at: chrono::Utc::now(),
+        })
+        .unwrap();
+    let w = rt
+        .save_workspace(Workspace {
+            id: WorkspaceId::new(),
+            name: " shop ".into(),
+            projects: vec![api.id, web.id, api.id],
+            orchestrator_agent: "claude".into(),
+            created_at: chrono::Utc::now(),
+        })
+        .unwrap();
+    (rt, api, web, w)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_waits_for_the_merge_of_one_in_another_repository() {
+    let a = fake_agent("a", r#"printf '%s' "$PROMPT" > out.txt"#, true);
+    let (rt, api, web, w) = shop(vec![a]);
+    assert_eq!(w.name, "shop");
+    assert_eq!(w.projects, [api.id, web.id], "each project once, in order");
+    let ws = |desc: &str, deps| NewTask {
+        workspace: Some(w.id),
+        ..new_task("a", desc, deps)
+    };
+    let back = rt.create_task(api.id, ws("endpoint", vec![])).unwrap();
+    let front = rt.create_task(web.id, ws("form", vec![back.id])).unwrap();
+    assert_eq!((back.number, front.number), (1, 1), "numbers stay per repo");
+    rt.start_ready(api.id).unwrap();
+    rt.start_ready(web.id).unwrap();
+    rt.wait_for(&[back.id], WAIT).await.unwrap();
+    // In review is enough inside one repository, not across two.
+    assert!(rt.start_ready(web.id).unwrap().is_empty());
+    assert_eq!(rt.task(front.id).unwrap().state, TaskState::Backlog);
+    // The task it waits for cannot be taken away.
+    let err = rt.remove_project(api.id, false).unwrap_err().to_string();
+    assert!(err.contains("task form"), "{err}");
+
+    // The merge starts it.
+    rt.merge_task(back.id).unwrap();
+    let front = rt.wait_for(&[front.id], WAIT).await.unwrap().remove(0);
+    assert_eq!(front.state, TaskState::Review, "{:?}", front.error);
+    // Its agent was told where the other repository is, not to change it.
+    let prompt = fs::read_to_string(front.worktree.unwrap().join("out.txt")).unwrap();
+    assert!(
+        prompt
+            .starts_with("form\n\nYour working directory is a worktree of the repository \"web\""),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains(&format!("- api: {}", api.root.display())),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("- web:"), "{prompt}");
+}
+
+#[test]
+fn projects_without_a_common_workspace_cannot_depend_on_each_other() {
+    let (rt, api, web, w) = shop(vec![fake_agent("a", "", true)]);
+    let back = rt.create_task(api.id, new_task("a", "x", vec![])).unwrap();
+    rt.remove_workspace(w.id).unwrap();
+    assert!(rt.workspaces().is_empty());
+    assert!(
+        rt.create_task(web.id, new_task("a", "y", vec![back.id]))
+            .is_err()
+    );
+}
+
+#[test]
+fn a_workspace_hands_over_all_its_repositories() {
+    let (rt, api, web, w) = shop(vec![fake_agent("a", "", true)]);
+    rt.create_task(api.id, new_task("a", "x", vec![])).unwrap();
+    rt.create_task(web.id, new_task("a", "y", vec![])).unwrap();
+    let open = rt.open_work(w.id);
+    assert_eq!(
+        open,
+        [
+            "api #1 task x: not started (a)",
+            "web #1 task y: not started (a)"
+        ]
+    );
+    // Its note and wrap-up request are its own.
+    rt.save_handoff(w.id, "Both done.").unwrap();
+    assert_eq!(rt.handoff(api.id), None);
+    assert_eq!(
+        rt.wrap_up_prompt(w.id),
+        orch_runtime::DEFAULT_WORKSPACE_WRAP_UP
+    );
+    // It goes on without a removed project, and goes with its last one.
+    rt.remove_project(api.id, false).unwrap();
+    assert_eq!(rt.workspace(w.id).unwrap().projects, [web.id]);
+    rt.remove_project(web.id, false).unwrap();
+    assert!(rt.workspaces().is_empty());
+    assert_eq!(rt.handoff(w.id), None);
+    let err = rt.save_handoff(w.id, "late").unwrap_err().to_string();
+    assert!(err.contains("removed"), "{err}");
 }
 
 /// The real `agy` over ACP: a task, then a follow-up that continues its session.

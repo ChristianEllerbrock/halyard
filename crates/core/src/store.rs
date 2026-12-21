@@ -2,6 +2,7 @@
 
 use crate::model::{
     AgentEvent, AgentEventKind, AgentMode, Difficulty, Project, ProjectId, Task, TaskId, TaskState,
+    Workspace, WorkspaceId,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{OptionalExtension, Row, params};
@@ -77,11 +78,26 @@ CREATE TABLE events (
           AND (t2.created_at < tasks.created_at
                OR (t2.created_at = tasks.created_at AND t2.id <= tasks.id)));",
     "ALTER TABLE tasks ADD COLUMN difficulty TEXT;",
+    // Workspaces: projects worked on together. A task remembers which one created it (no
+    // foreign key: it may outlive the workspace).
+    "CREATE TABLE workspaces (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        orchestrator_agent TEXT NOT NULL,
+        created_at TEXT NOT NULL
+     );
+     CREATE TABLE workspace_projects (
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        PRIMARY KEY (workspace_id, project_id)
+     );
+     ALTER TABLE tasks ADD COLUMN workspace_id TEXT;",
 ];
 
 const TASK_COLUMNS: &str = "id, project_id, title, description, agent, mode, state, branch, \
     worktree, session_id, depends_on, result, error, cost_usd, created_at, updated_at, \
-    merged_commit, tokens, model, number, difficulty";
+    merged_commit, tokens, model, number, difficulty, workspace_id";
 
 fn conv_err<E>(idx: usize, e: E) -> rusqlite::Error
 where
@@ -165,6 +181,10 @@ fn task_from_row(r: &Row<'_>) -> rusqlite::Result<Task> {
         difficulty: r
             .get::<_, Option<String>>(20)?
             .and_then(|d| Difficulty::parse(&d)),
+        workspace_id: r
+            .get::<_, Option<String>>(21)?
+            .map(|id| parse_id(21, &id))
+            .transpose()?,
     })
 }
 
@@ -302,13 +322,89 @@ impl Store {
         Ok(())
     }
 
+    /// Create a workspace or replace it, with its projects in the given order.
+    pub fn upsert_workspace(&self, w: &Workspace) -> StoreResult<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO workspaces (id, name, orchestrator_agent, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                orchestrator_agent = excluded.orchestrator_agent",
+            params![
+                w.id.to_string(),
+                w.name,
+                w.orchestrator_agent,
+                ts(&w.created_at)
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM workspace_projects WHERE workspace_id = ?1",
+            params![w.id.to_string()],
+        )?;
+        for (ix, p) in w.projects.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO workspace_projects (workspace_id, project_id, position)
+                 VALUES (?1, ?2, ?3)",
+                params![w.id.to_string(), p.to_string(), ix as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Ordered by created_at ascending.
+    pub fn list_workspaces(&self) -> StoreResult<Vec<Workspace>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, orchestrator_agent, created_at FROM workspaces
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let mut list = stmt
+            .query_map([], |r| {
+                let id: String = r.get(0)?;
+                let created: String = r.get(3)?;
+                Ok(Workspace {
+                    id: parse_id(0, &id)?,
+                    name: r.get(1)?,
+                    projects: Vec::new(),
+                    orchestrator_agent: r.get(2)?,
+                    created_at: parse_ts(3, &created)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut stmt = conn.prepare(
+            "SELECT project_id FROM workspace_projects WHERE workspace_id = ?1
+             ORDER BY position ASC",
+        )?;
+        for w in &mut list {
+            w.projects = stmt
+                .query_map(params![w.id.to_string()], |r| {
+                    let id: String = r.get(0)?;
+                    parse_id(0, &id)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+        }
+        Ok(list)
+    }
+
+    /// Its projects and their tasks stay.
+    pub fn delete_workspace(&self, id: WorkspaceId) -> StoreResult<()> {
+        self.lock().execute(
+            "DELETE FROM workspaces WHERE id = ?1",
+            params![id.to_string()],
+        )?;
+        Ok(())
+    }
+
     /// Inserts a task, giving it the project's next number (`task.number` is ignored).
     /// Returns that number.
     pub fn insert_task(&self, task: &Task) -> StoreResult<u32> {
         let sql = format!(
             "INSERT INTO tasks ({TASK_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, \
              ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, \
-             (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks WHERE project_id = ?2), ?20)"
+             (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks WHERE project_id = ?2), ?20, ?21)"
         );
         let mode = enum_to_string(&task.mode)?;
         let state = enum_to_string(&task.state)?;
@@ -337,6 +433,7 @@ impl Store {
                 task.tokens.map(|n| n as i64),
                 task.model,
                 task.difficulty.map(Difficulty::as_str),
+                task.workspace_id.map(|w| w.to_string()),
             ],
         )?;
         let number: i64 = conn.query_row(
@@ -357,7 +454,7 @@ impl Store {
                 mode = ?6, state = ?7, branch = ?8, worktree = ?9, session_id = ?10,
                 depends_on = ?11, result = ?12, error = ?13, cost_usd = ?14,
                 created_at = ?15, updated_at = ?16, merged_commit = ?17, tokens = ?18, model = ?19,
-                difficulty = ?20
+                difficulty = ?20, workspace_id = ?21
              WHERE id = ?1",
             params![
                 task.id.to_string(),
@@ -380,6 +477,7 @@ impl Store {
                 task.tokens.map(|n| n as i64),
                 task.model,
                 task.difficulty.map(Difficulty::as_str),
+                task.workspace_id.map(|w| w.to_string()),
             ],
         )?;
         if n == 0 {
