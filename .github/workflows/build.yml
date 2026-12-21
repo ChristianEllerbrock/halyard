@@ -1,0 +1,81 @@
+# Checks, then the macOS .dmg and the Linux .AppImage and .deb as artifacts of the run. release.yml
+# uses it for main; start it by hand (Actions, Build, Run workflow) to try the packages of
+# another branch. Such a build has no number.
+name: Build
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      number:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  HALYARD_BUILD_NUMBER: ${{ inputs.number }}
+
+jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
+  macos:
+    needs: check
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/package-macos.sh --universal
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  linux:
+    needs: check
+    # An older Ubuntu on purpose: the AppImage runs on systems with this glibc or a newer one.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/linux-deps.sh
+      - run: scripts/package-linux.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: |
+            dist/*.AppImage
+            dist/*.deb
+          if-no-files-found: error
+
+  # The packages must install and start where nothing was prepared for building Halyard.
+  linux-install:
+    needs: linux
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux
+      - name: Install, start and remove the .deb
+        run: |
+          dpkg-deb --info ./*.deb
+          sudo apt-get update -q
+          sudo apt-get install -y ./*.deb
+          halyard --version
+          if ldd /usr/bin/halyard | grep "not found"; then exit 1; fi
+          sudo apt-get remove -y halyard
+          test ! -e /usr/bin/halyard
+      - name: Start the AppImage
+        run: |
+          chmod +x ./*.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 ./*.AppImage --version

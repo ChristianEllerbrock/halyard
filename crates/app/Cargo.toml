@@ -12,6 +12,7 @@ orch-runtime = { workspace = true }
 orch-mcp = { workspace = true }
 orch-agents = { workspace = true }
 orch-git = { workspace = true }
+orch-update = { workspace = true }
 gpui-kit = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }

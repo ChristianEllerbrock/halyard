@@ -1,5 +1,19 @@
 # Packaging
 
+## Branches and builds
+
+- Work happens on `develop` (directly or through feature branches). `main` only gets merges:
+  `git switch main && git merge --no-ff develop && git push`.
+- Every push to `main` publishes a release (`.github/workflows/release.yml`): checks, then a
+  universal macOS .dmg and a Linux x86_64 .AppImage and .deb, tagged `build-<N>`. Its notes list the
+  commits since the last build.
+- **Build number instead of a version:** N goes up by one with every push to `main`. The
+  workflow passes it as `HALYARD_BUILD_NUMBER`; About and `halyard --version` show it with the
+  commit. Anything built elsewhere is a "development build". The version in `Cargo.toml` is not
+  used.
+- Pushes to `develop` and pull requests run the checks only (`ci.yml`). To try the packages
+  before merging, run the Build workflow by hand on `develop` (`build.yml`).
+
 ## macOS (.app and .dmg)
 
 ```sh
@@ -7,11 +21,12 @@ scripts/package-macos.sh              # this Mac's architecture
 scripts/package-macos.sh --universal  # arm64 + x86_64 in one binary
 ```
 
-Writes `dist/Halyard.app` and `dist/Halyard-<version>-<arch>.dmg` (the version is the
-workspace's in `Cargo.toml`). The .dmg holds the app and an Applications link to drag it onto.
+Writes `dist/Halyard.app` and `dist/Halyard-build-<N>-macos-<arch>.dmg` (`Halyard-dev-…`
+without a build number). The .dmg holds the app and an Applications link to drag it onto.
 
-- **Signing:** ad-hoc by default. That runs on the Mac that built it; on another Mac,
-  Gatekeeper blocks it until it is opened once with right-click → Open. For distribution, set
+- **Signing:** ad-hoc by default. That runs on the Mac that built it; on another Mac
+  (or once downloaded), Gatekeeper blocks it: open it once, then allow it in System Settings →
+  Privacy & Security → Open Anyway. The GitHub builds are signed this way too. For distribution, set
   `SIGN_IDENTITY` to a "Developer ID Application" identity (hardened runtime, timestamp) and
   `NOTARY_PROFILE` to a `xcrun notarytool store-credentials` profile to notarize and staple.
 - **Icon:** `assets/Halyard.icns`, drawn by `scripts/make-icon.swift` (a sail hoisted by its
@@ -26,18 +41,53 @@ workspace's in `Cargo.toml`). The .dmg holds the app and an Applications link to
 - **MCP registration:** (claude and copilot need none.) grok and agy are registered with the path of the running binary. After
   moving the app (for example into /Applications), use Settings → AIs → Connect again.
 
-## Linux (AppImage)
+## Updates
+
+`crates/update` finds, downloads and installs new builds; `crates/app/src/updater.rs` is its user
+interface.
+
+- **Check:** 10 s after the start and every 6 hours, `releases/latest` of the GitHub API (the
+  setting `update.check` = `off` stops it). Development builds never check.
+- **What it needs from a release:** the tag `build-<N>`, the file names the packaging scripts
+  give, and the SHA-256 GitHub publishes for each file. Renaming any of these leaves installed
+  builds without updates.
+- **Safety:** https only, only files from this repository's releases, checksum, and the new
+  program must start and print the expected build number before anything is replaced. The
+  packages are not signed with a key of our own: whoever can publish releases in this repository
+  can update every installation.
+- **macOS:** the .app is swapped with the one from the .dmg (the old one comes back if that
+  fails). **AppImage:** the file is replaced. **.deb:** `pkexec apt-get install`, so the system
+  asks for the password. Anywhere else (not writable, started from the .dmg, built from source)
+  the button opens the release page.
+- **Try it:** in a debug build with `HALYARD_BUILD_NUMBER=1`, `HALYARD_UPDATE_URL=http://…`
+  points to a server that answers `/latest` like the GitHub API. Released builds ignore it.
+
+## License texts
+
+All packages contain Halyard's `LICENSE` and `THIRD-PARTY-LICENSES.txt`, written while
+packaging by `scripts/third-party-licenses.py` from the libraries built in for that platform.
+Packaging fails when a library has no license text and declares neither MIT nor Apache-2.0:
+look its license up and teach the script about it.
+
+Checked on 2026-12-21: everything is MIT, Apache-2.0 or similar, except two libraries under
+MPL-2.0 (only changes to those libraries must be shared) and, on Linux only, KDE's Wayland
+protocol descriptions under LGPL-2.1 (`wayland-protocols-plasma`, through GPUI).
+
+## Linux (AppImage and .deb)
 
 ```sh
 scripts/package-linux.sh
 ```
 
-Runs on Linux (x86_64 or aarch64) and writes `dist/Halyard-<version>-<arch>.AppImage`. Not yet
-built or run on a Linux machine: expect a first round of fixes.
+Runs on Linux (x86_64 or aarch64) and writes `dist/Halyard-build-<N>-linux-<arch>.AppImage`
+and `.deb`. GitHub builds both on Ubuntu 22.04, then installs and starts them (`--version`) on
+22.04 and 24.04. The window has not been tried on a Linux machine yet.
 
-- **Build dependencies** (Debian/Ubuntu): `build-essential pkg-config libxkbcommon-dev
-  libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev
-  libfreetype-dev libvulkan-dev libzstd-dev`. At run time GPUI needs Vulkan (Mesa or the GPU
+- **.deb:** the same files as in the AppImage, under `/usr`. `dpkg-shlibdeps` finds the packages
+  of the linked libraries; those loaded while running (Vulkan, xkbcommon, Wayland) are listed in
+  the script. Its version is the build number.
+
+- **Build dependencies:** `scripts/linux-deps.sh` installs them on Debian/Ubuntu. At run time GPUI needs Vulkan (Mesa or the GPU
   driver) and an X11 or Wayland session.
 - **appimagetool:** taken from `$APPIMAGETOOL`, from PATH, or downloaded once to
   `target/appimagetool-<arch>.AppImage`. It runs with `APPIMAGE_EXTRACT_AND_RUN=1`, so no FUSE

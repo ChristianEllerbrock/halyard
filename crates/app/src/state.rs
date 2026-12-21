@@ -393,6 +393,12 @@ impl AppModel {
     }
 
     /// Tasks of a project, oldest first.
+    /// How many tasks' agents are working right now, in all projects.
+    pub fn working(&self) -> usize {
+        let running = |t: &&Task| t.state == TaskState::Running;
+        self.tasks.values().filter(running).count()
+    }
+
     pub fn tasks_of(&self, project: ProjectId) -> Vec<&Task> {
         let mut v: Vec<&Task> = self
             .tasks

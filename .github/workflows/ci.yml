@@ -1,33 +1,34 @@
-name: CI
+# Format, lint and tests. Runs for every push to develop and every pull request, and as the
+# first step of build.yml.
+name: Checks
 
 on:
   push:
-    branches: [main]
+    branches: [develop]
   pull_request:
-  workflow_dispatch:
+  workflow_call:
 
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
-          components: clippy, rustfmt
+      - uses: actions/checkout@v7
+      - name: Install the Rust version of rust-toolchain.toml
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: Install Linux system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libssl-dev pkg-config clang
-      - name: Set git identity
+        with:
+          # Keep the compiled libraries after a failed test too.
+          cache-on-failure: true
+      - name: Install Linux libraries
+        run: scripts/linux-deps.sh
+      - name: Set git identity (tests commit)
         run: |
           git config --global user.email ci@example.com
           git config --global user.name CI
@@ -36,43 +37,5 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
-        run: cargo test --workspace
-
-  build:
-    needs: check
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-14
-            target: aarch64-apple-darwin
-          - os: macos-13
-            target: x86_64-apple-darwin
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-      - name: Install Linux system dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libssl-dev pkg-config clang
-      - name: Build
-        run: cargo build --release -p halyard --target ${{ matrix.target }}
-      - name: Binary size
-        run: |
-          ls -lh target/${{ matrix.target }}/release/halyard
-          size=$(ls -lh target/${{ matrix.target }}/release/halyard | awk '{print $5}')
-          echo "| ${{ matrix.target }} | $size |" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: halyard-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/halyard
+        # Cargo.toml optimizes the libraries even in development builds: not worth it here.
+        run: cargo test --workspace --no-fail-fast --config 'profile.dev.package."*".opt-level=0'

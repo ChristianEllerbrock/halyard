@@ -5,6 +5,7 @@
 //! crate draws snapshots; tests read [`TerminalSession::text`].
 
 mod palette;
+mod pty;
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
@@ -17,7 +18,7 @@ use anyhow::{Context, Result};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -110,6 +111,7 @@ pub enum ScrollTo {
 struct Listener {
     events: Sender<PtyEvent>,
     last_output_ms: Arc<AtomicU64>,
+    output_since_input: Arc<AtomicBool>,
     started: Instant,
     exit: Arc<Mutex<Option<Option<i32>>>>,
     writer: Arc<OnceLock<EventLoopSender>>,
@@ -121,6 +123,7 @@ impl EventListener for Listener {
             Event::Wakeup => {
                 self.last_output_ms
                     .store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                self.output_since_input.store(true, Ordering::Release);
                 let _ = self.events.send(PtyEvent::Output);
             }
             Event::Title(t) => {
@@ -148,7 +151,9 @@ pub struct TerminalSession {
     size: Mutex<Size>,
     started: Instant,
     last_output_ms: Arc<AtomicU64>,
-    last_input: Mutex<Instant>,
+    /// Set by output, cleared by input. No times are compared: a program can print before
+    /// `spawn` returns, and input and output can fall into the same millisecond.
+    output_since_input: Arc<AtomicBool>,
     exit: Arc<Mutex<Option<Option<i32>>>>,
 }
 
@@ -176,11 +181,13 @@ impl TerminalSession {
         let (tx, rx) = channel();
         let started = Instant::now();
         let last_output_ms = Arc::new(AtomicU64::new(0));
+        let output_since_input = Arc::new(AtomicBool::new(false));
         let exit = Arc::new(Mutex::new(None));
         let writer_cell = Arc::new(OnceLock::new());
         let listener = Listener {
             events: tx,
             last_output_ms: last_output_ms.clone(),
+            output_since_input: output_since_input.clone(),
             started,
             exit: exit.clone(),
             writer: writer_cell.clone(),
@@ -194,7 +201,7 @@ impl TerminalSession {
             &size,
             ListenerProxy::wrap(&listener),
         )));
-        let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
+        let event_loop = EventLoop::new(term.clone(), listener, pty::Pty(pty), true, false)?;
         let writer = event_loop.channel();
         let _ = writer_cell.set(writer.clone());
         event_loop.spawn();
@@ -206,14 +213,14 @@ impl TerminalSession {
             size: Mutex::new(size),
             started,
             last_output_ms,
-            last_input: Mutex::new(Instant::now()),
+            output_since_input,
             exit,
         })
     }
 
     /// Send raw bytes (keystrokes, pasted text) to the program.
     pub fn write(&self, bytes: impl Into<Vec<u8>>) {
-        *self.last_input.lock().expect("input lock") = Instant::now();
+        self.output_since_input.store(false, Ordering::Release);
         let _ = self.writer.send(Msg::Input(Cow::Owned(bytes.into())));
     }
 
@@ -253,12 +260,7 @@ impl TerminalSession {
 
     /// True if the program produced output after the most recent input.
     pub fn output_since_input(&self) -> bool {
-        let input_at = self
-            .last_input
-            .lock()
-            .expect("input lock")
-            .duration_since(self.started);
-        Duration::from_millis(self.last_output_ms.load(Ordering::Relaxed)) > input_at
+        self.output_since_input.load(Ordering::Acquire)
     }
 
     /// The visible screen as plain text, trailing spaces trimmed per line.
@@ -390,6 +392,7 @@ impl ListenerProxy {
         Listener {
             events: l.events.clone(),
             last_output_ms: l.last_output_ms.clone(),
+            output_since_input: l.output_since_input.clone(),
             started: l.started,
             exit: l.exit.clone(),
             writer: l.writer.clone(),
