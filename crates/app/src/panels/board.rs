@@ -565,7 +565,7 @@ impl Render for BoardPanel {
                 .items_center()
                 .justify_center()
                 .text_color(cx.theme().muted_foreground)
-                .child("Add a project to get started")
+                .child("Add a repo to get started")
                 .into_any_element();
         }
         let mut tasks: Vec<(Task, Lane)> = model

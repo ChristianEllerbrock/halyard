@@ -72,7 +72,7 @@ impl ProjectsPanel {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Add project".into()),
+            prompt: Some("Add repo".into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
@@ -325,7 +325,7 @@ impl ProjectsPanel {
                 )
                 .child(
                     Button::new("add-project-empty")
-                        .label("Add project\u{2026}")
+                        .label("Add repo\u{2026}")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_folder(cx))),
                 )
                 .when_some(self.error.clone(), |d, e| {
@@ -333,7 +333,7 @@ impl ProjectsPanel {
                 });
         }
 
-        // Project switcher: the selected project, its menu lists the others and "Add project…".
+        // Project switcher: the selected project, its menu lists the others and "Add repo…".
         let this = cx.entity().downgrade();
         let switcher_model = model.clone();
         let switcher = div().px_2().pt_2().pb_1().child(
@@ -393,7 +393,7 @@ impl ProjectsPanel {
                     let model = switcher_model.clone();
                     menu.separator()
                         .item(
-                            PopupMenuItem::new("Add project\u{2026}")
+                            PopupMenuItem::new("Add repo\u{2026}")
                                 .icon(IconName::FolderPlus)
                                 .on_click(move |_, _, cx| {
                                     let _ = this.update(cx, |this, cx| this.pick_folder(cx));
@@ -417,7 +417,7 @@ impl ProjectsPanel {
                         })
                         .item(
                             // With a workspace selected it would be unclear which one.
-                            PopupMenuItem::new("Remove project\u{2026}")
+                            PopupMenuItem::new("Remove repo\u{2026}")
                                 .icon(IconName::FolderMinus)
                                 .disabled(
                                     selected_project.is_none() || selected_workspace.is_some(),

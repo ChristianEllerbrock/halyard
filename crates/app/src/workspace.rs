@@ -926,7 +926,7 @@ impl Workspace {
         });
     }
 
-    /// "Remove project…": confirm, then remove the project from Halyard.
+    /// "Remove repo…": confirm, then remove the project from Halyard.
     fn ask_remove_project(
         &mut self,
         project: ProjectId,
@@ -1032,7 +1032,7 @@ impl Workspace {
                 alert.ok_text("Close").show_cancel(false)
             } else {
                 alert
-                    .ok_text("Remove project")
+                    .ok_text("Remove repo")
                     .ok_variant(ButtonVariant::Danger)
                     .on_ok(move |_, window, cx| {
                         let res =

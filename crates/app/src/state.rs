@@ -53,7 +53,7 @@ pub enum ModelEvent {
     CenterViewChanged,
     /// A tab's right-click menu: close tabs of its group.
     CloseTabs(PanelId, CloseTabs),
-    /// "Remove project…" was chosen: the workspace asks for confirmation.
+    /// "Remove repo…" was chosen: the workspace asks for confirmation.
     AskRemoveProject(ProjectId),
     /// A folder to add is not a git repository: the workspace offers to initialize one.
     AskInitRepo(PathBuf),
