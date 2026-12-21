@@ -106,11 +106,39 @@ pub struct ThreadPanel {
     input: Entity<InputState>,
     send_error: Option<String>,
     focus_handle: FocusHandle,
+    /// False while docked at a side: only the center's tabs report their view (the
+    /// workspace keeps this current).
+    in_center: bool,
 }
 
 impl ThreadPanel {
     pub fn task(&self) -> TaskId {
         self.task
+    }
+
+    /// Whether the panel sits in the center; leaving it withdraws its view. True when it
+    /// just moved into the center (its view is reported by the caller then).
+    pub fn set_in_center(&mut self, in_center: bool, cx: &mut Context<Self>) -> bool {
+        if self.in_center == in_center {
+            return false;
+        }
+        self.in_center = in_center;
+        if !in_center {
+            AppModel::report_view(CenterView::Thread(self.task), false, cx);
+        }
+        in_center
+    }
+
+    /// For a panel made for a side dock: it never reported a view, so none is withdrawn (the
+    /// center may show the same task).
+    pub fn at_side(mut self) -> Self {
+        self.in_center = false;
+        self
+    }
+
+    /// Whether the follow-up box holds text that was not sent.
+    pub fn has_draft(&self, cx: &App) -> bool {
+        !self.input.read(cx).value().trim().is_empty()
     }
 
     pub fn new(task: TaskId, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -127,6 +155,7 @@ impl ThreadPanel {
             input: input.clone(),
             send_error: None,
             focus_handle: cx.focus_handle(),
+            in_center: true,
         };
         for e in model.read(cx).events(task) {
             this.push_event(e);
@@ -394,11 +423,15 @@ impl gpui_kit::base::dock::Panel for ThreadPanel {
     }
 
     fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
-        AppModel::report_view(CenterView::Thread(self.task), active, cx);
+        if self.in_center {
+            AppModel::report_view(CenterView::Thread(self.task), active, cx);
+        }
     }
 
     fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        AppModel::report_view(CenterView::Thread(self.task), false, cx);
+        if self.in_center {
+            AppModel::report_view(CenterView::Thread(self.task), false, cx);
+        }
     }
 }
 
@@ -1252,6 +1285,11 @@ impl ThreadPanel {
     fn tab_label(&self, cx: &App) -> Option<SharedString> {
         let model = AppModel::global(cx);
         let name = match model.read(cx).task(self.task) {
+            // A side dock is narrow: the number leaves room for the close button, and the
+            // header shows the title.
+            Some(t) if !self.in_center => {
+                format!("{} {}", state_dot(t.state), model.read(cx).task_label(t))
+            }
             Some(t) => format!(
                 "{} {} {}",
                 state_dot(t.state),

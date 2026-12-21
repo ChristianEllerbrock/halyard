@@ -287,7 +287,7 @@ impl BoardPanel {
         let hash: usize = task.agent.bytes().map(usize::from).sum();
         let avatar_bg = crate::format::lane_color(hash, theme);
         let muted = theme.muted_foreground;
-        let model = self.model.clone();
+        let (model, beside) = (self.model.clone(), self.model.clone());
 
         // In a workspace the repository goes with the number, on its own line.
         let repo = self.model.read(cx).repo_name(task.project_id);
@@ -499,7 +499,18 @@ impl BoardPanel {
                             .child(status),
                     ),
             )
-            .child(div().flex_none().text_color(muted).child(ago(time, now)));
+            .child(div().flex_none().text_color(muted).child(ago(time, now)))
+            .child(
+                Button::new(SharedString::from(format!("beside-{id}")))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::PanelRight)
+                    .tooltip("Open next to the Inspector")
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        beside.update(cx, |m, cx| m.open_beside(id, cx));
+                    }),
+            );
         if lane == Lane::ReadyToMerge {
             let (m1, m2) = (self.model.clone(), self.model.clone());
             footer = footer

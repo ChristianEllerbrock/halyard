@@ -71,7 +71,10 @@ pub struct Workspace {
     shown: Option<(Scope, Vec<ProjectId>)>,
     /// The project the side docks' Graphs show.
     shown_project: Option<ProjectId>,
+    /// The thread tab opened last next to the Inspector.
+    beside: Option<PanelId>,
     board: PanelId,
+    inspector: PanelId,
     shell: PanelId,
     orchestrator_terms: HashMap<Scope, Entity<TerminalPanel>>,
     /// "Wrap up, then quit": what is still wrapping up. Halyard quits when the last one
@@ -131,7 +134,9 @@ impl Workspace {
             stashed: HashMap::new(),
             shown: None,
             shown_project: None,
+            beside: None,
             board: placeholder,
+            inspector: placeholder,
             shell: placeholder,
             orchestrator_terms: HashMap::new(),
             quit_after: None,
@@ -174,7 +179,7 @@ impl Workspace {
 
         cx.subscribe_in(&dock, window, |this, _, ev: &DockEvent, window, cx| {
             if matches!(ev, DockEvent::LayoutChanged) {
-                if this.sync_graph_placement(cx) {
+                if this.sync_placement(cx) {
                     this.report_center(window, cx);
                 }
                 this.schedule_save(cx);
@@ -188,46 +193,42 @@ impl Workspace {
         })
         .detach();
 
-        cx.subscribe_in(
-            &model,
-            window,
-            |this, model, event: &ModelEvent, window, cx| {
-                if matches!(event, ModelEvent::Agent(_)) {
-                    return;
+        cx.subscribe_in(&model, window, |this, _, event: &ModelEvent, window, cx| {
+            if matches!(event, ModelEvent::Agent(_)) {
+                return;
+            }
+            this.sync_project(window, cx);
+            match event {
+                ModelEvent::OpenThread { task, beside } => {
+                    if *beside {
+                        this.open_beside(*task, window, cx)
+                    } else {
+                        this.open_thread(*task, window, cx)
+                    }
                 }
-                this.sync_project(window, cx);
-                match event {
-                    ModelEvent::SelectionChanged => {
-                        if let Some(task) = model.read(cx).selected_task() {
-                            this.open_thread(task, window, cx);
-                        }
-                    }
-                    ModelEvent::AskRemoveProject(p) => this.ask_remove_project(*p, window, cx),
-                    ModelEvent::AskInitRepo(path) => this.ask_init_repo(path.clone(), window, cx),
-                    ModelEvent::ProjectRemoved(p) => {
-                        this.preview.remove(p);
-                        this.drop_tabs((*p).into(), window, cx)
-                    }
-                    ModelEvent::WorkspaceRemoved(w) => this.drop_tabs((*w).into(), window, cx),
-                    ModelEvent::Open(target) => this.open_target(target.clone(), window, cx),
-                    ModelEvent::OpenThreads { tasks, split } => {
-                        this.open_threads(tasks, *split, window, cx)
-                    }
-                    ModelEvent::Preview(target) => this.preview(target.clone(), window, cx),
-                    // The displayed tab changed (the dock does not always report that).
-                    ModelEvent::CenterViewChanged | ModelEvent::TabStateChanged => {
-                        this.schedule_save(cx)
-                    }
-                    ModelEvent::CloseTabs(panel, which) => {
-                        this.close_tabs(*panel, *which, window, cx)
-                    }
-                    ModelEvent::HandoffSaved(p) => this.wrap_up_done(*p, cx),
-                    ModelEvent::Agent(_) => return,
-                    _ => {}
+                ModelEvent::AskRemoveProject(p) => this.ask_remove_project(*p, window, cx),
+                ModelEvent::AskInitRepo(path) => this.ask_init_repo(path.clone(), window, cx),
+                ModelEvent::ProjectRemoved(p) => {
+                    this.preview.remove(p);
+                    this.drop_tabs((*p).into(), window, cx)
                 }
-                cx.notify();
-            },
-        )
+                ModelEvent::WorkspaceRemoved(w) => this.drop_tabs((*w).into(), window, cx),
+                ModelEvent::Open(target) => this.open_target(target.clone(), window, cx),
+                ModelEvent::OpenThreads { tasks, split } => {
+                    this.open_threads(tasks, *split, window, cx)
+                }
+                ModelEvent::Preview(target) => this.preview(target.clone(), window, cx),
+                // The displayed tab changed (the dock does not always report that).
+                ModelEvent::CenterViewChanged | ModelEvent::TabStateChanged => {
+                    this.schedule_save(cx)
+                }
+                ModelEvent::CloseTabs(panel, which) => this.close_tabs(*panel, *which, window, cx),
+                ModelEvent::HandoffSaved(p) => this.wrap_up_done(*p, cx),
+                ModelEvent::Agent(_) => return,
+                _ => {}
+            }
+            cx.notify();
+        })
         .detach();
         this.sync_project(window, cx);
         this
@@ -241,6 +242,7 @@ impl Workspace {
         let board = cx.new(BoardPanel::new);
         self.board = PanelId::from(board.entity_id());
         let inspector = cx.new(InspectorPanel::new);
+        self.inspector = PanelId::from(inspector.entity_id());
         let shell = cx.new(|cx| TerminalPanel::shell("Shell", shell_cwd(), cx));
         self.shell = PanelId::from(shell.entity_id());
 
@@ -285,6 +287,49 @@ impl Workspace {
         let panel = cx.new(|cx| ThreadPanel::new(task, window, cx));
         let id = self.add_center(panel, project, window, cx);
         self.threads.insert(task, id);
+    }
+
+    /// Show the thread of `task` in the right dock, next to the Inspector. One tab is enough
+    /// there: it replaces the last one opened this way, unless that holds an unsent
+    /// follow-up or was moved elsewhere.
+    fn open_beside(&mut self, task: TaskId, window: &mut Window, cx: &mut Context<Self>) {
+        let at_side = self.side_threads(cx);
+        let open = at_side.iter().find(|(_, p)| p.read(cx).task() == task);
+        if let Some((id, _)) = open {
+            self.select_tab(*id, window, cx);
+        } else {
+            let last = at_side
+                .into_iter()
+                .find(|(id, p)| self.beside == Some(*id) && !p.read(cx).has_draft(cx));
+            let project = self.model.read(cx).task(task).map(|t| t.project_id);
+            let panel = cx.new(|cx| ThreadPanel::new(task, window, cx).at_side());
+            let owner = project.map(Scope::Project);
+            self.beside = Some(self.add_tab(panel, owner, DockPlacement::Right, window, cx));
+            // After adding, so that the dock is never empty.
+            if let Some((id, old)) = last {
+                self.closers.remove(&id);
+                self.owned.remove(&id);
+                self.dock
+                    .update(cx, |area, cx| area.remove_panel(old, window, cx));
+            }
+        }
+        self.dock.update(cx, |area, cx| {
+            if !area.is_dock_open(DockPlacement::Right) {
+                area.toggle_dock(DockPlacement::Right, window, cx);
+            }
+        });
+        self.schedule_save(cx);
+    }
+
+    /// The threads in the right dock.
+    fn side_threads(&self, cx: &Context<Self>) -> Vec<(PanelId, Entity<ThreadPanel>)> {
+        let area = self.dock.read(cx);
+        let Some(tree) = area.layout(DockPlacement::Right) else {
+            return Vec::new();
+        };
+        tree.panels()
+            .filter_map(|id| Some((id, area.panel(id)?.view().downcast().ok()?)))
+            .collect()
     }
 
     /// Open the threads of `tasks` as tabs next to the Board, or side by side; the first then
@@ -520,10 +565,11 @@ impl Workspace {
         );
     }
 
-    /// Tell each Graph tab whether it is in the center (only there does it report its view).
+    /// Tell each Graph and thread tab whether it is in the center (only there does it report its view).
     /// True when one moved into the center.
-    fn sync_graph_placement(&self, cx: &mut Context<Self>) -> bool {
+    fn sync_placement(&self, cx: &mut Context<Self>) -> bool {
         let mut graphs = Vec::new();
+        let mut threads = Vec::new();
         {
             let area = self.dock.read(cx);
             for placement in [
@@ -536,16 +582,23 @@ impl Workspace {
                     continue;
                 };
                 for id in tree.panels() {
-                    if let Some(view) = area.panel(id)
-                        && let Ok(p) = view.view().downcast::<HistoryPanel>()
-                    {
-                        graphs.push((p, placement == DockPlacement::Center));
+                    let Some(view) = area.panel(id).map(|v| v.view()) else {
+                        continue;
+                    };
+                    let center = placement == DockPlacement::Center;
+                    if let Ok(p) = view.clone().downcast::<HistoryPanel>() {
+                        graphs.push((p, center));
+                    } else if let Ok(p) = view.downcast::<ThreadPanel>() {
+                        threads.push((p, center));
                     }
                 }
             }
         }
         let mut entered = false;
         for (p, center) in graphs {
+            entered |= p.update(cx, |p, cx| p.set_in_center(center, cx));
+        }
+        for (p, center) in threads {
             entered |= p.update(cx, |p, cx| p.set_in_center(center, cx));
         }
         entered
@@ -656,7 +709,7 @@ impl Workspace {
         // A Graph rebuilt in a side dock may have reported its view already: tell it where
         // it is, then have the center's top tabs report, so the sidebar highlights what
         // the middle shows.
-        self.sync_graph_placement(cx);
+        self.sync_placement(cx);
         if let Some(p) = self.shown_project {
             self.retarget_side_graphs(p, cx);
         }
@@ -715,6 +768,8 @@ impl Workspace {
             |t: TaskId, cx: &Context<Self>| self.model.read(cx).task(t).map(|t| t.project_id);
         if any.clone().downcast::<BoardPanel>().is_ok() {
             self.board = id;
+        } else if any.clone().downcast::<InspectorPanel>().is_ok() {
+            self.inspector = id;
         } else if let Ok(term) = any.clone().downcast::<TerminalPanel>() {
             if term.read(cx).is_shell() {
                 self.shell = id;
@@ -722,7 +777,12 @@ impl Workspace {
         } else if let Ok(p) = any.clone().downcast::<ThreadPanel>() {
             self.closers.insert(id, closer(p.clone()));
             let task = p.read(cx).task();
-            self.threads.insert(task, id);
+            if placement == DockPlacement::Right {
+                p.update(cx, |p, cx| p.set_in_center(false, cx));
+                self.beside = Some(id);
+            } else {
+                self.threads.insert(task, id);
+            }
             if let Some(project) = task_project(task, cx) {
                 self.own(p, view, project, placement);
             }
@@ -874,14 +934,27 @@ impl Workspace {
             owner == scope || matches!(owner, Scope::Project(p) if projects.contains(&p))
         };
 
-        // Every tab in the center and bottom, and each tab group's active one.
-        let (in_dock, actives) = {
+        // Every tab in the center and bottom, and each tab group's active one. Of the right
+        // dock, only the threads change with the project.
+        let at_side: Vec<PanelId> = self.side_threads(cx).into_iter().map(|t| t.0).collect();
+        for id in &at_side {
+            if let Some(tab) = self.owned.get_mut(id) {
+                tab.placement = DockPlacement::Right;
+            }
+        }
+        let (mut in_dock, actives) = {
             let area = self.dock.read(cx);
             let mut ids = Vec::new();
             let mut actives = Vec::new();
-            for placement in [DockPlacement::Center, DockPlacement::Bottom] {
+            for placement in [
+                DockPlacement::Center,
+                DockPlacement::Bottom,
+                DockPlacement::Right,
+            ] {
                 if let Some(tree) = area.layout(placement) {
-                    ids.extend(tree.panels());
+                    if placement != DockPlacement::Right {
+                        ids.extend(tree.panels());
+                    }
                     tree.root().walk(&mut |node| {
                         if let PaneRef::Tabs { panels, active_ix } = node.kind()
                             && let Some(id) = panels.get(active_ix)
@@ -893,6 +966,7 @@ impl Workspace {
             }
             (ids, actives)
         };
+        in_dock.extend(at_side);
         // Forget tabs the user closed (neither in the dock nor stashed).
         let stashed: Vec<PanelId> = self.stashed.values().flat_map(|s| s.tabs.clone()).collect();
         self.owned
@@ -945,6 +1019,25 @@ impl Workspace {
                 .find(|id| self.owned.get(id).map(|t| t.placement) == Some(placement))
                 .unwrap_or(fallback);
             self.select_tab(active, window, cx);
+        }
+        // Adding a thread at the right displayed it: go back to what was displayed there.
+        let at_right = |id: &PanelId| {
+            self.owned
+                .get(id)
+                .is_some_and(|t| t.placement == DockPlacement::Right)
+        };
+        if back.tabs.iter().any(at_right) {
+            let shown = back.active.iter().copied().find(at_right);
+            let stays = actives.iter().copied().find(|id| {
+                !leaving.contains(id)
+                    && self
+                        .dock
+                        .read(cx)
+                        .layout(DockPlacement::Right)
+                        .is_some_and(|tree| tree.find_panel_node(*id).is_some())
+            });
+            let show = shown.or(stays).unwrap_or(self.inspector);
+            self.select_tab(show, window, cx);
         }
         self.schedule_save(cx);
     }

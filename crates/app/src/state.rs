@@ -43,6 +43,12 @@ pub enum ModelEvent {
     MergeRequested(TaskId),
     /// Show something in a center tab (the workspace opens it, or selects it if open).
     Open(OpenTarget),
+    /// Show a task's thread in a center tab, or with `beside` in the right dock, next to the
+    /// Inspector.
+    OpenThread {
+        task: TaskId,
+        beside: bool,
+    },
     /// Open the threads of these tasks, as tabs next to the Board or side by side.
     OpenThreads {
         tasks: Vec<TaskId>,
@@ -780,9 +786,24 @@ impl AppModel {
         }
     }
 
-    /// Select a task (or none). Selecting the selected task again still emits
-    /// `SelectionChanged`, so a closed thread tab can be reopened by clicking it.
+    /// Select a task and show its thread in the center (or select none). Selecting the
+    /// selected task again still opens it, so a closed thread tab comes back.
     pub fn select_task(&mut self, id: Option<TaskId>, cx: &mut Context<Self>) {
+        self.focus_task(id, cx);
+        if let Some(task) = id {
+            let beside = false;
+            cx.emit(ModelEvent::OpenThread { task, beside });
+        }
+    }
+
+    /// Select a task and show its thread next to the Inspector; the center stays as it is.
+    pub fn open_beside(&mut self, task: TaskId, cx: &mut Context<Self>) {
+        self.focus_task(Some(task), cx);
+        let beside = true;
+        cx.emit(ModelEvent::OpenThread { task, beside });
+    }
+
+    fn focus_task(&mut self, id: Option<TaskId>, cx: &mut Context<Self>) {
         if self.selected_task != id || id.is_some() {
             if let Some(p) = id.and_then(|id| self.tasks.get(&id)).map(|t| t.project_id) {
                 self.focus_project(p);
