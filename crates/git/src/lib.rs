@@ -1,8 +1,10 @@
 //! Git worktree, diff and merge operations via the `git` CLI.
 
+mod branches;
 mod history;
 mod staging;
 
+pub use branches::{Branches, SwitchTo};
 pub use history::{CommitDetails, FileChange, GraphCommit, RefKind, RefLabel};
 pub use staging::WorkingState;
 

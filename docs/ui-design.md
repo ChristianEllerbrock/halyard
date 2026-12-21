@@ -4,6 +4,7 @@ These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (ag
 
 ## Layout (dock)
 - **Left: Project sidebar**, showing only the selected project: a project switcher (its menu lists all projects and "Add repo…"), the fixed entries **Board**, **Graph**, **Stats** and **Settings**, then the project's tasks. Each task row: status dot, number pill (`#12`), title and run time, with the agent and model below in small muted text. (The Git tab was dropped: the Graph and the Inspector show branches, tags and changes.)
+- **Branch menu:** under the project switcher (in a workspace: under each repository) stands the branch checked out in the project folder. Its menu switches to another local branch, one that is only on the remote, or a new one; task branches (`halyard/…`) are left out. A task remembers the branch checked out when it was created (`Task::base`, "Merges into" in the Inspector): it starts from it, also after a switch, and can be merged only while that branch is checked out. The menu shows how many open tasks belong to another branch. Uncommitted changes come along with a switch; git refuses it when they would be overwritten.
 - **Task numbers:** every task gets a per-project number (#1, #2, … in creation order; `Store::insert_task` assigns it). It shows as a pill (`format::number_pill`) in the sidebar, on board cards, in the thread tab and header, and in the Inspector; commits read `#12 Title [halyard task 1a2b3c4d]` and merges `Merge #12: Title`. The orchestrator sees the numbers and is told not to put its own prefixes ("A:") in titles.
 - **Task model:** the model a task was given, else the one its CLI reported at session start (`AppModel::task_model`).
 - **Center: tabs** of the selected project only: Board, Graph, task threads, diffs and files. Switching projects hides the other projects' tabs and brings back this project's. Board, Shell and the side panels have no close button; every other tab does.
@@ -79,6 +80,8 @@ Modeled on Zed's agent panel (`panels/thread.rs`, tool recognition in `panels/to
 ## Graph tab
 
 A table, as in GitKraken (`panels/history.rs`, column model in `graph_columns.rs`): Branch / Tag, Graph, Commit message, Author, Date and SHA. Drag a header edge to resize a column; Commit message takes what is left (columns right of it are resized from their left edge). Right-click the header to show or hide columns (Commit message always shows; SHA starts hidden) or to reset the widths. The Graph column is as wide as its lanes need until it is dragged. Widths and visibility are shared by all Graph tabs and saved in the settings table (`graph.columns`).
+
+Double-click a branch label, or right-click a row with branches ("Check out develop"), to check a branch out; both use the same switch as the sidebar's branch menu (`AppModel::switch_branch`). Not offered: the current branch, task branches, and a remote branch that has a local one. A refused switch says why above the table, too.
 
 ## Commit details (Inspector)
 

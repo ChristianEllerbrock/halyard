@@ -327,6 +327,13 @@ impl InspectorPanel {
                 muted,
             ));
         }
+        if let Some(b) = &task.base {
+            details = details.child(field(
+                "Merges into",
+                div().font_family(mono.clone()).child(b.clone()),
+                muted,
+            ));
+        }
         if let Some(w) = &task.worktree {
             details = details.child(field(
                 "Worktree",
