@@ -25,6 +25,8 @@ pub enum BusEvent {
     /// The orchestrator of a project or workspace saved its handoff note (the end of a
     /// wrap-up).
     HandoffSaved(Scope),
+    /// Credential sets, whether they are entered, or who waits for them changed.
+    CredentialsChanged,
 }
 
 #[derive(Clone)]

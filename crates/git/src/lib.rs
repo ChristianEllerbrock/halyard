@@ -441,6 +441,20 @@ impl Repo {
         Ok(files)
     }
 
+    /// The patches of the commits that merging `branch` into the current branch would bring in.
+    pub fn patches_of(&self, branch: &str) -> Result<String> {
+        git(
+            &self.root,
+            &[
+                "log",
+                "-p",
+                "--no-color",
+                "--format=%B",
+                &format!("HEAD..{branch}"),
+            ],
+        )
+    }
+
     /// Files that merging `branch` into the current branch would change.
     pub fn files_changed_by(&self, branch: &str) -> Result<Vec<String>> {
         let out = git(

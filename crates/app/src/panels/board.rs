@@ -299,6 +299,7 @@ impl BoardPanel {
         let now = Utc::now();
         let selected = self.model.read(cx).selected_task() == Some(id);
         let color = lane_color(lane, theme);
+        let wants = self.model.read(cx).credential_request(id);
         let live = if lane == Lane::Working {
             self.activity.get(&id)
         } else {
@@ -312,6 +313,12 @@ impl BoardPanel {
             .map(|(d, l)| (d.id, d.title.as_str(), dependency_met(task, d), *l))
             .collect();
         let status = match lane {
+            Lane::NeedsYou | Lane::InReview if wants.is_some() => {
+                format!(
+                    "Needs credentials: {}",
+                    wants.as_deref().unwrap_or_default()
+                )
+            }
             Lane::Working => live
                 .map(|(l, _)| l.clone())
                 .unwrap_or_else(|| "Starting\u{2026}".into()),
@@ -587,6 +594,19 @@ impl BoardPanel {
                         beside.update(cx, |m, cx| m.open_beside(id, cx));
                     }),
             );
+        if let Some(set) = wants {
+            let project = task.project_id;
+            footer = footer.child(
+                Button::new(SharedString::from(format!("credentials-{id}")))
+                    .xsmall()
+                    .primary()
+                    .label("Enter\u{2026}")
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        crate::credentials_dialog::ask(project, Some(set.clone()), window, cx);
+                    }),
+            );
+        }
         if lane == Lane::ReadyToMerge {
             let (m1, m2) = (self.model.clone(), self.model.clone());
             footer = footer
@@ -658,7 +678,7 @@ impl Render for BoardPanel {
         let mut tasks: Vec<(Task, Lane)> = model
             .visible_tasks()
             .into_iter()
-            .map(|t| (t.clone(), Lane::of(t, model.merge_pending(t.id))))
+            .map(|t| (t.clone(), Lane::of(t, model)))
             .collect();
         let empty = tasks.is_empty();
         tasks.sort_by_key(|(t, _)| t.created_at);
@@ -667,7 +687,7 @@ impl Render for BoardPanel {
             if !info.contains_key(d)
                 && let Some(t) = model.task(*d)
             {
-                info.insert(*d, (t.clone(), Lane::of(t, model.merge_pending(*d))));
+                info.insert(*d, (t.clone(), Lane::of(t, model)));
             }
         }
         let linked = crate::links::merge_progress(info.values().map(|(t, _)| t));
@@ -705,6 +725,10 @@ impl Render for BoardPanel {
             if lane == Lane::Queued {
                 // The user's notes first.
                 items.sort_by_key(|(t, _)| t.state != TaskState::Note);
+            }
+            if lane == Lane::NeedsYou {
+                // A worker that waits right now comes before what failed.
+                items.sort_by_key(|(t, _)| t.state != TaskState::Running);
             }
             // Only worth it for several tasks; one opens with a click on its card.
             let watch: Vec<TaskId> = match lane {

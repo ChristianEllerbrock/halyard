@@ -694,6 +694,33 @@ impl OrchestratorTools {
     }
 
     #[tool(
+        description = "List the credential sets the user set up for logging in to test \
+        environments: their names, their variables and whether they are entered right now. \
+        Values are never shown to any AI."
+    )]
+    async fn list_credentials(&self) -> Result<String, String> {
+        #[derive(Serialize)]
+        struct SetView {
+            repo: String,
+            name: String,
+            variables: Vec<String>,
+            entered: bool,
+        }
+        let mut sets = Vec::new();
+        for p in self.projects() {
+            for s in self.rt.credential_sets(p.id) {
+                sets.push(SetView {
+                    repo: p.name.clone(),
+                    entered: s.entered(),
+                    name: s.name,
+                    variables: s.fields.into_iter().map(|f| f.name).collect(),
+                });
+            }
+        }
+        to_json(&sets)
+    }
+
+    #[tool(
         description = "Save a handoff note for the next orchestrator session of this project \
         or workspace (replaces the last one). The next session gets it in its first message. Call it at the \
         end of a wrap-up."

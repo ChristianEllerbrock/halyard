@@ -77,6 +77,17 @@ Modeled on Zed's agent panel (`panels/thread.rs`, tool recognition in `panels/to
 - The header shows agent · model · branch · state · time · tokens · cost, totaled over all runs (the first and each follow-up), plus "N runs" when there are several. A failed run leaves a red "Failed" line where it ended; a successful one leaves nothing.
 - The CLIs name tools differently (claude `Bash/Read/Edit`, grok `grep/search_replace`, agy `run_command/edit_file`, copilot `bash/view/create`); `tool_view::classify` maps them. Add a name there when a new tool shows up as a wrench.
 
+## Credentials for test environments
+
+Rule: no AI sees a value, and Halyard never saves one. Whatever an AI reads ends up in our database, in its CLI's session files and at its provider (`orch_runtime::credentials`).
+
+- **Sets** belong to a project (Project settings, CREDENTIALS): a name and environment variables. The names are saved in the settings table (`project.<id>.credentials`), the values stay in memory until Halyard quits, or until "Forget".
+- **Use:** a worker runs `"$HALYARD" with <set> -- <command>`. That process asks Halyard over loopback with a token that is valid while the task runs, starts the command with the variables and replaces hidden values in its output with `•••`, also URL-encoded, JSON-escaped, in Base64 and as `user:password` in Base64. Values under 4 characters can't be masked.
+- **Missing values:** the command waits 90 seconds at a time (exit code 75, the worker runs it again). The task moves to "Needs you" with "Enter…" on its card and in the Inspector.
+- **Safety nets:** events and results are masked before they are stored; a follow-up message with a value is refused; files or commits with a value are neither committed by Halyard nor merged.
+- **Limits:** a program that gets a value can pass it on, and nothing finds one in a screenshot, a trace or a saved login. `halyard run` (no window) offers no credentials.
+- New text that holds what an agent or the user wrote goes through `Runtime::emit` or `Runtime::masked` before it is stored.
+
 ## Graph tab
 
 A table, as in GitKraken (`panels/history.rs`, column model in `graph_columns.rs`): Branch / Tag, Graph, Commit message, Author, Date and SHA. Drag a header edge to resize a column; Commit message takes what is left (columns right of it are resized from their left edge). Right-click the header to show or hide columns (Commit message always shows; SHA starts hidden) or to reset the widths. The Graph column is as wide as its lanes need until it is dragged. Widths and visibility are shared by all Graph tabs and saved in the settings table (`graph.columns`).

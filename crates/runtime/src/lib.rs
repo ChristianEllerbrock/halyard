@@ -1,6 +1,7 @@
 //! Task lifecycle: creates worktrees, runs worker agents, records their events and
 //! moves tasks through the state machine. Shared by the MCP server and the UI.
 
+pub mod credentials;
 mod owner;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -66,11 +67,22 @@ pub struct Runtime {
     tree_lock: Mutex<()>,
     /// Marks this process as alive; set by [`Runtime::recover`].
     owner: OnceLock<owner::Owner>,
+    credentials: credentials::Credentials,
 }
 
 /// The error of a task whose Halyard ended during its run.
 pub const INTERRUPTED: &str = "Interrupted: Halyard closed while the agent was working. Retry \
     starts the task again; what the agent changed so far is still in its worktree.";
+
+/// Said when a task's files contain a value of the project's credentials.
+fn leak_warning(files: &[String]) -> String {
+    format!(
+        "a value of the project's credentials is in: {}. It must not go into the repository, so \
+         Halyard did not commit or merge this. Have the agent remove the value (from its commits, \
+         too, by rewriting them) and read it from the environment instead",
+        list_some(files, 8)
+    )
+}
 
 /// Settings key of an AI's default model.
 fn default_model_key(agent: &str) -> String {
@@ -154,6 +166,7 @@ impl Runtime {
             state_lock: Mutex::new(()),
             tree_lock: Mutex::new(()),
             owner: OnceLock::new(),
+            credentials: Default::default(),
         })
     }
 
@@ -861,6 +874,10 @@ impl Runtime {
             prompt.push_str("\n\n");
             prompt.push_str(&note);
         }
+        if let Some(note) = self.credentials_note(&task) {
+            prompt.push_str("\n\n");
+            prompt.push_str(&note);
+        }
         self.launch(task, prompt, None)
     }
 
@@ -901,6 +918,15 @@ impl Runtime {
         if task.state != TaskState::Review {
             bail!("task is {:?}; follow-ups need a task in review", task.state);
         }
+        if self
+            .masker(task.project_id)
+            .is_some_and(|m| m.finds(text.as_bytes()))
+        {
+            bail!(
+                "the message contains a value of the project's credentials, which the AI would \
+                 save. Name the credential set instead"
+            );
+        }
         let session = task.session_id.clone();
         self.launch(task, text, session)
     }
@@ -938,6 +964,7 @@ impl Runtime {
             task.base = Some(base).filter(|b| b != "HEAD");
         }
         self.record_run(task.id, None);
+        self.set_request(task.id, None);
         self.transition(&mut task, TaskAction::Start)?;
 
         let cwd = task.worktree.clone().expect("worktree set above");
@@ -969,6 +996,7 @@ impl Runtime {
                 rt.run_headless(id, adapter.as_ref(), &req, cancel_rx).await
             };
             rt.running.lock().expect("running lock").remove(&id);
+            rt.revoke_credentials(id);
             if let Err(e) = rt.finish(id, outcome) {
                 tracing::error!(task = %id, "finishing task failed: {e:#}");
             }
@@ -995,6 +1023,7 @@ impl Runtime {
         cmd.args(&spec.args)
             .current_dir(&spec.cwd)
             .envs(spec.env.iter().cloned())
+            .envs(self.credentials_env(id))
             .env_remove("CLAUDECODE")
             .env_remove("CLAUDE_CODE_ENTRYPOINT")
             .stdin(Stdio::piped())
@@ -1098,6 +1127,7 @@ impl Runtime {
         cmd.args(&spec.args)
             .current_dir(&spec.cwd)
             .envs(spec.env.iter().cloned())
+            .envs(self.credentials_env(id))
             // A worker must not think it runs nested inside another Claude Code session.
             .env_remove("CLAUDECODE")
             .env_remove("CLAUDE_CODE_ENTRYPOINT")
@@ -1197,8 +1227,19 @@ impl Runtime {
                 return Ok(());
             }
             RunOutcome::Succeeded { text, cost, tokens } => {
+                let text = text.map(|t| self.masked(task.project_id, t));
+                let leaks = self.files_with_credentials(&task);
+                let text = if leaks.is_empty() {
+                    text
+                } else {
+                    Some(format!(
+                        "{}\n\n{}",
+                        leak_warning(&leaks),
+                        text.unwrap_or_default()
+                    ))
+                };
                 // Commit whatever the agent changed so review and merge see a clean branch.
-                if let Some(wt) = &task.worktree {
+                if let Some(wt) = task.worktree.as_ref().filter(|_| leaks.is_empty()) {
                     let repo = Repo::open(wt)?;
                     let msg = commit_subject(&task);
                     if let Err(e) = repo.commit_all(wt, &msg) {
@@ -1217,6 +1258,7 @@ impl Runtime {
                 )?;
             }
             RunOutcome::Failed(error) => {
+                let error = self.masked(task.project_id, error);
                 self.emit(
                     id,
                     AgentEventKind::Error {
@@ -1339,6 +1381,10 @@ impl Runtime {
             .branch
             .clone()
             .ok_or_else(|| anyhow!("task has no branch"))?;
+        let leaks = self.files_with_credentials(&task);
+        if !leaks.is_empty() {
+            bail!("can't merge #{}: {}", task.number, leak_warning(&leaks));
+        }
         if let Some(wt) = &task.worktree {
             repo.commit_all(wt, &commit_subject(&task))?;
         }
@@ -1521,6 +1567,7 @@ impl Runtime {
         ] {
             let _ = self.set_setting(&key, None);
         }
+        self.forget_project_credentials(project);
         self.bus.publish(BusEvent::ProjectRemoved(project));
         // Its workspaces go on with their other projects; one left empty goes too.
         for mut w in workspaces {
@@ -1573,7 +1620,22 @@ impl Runtime {
         Ok(())
     }
 
+    /// `text` without the values of the project's credentials.
+    fn masked(&self, project: ProjectId, text: String) -> String {
+        match self.masker(project) {
+            Some(m) => m.mask(&text),
+            None => text,
+        }
+    }
+
     fn emit(&self, task_id: TaskId, kind: AgentEventKind) -> Result<()> {
+        // Agents should never have a value; if one shows up anyway, it is not saved here.
+        let task = self.credentials.any().then(|| self.task(task_id).ok());
+        let masker = task.flatten().and_then(|t| self.masker(t.project_id));
+        let kind = match masker {
+            Some(m) => m.mask_json(kind),
+            None => kind,
+        };
         let _g = self.state_lock.lock().expect("state lock");
         let seq = self.store.last_seq(task_id)?.map_or(0, |s| s + 1);
         let event = AgentEvent {

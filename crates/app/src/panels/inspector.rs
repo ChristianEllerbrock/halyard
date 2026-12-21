@@ -6,6 +6,7 @@ use crate::state::{AppModel, ModelEvent, OpenTarget};
 use chrono::{DateTime, Utc};
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
 use gpui_kit::component::text::TextView;
@@ -276,6 +277,34 @@ impl InspectorPanel {
                             .child(task.title.clone()),
                     ),
             );
+        if let Some(set) = self.model.read(cx).credential_request(id) {
+            let project = task.project_id;
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(theme.warning)
+                            .child(format!("Needs credentials: {set}")),
+                    )
+                    .child(
+                        Button::new("enter-credentials")
+                            .small()
+                            .primary()
+                            .label("Enter\u{2026}")
+                            .on_click(move |_, window, cx| {
+                                let set = Some(set.clone());
+                                crate::credentials_dialog::ask(project, set, window, cx)
+                            }),
+                    ),
+            );
+        }
         if task.state == TaskState::Note {
             return col
                 .child(

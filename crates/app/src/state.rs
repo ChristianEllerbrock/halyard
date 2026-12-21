@@ -62,6 +62,8 @@ pub enum ModelEvent {
     /// The project's working tree, index or commits changed through Halyard; git views
     /// reload now instead of at their next poll.
     RepoChanged(ProjectId),
+    /// Credential sets, or who waits for them, changed.
+    CredentialsChanged,
     /// A branch switch started or ended, or its error was dismissed.
     BranchSwitch,
     /// The center tab on display changed between the Board, a Graph and anything else.
@@ -243,6 +245,10 @@ impl AppModel {
             tracing::error!("checking for interrupted tasks failed: {e:#}");
         }
 
+        if let Err(e) = tokio.block_on(rt.serve_credentials()) {
+            tracing::error!("workers can't use credentials: {e:#}");
+        }
+
         let projects = store.list_projects()?;
         let workspaces = store.list_workspaces()?;
         let mut tasks = HashMap::new();
@@ -374,6 +380,7 @@ impl AppModel {
                 cx.emit(ModelEvent::Agent(e))
             }
             BusEvent::MergeRequested { task_id } => cx.emit(ModelEvent::MergeRequested(task_id)),
+            BusEvent::CredentialsChanged => cx.emit(ModelEvent::CredentialsChanged),
             BusEvent::HandoffSaved(scope) => {
                 cx.emit(ModelEvent::HandoffSaved(scope));
                 cx.notify();
@@ -656,6 +663,11 @@ impl AppModel {
 
     pub fn selected_task(&self) -> Option<TaskId> {
         self.selected_task
+    }
+
+    /// The credential set the task asked for and that is not entered yet.
+    pub fn credential_request(&self, task: TaskId) -> Option<String> {
+        self.rt.credential_request(task)
     }
 
     pub fn merge_pending(&self, task: TaskId) -> bool {
@@ -1486,7 +1498,15 @@ impl Lane {
         Lane::Done,
     ];
 
-    pub fn of(task: &Task, merge_pending: bool) -> Lane {
+    pub fn of(task: &Task, model: &AppModel) -> Lane {
+        // A worker waits for credentials that only the user can enter.
+        if task.state == TaskState::Running && model.credential_request(task.id).is_some() {
+            return Lane::NeedsYou;
+        }
+        Self::of_state(task, model.merge_pending(task.id))
+    }
+
+    fn of_state(task: &Task, merge_pending: bool) -> Lane {
         if merge_pending {
             return Lane::ReadyToMerge;
         }
