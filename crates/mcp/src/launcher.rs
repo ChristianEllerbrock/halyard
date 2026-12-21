@@ -42,6 +42,8 @@ How to work:
 7. When a task is good, merge_task it. Unless the project allows auto-merge, the user approves each merge; if merge_task says it is still waiting for approval, carry on with other work; wait_for_tasks counts that task as not settled until the user answers and then reports the merge outcome, so keep waiting with it before you finish. If the merge conflicts, ask the agent to resolve it. merge_task is the only way work lands in the project: never copy, move or apply files from a worktree into the project yourself, and never run git merge, commit or push there, even if a merge is waiting or was rejected.
 8. Finish with a short summary for the user: what was done, what was merged, and anything left open.
 
+A handoff from the last session, if there is one, follows these instructions: start from it, and check the open work it names before planning anew. When the user asks you to wrap up, do what that request says and end with save_handoff.
+
 Keep the user informed with brief progress notes. Ask the user when the goal is ambiguous rather than guessing."##,
         name = project.name,
         root = project.root.display(),
@@ -89,16 +91,20 @@ pub fn orchestrator_request(
     goal: String,
     resume_session: Option<String>,
     model: Option<String>,
+    context: Option<String>,
 ) -> RunRequest {
     let prompt = if resume_session.is_some() {
         goal
     } else {
-        let role = system_prompt(project, agents);
-        if goal.trim().is_empty() {
-            role
-        } else {
-            format!("{role}\n\nGoal: {goal}")
+        // The role, what the last session left (see `Runtime::session_context`), the goal.
+        let mut prompt = system_prompt(project, agents);
+        if let Some(c) = context.filter(|c| !c.trim().is_empty()) {
+            prompt = format!("{prompt}\n\n{c}");
         }
+        if !goal.trim().is_empty() {
+            prompt = format!("{prompt}\n\nGoal: {goal}");
+        }
+        prompt
     };
     RunRequest {
         prompt,
@@ -170,7 +176,15 @@ mod tests {
             created_at: chrono::Utc::now(),
         };
         let agents = [agent("claude")];
-        let new = orchestrator_request(&p, &agents, "c.json".into(), String::new(), None, None);
+        let new = orchestrator_request(
+            &p,
+            &agents,
+            "c.json".into(),
+            String::new(),
+            None,
+            None,
+            None,
+        );
         assert!(
             new.system_prompt.is_none(),
             "shown, not hidden in a system prompt"
@@ -179,15 +193,38 @@ mod tests {
             new.prompt
                 .starts_with("You are the orchestrator for the project \"shop\"")
         );
-        let goal =
-            orchestrator_request(&p, &agents, "c.json".into(), "Add tests".into(), None, None);
+        let goal = orchestrator_request(
+            &p,
+            &agents,
+            "c.json".into(),
+            "Add tests".into(),
+            None,
+            None,
+            None,
+        );
         assert!(goal.prompt.ends_with("\n\nGoal: Add tests"));
+        let handed = orchestrator_request(
+            &p,
+            &agents,
+            "c.json".into(),
+            "Add tests".into(),
+            None,
+            None,
+            Some("Handoff from the last session: X".into()),
+        );
+        assert!(
+            handed
+                .prompt
+                .ends_with("\n\nHandoff from the last session: X\n\nGoal: Add tests"),
+            "role, then the handoff, then the goal"
+        );
         let resumed = orchestrator_request(
             &p,
             &agents,
             "c.json".into(),
             "go on".into(),
             Some("s1".into()),
+            None,
             None,
         );
         assert_eq!(resumed.prompt, "go on");

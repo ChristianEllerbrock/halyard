@@ -59,6 +59,8 @@ pub enum ModelEvent {
     GraphColumnsChanged,
     /// A tab changed what it saves in the layout (e.g. a Markdown file's preview).
     TabStateChanged,
+    /// The project's orchestrator saved its handoff note: a wrap-up is done.
+    HandoffSaved(ProjectId),
 }
 
 /// What the displayed center tab shows. Sidebars highlight only the row whose view this
@@ -152,10 +154,11 @@ impl MergeApprover for UiApprover {
     }
 }
 
-/// A live orchestrator for a project: its MCP server and how to start its CLI.
+/// A live orchestrator for a project: its MCP server, kept while Halyard runs.
 pub struct OrchestratorSession {
     pub server: McpServer,
-    pub spawn: SpawnOptions,
+    /// When the server was started (the first orchestrator start in this run of Halyard).
+    pub started: chrono::DateTime<chrono::Utc>,
 }
 
 pub struct AppModel {
@@ -311,6 +314,10 @@ impl AppModel {
                 cx.emit(ModelEvent::Agent(e))
             }
             BusEvent::MergeRequested { task_id } => cx.emit(ModelEvent::MergeRequested(task_id)),
+            BusEvent::HandoffSaved(project) => {
+                cx.emit(ModelEvent::HandoffSaved(project));
+                cx.notify();
+            }
         }
         cx.notify();
     }
@@ -654,12 +661,10 @@ impl AppModel {
         }
     }
 
-    /// Start (or return) the project's orchestrator: an MCP server plus the command to run
-    /// the orchestrator CLI interactively in a terminal panel.
-    pub fn orchestrator_spawn(&mut self, project: ProjectId) -> Result<SpawnOptions> {
-        if let Some(s) = self.orchestrators.get(&project) {
-            return Ok(s.spawn.clone());
-        }
+    /// The command for a new orchestrator session of the project, run interactively in a
+    /// terminal panel; starts the project's MCP server the first time. `goal` is sent with
+    /// the instructions and the last session's handoff (empty: none).
+    pub fn orchestrator_spawn(&mut self, project: ProjectId, goal: String) -> Result<SpawnOptions> {
         let p = self
             .project(project)
             .cloned()
@@ -682,22 +687,33 @@ impl AppModel {
                 ));
             }
         }
-        let approver: Arc<dyn MergeApprover> = Arc::new(UiApprover {
-            tx: self.approvals.clone(),
-            rt: self.rt.clone(),
-        });
-        let rt = self.rt.clone();
-        let server = self
-            .tokio
-            .block_on(orch_mcp::serve(rt, project, approver))?;
+        if !self.orchestrators.contains_key(&project) {
+            let approver: Arc<dyn MergeApprover> = Arc::new(UiApprover {
+                tx: self.approvals.clone(),
+                rt: self.rt.clone(),
+            });
+            let rt = self.rt.clone();
+            let server = self
+                .tokio
+                .block_on(orch_mcp::serve(rt, project, approver))?;
+            self.orchestrators.insert(
+                project,
+                OrchestratorSession {
+                    server,
+                    started: chrono::Utc::now(),
+                },
+            );
+        }
+        let server = &self.orchestrators[&project].server;
         let run_dir = default_db_path()
             .parent()
             .map(|d| d.join("run"))
             .unwrap_or_else(|| "run".into());
-        let cfg = write_claude_mcp_config(&server, &run_dir)?;
+        let cfg = write_claude_mcp_config(server, &run_dir)?;
         // The orchestrator runs on its AI's default model from Settings, if one is set.
         let model = self.rt.default_model(&agent.name);
-        let req = orchestrator_request(&p, &agents, cfg, String::new(), None, model);
+        let context = self.rt.session_context(project);
+        let req = orchestrator_request(&p, &agents, cfg, goal, None, model, context);
         let cmd = adapter_for(orchestrator_spec(&agent)).interactive_command(&req);
         let mut env = cmd.env;
         if bridged {
@@ -705,20 +721,50 @@ impl AppModel {
             env.push((orch_mcp::bridge::URL_ENV.into(), server.url()));
             env.push((orch_mcp::bridge::TOKEN_ENV.into(), server.token.clone()));
         }
-        let spawn = SpawnOptions {
+        Ok(SpawnOptions {
             program: cmd.program,
             args: cmd.args,
             cwd: Some(cmd.cwd),
             env,
+        })
+    }
+
+    // ----- Wrap-up -----
+
+    /// The handoff note the project's last orchestrator session saved.
+    pub fn handoff(&self, project: ProjectId) -> Option<orch_runtime::Handoff> {
+        self.rt.handoff(project)
+    }
+
+    /// What "Wrap up" asks the project's orchestrator.
+    pub fn wrap_up_prompt(&self, project: ProjectId) -> String {
+        self.rt.wrap_up_prompt(project)
+    }
+
+    pub fn set_wrap_up_prompt(
+        &mut self,
+        project: ProjectId,
+        text: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.rt.set_wrap_up_prompt(project, text)?;
+        cx.notify();
+        Ok(())
+    }
+
+    /// Whether quitting should offer a wrap-up: the project's orchestrator ran in this run
+    /// of Halyard and a task changed since then and since the last handoff.
+    pub fn wrap_up_due(&self, project: ProjectId) -> bool {
+        let Some(s) = self.orchestrators.get(&project) else {
+            return false;
         };
-        self.orchestrators.insert(
-            project,
-            OrchestratorSession {
-                server,
-                spawn: spawn.clone(),
-            },
-        );
-        Ok(spawn)
+        let since = self
+            .rt
+            .handoff(project)
+            .map_or(s.started, |h| h.saved_at.max(s.started));
+        self.tasks
+            .values()
+            .any(|t| t.project_id == project && t.updated_at > since)
     }
 
     pub fn cancel_task(&mut self, id: TaskId) -> Result<()> {

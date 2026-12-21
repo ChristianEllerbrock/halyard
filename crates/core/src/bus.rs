@@ -15,6 +15,8 @@ pub enum BusEvent {
     MergeRequested {
         task_id: TaskId,
     },
+    /// The project's orchestrator saved its handoff note (the end of a wrap-up).
+    HandoffSaved(ProjectId),
 }
 
 #[derive(Clone)]

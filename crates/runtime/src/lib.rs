@@ -2,7 +2,7 @@
 //! moves tasks through the state machine. Shared by the MCP server and the UI.
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::Utc;
+use chrono::{DateTime, Local, Utc};
 use orch_agents::models::{Models, list_models};
 use orch_agents::{AgentAdapter, RunRequest, adapter_for};
 use orch_core::bus::{BusEvent, EventBus};
@@ -76,6 +76,38 @@ fn workers_key(project: ProjectId) -> String {
 /// Settings key of the AI a project's tasks go to unless the user names another.
 fn preferred_worker_key(project: ProjectId) -> String {
     format!("project.{project}.preferred_worker")
+}
+
+/// Settings keys of a project's handoff note and when it was saved (RFC 3339).
+fn handoff_key(project: ProjectId) -> String {
+    format!("project.{project}.handoff")
+}
+
+fn handoff_at_key(project: ProjectId) -> String {
+    format!("project.{project}.handoff_at")
+}
+
+/// Settings key of a project's own wrap-up request (unset: [`DEFAULT_WRAP_UP`]).
+fn wrap_up_key(project: ProjectId) -> String {
+    format!("project.{project}.wrap_up")
+}
+
+/// What "Wrap up" asks the orchestrator, unless the project has its own text.
+pub const DEFAULT_WRAP_UP: &str = "Wrap up this session: the user is about to close Halyard. \
+1) Check that the work done in this session is reflected in the project's documentation \
+(CLAUDE.md, ROADMAP.md, README and similar, whichever exist): what changed, new conventions, \
+known issues. If something is missing or outdated, create an easy task for a worker to update \
+it, check the result and merge it. Do not start other new work. \
+2) Then call save_handoff with a note for the next session: what was done, what is open or \
+half done (tasks in review, failed or not started) and why, decisions made and their reasons, \
+and what to do next. Keep it short and concrete: the next orchestrator starts from this note. \
+3) Tell the user in one line that the wrap-up is done.";
+
+/// The orchestrator's note for its next session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Handoff {
+    pub note: String,
+    pub saved_at: DateTime<Utc>,
 }
 
 /// Settings key of a project's "Allow auto-merge when no conflicts".
@@ -213,6 +245,107 @@ impl Runtime {
             bail!("{a} is not allowed to take this project's tasks");
         }
         self.set_setting(&preferred_worker_key(project), agent)
+    }
+
+    /// The handoff note the project's last orchestrator session saved, if any.
+    pub fn handoff(&self, project: ProjectId) -> Option<Handoff> {
+        let note = self.setting(&handoff_key(project))?;
+        let saved_at = self
+            .setting(&handoff_at_key(project))
+            .and_then(|t| DateTime::parse_from_rfc3339(&t).ok())
+            .map(|t| t.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now);
+        Some(Handoff { note, saved_at })
+    }
+
+    /// Save the orchestrator's note for its next session (replaces the last one).
+    pub fn save_handoff(&self, project: ProjectId, note: &str) -> Result<Handoff> {
+        self.project(project)?;
+        let note = note.trim();
+        if note.is_empty() {
+            bail!("the handoff note is empty");
+        }
+        let saved_at = Utc::now();
+        self.set_setting(&handoff_key(project), Some(note))?;
+        self.set_setting(&handoff_at_key(project), Some(&saved_at.to_rfc3339()))?;
+        self.bus.publish(BusEvent::HandoffSaved(project));
+        Ok(Handoff {
+            note: note.to_string(),
+            saved_at,
+        })
+    }
+
+    /// What "Wrap up" asks the project's orchestrator.
+    pub fn wrap_up_prompt(&self, project: ProjectId) -> String {
+        self.setting(&wrap_up_key(project))
+            .unwrap_or_else(|| DEFAULT_WRAP_UP.to_string())
+    }
+
+    /// Set the project's own wrap-up request; `None` or the default text: back to the default.
+    pub fn set_wrap_up_prompt(&self, project: ProjectId, text: Option<&str>) -> Result<()> {
+        let text = text
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && *t != DEFAULT_WRAP_UP);
+        self.set_setting(&wrap_up_key(project), text)
+    }
+
+    /// The project's unfinished work as Halyard sees it, one line each: tasks not done or
+    /// cancelled, and uncommitted files in the project.
+    pub fn open_work(&self, project: ProjectId) -> Vec<String> {
+        let mut tasks = self.store.list_tasks(project).unwrap_or_default();
+        tasks.sort_by_key(|t| t.number);
+        let mut lines: Vec<String> = tasks
+            .iter()
+            .filter(|t| !matches!(t.state, TaskState::Done | TaskState::Cancelled))
+            .map(|t| {
+                let state = match t.state {
+                    TaskState::Backlog => "not started",
+                    TaskState::Running => "running",
+                    TaskState::Review => "in review, not merged",
+                    TaskState::Failed => "failed",
+                    TaskState::Done | TaskState::Cancelled => "",
+                };
+                let branch = t
+                    .branch
+                    .as_deref()
+                    .map(|b| format!(", branch {b}"))
+                    .unwrap_or_default();
+                format!("#{} {}: {state} ({}{branch})", t.number, t.title, t.agent)
+            })
+            .collect();
+        let dirty = self.uncommitted_files(project).unwrap_or_default();
+        if !dirty.is_empty() {
+            lines.push(format!(
+                "{} uncommitted file(s) in the project: {}",
+                dirty.len(),
+                list_some(&dirty, 8)
+            ));
+        }
+        lines
+    }
+
+    /// What a new orchestrator session is told about the last one: its handoff note and the
+    /// open work Halyard knows of. `None` when there is neither.
+    pub fn session_context(&self, project: ProjectId) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(h) = self.handoff(project) {
+            parts.push(format!(
+                "Handoff from the last session (saved {}):\n{}",
+                h.saved_at.with_timezone(&Local).format("%-d %b %Y, %H:%M"),
+                h.note
+            ));
+        }
+        let open = self.open_work(project);
+        if !open.is_empty() {
+            parts.push(format!(
+                "Open work Halyard knows of:\n{}",
+                open.iter()
+                    .map(|l| format!("- {l}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 
     /// Whether the orchestrator may merge this project's reviewed tasks without asking the
@@ -905,6 +1038,9 @@ impl Runtime {
             auto_merge_key(project),
             workers_key(project),
             preferred_worker_key(project),
+            handoff_key(project),
+            handoff_at_key(project),
+            wrap_up_key(project),
         ] {
             let _ = self.set_setting(&key, None);
         }

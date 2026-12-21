@@ -242,6 +242,13 @@ pub struct SendMessageParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SaveHandoffParams {
+    /// The note for the next session, in Markdown: what was done, what is open or half
+    /// done, decisions and their reasons, what to do next.
+    pub note: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct DiffParams {
     /// Task id.
     pub id: String,
@@ -546,6 +553,22 @@ impl OrchestratorTools {
         let task = self.own_task(&p.id)?;
         let task = self.rt.retry_task(task.id).map_err(err)?;
         to_json(&TaskView::from(&task))
+    }
+
+    #[tool(
+        description = "Save a handoff note for the next orchestrator session of this project \
+        (replaces the last one). The next session gets it in its first message. Call it at the \
+        end of a wrap-up."
+    )]
+    async fn save_handoff(
+        &self,
+        Parameters(p): Parameters<SaveHandoffParams>,
+    ) -> Result<String, String> {
+        let h = self.rt.save_handoff(self.project, &p.note).map_err(err)?;
+        Ok(format!(
+            "Saved the handoff note ({} characters).",
+            h.note.chars().count()
+        ))
     }
 
     #[tool(

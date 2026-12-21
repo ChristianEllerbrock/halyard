@@ -581,6 +581,48 @@ fn difficulty_picks_the_model_unless_one_is_named() {
     );
 }
 
+#[test]
+fn handoff_and_open_work_reach_the_next_session() {
+    let (rt, p) = setup(vec![fake_agent("a", "", true)]);
+    assert_eq!(rt.session_context(p.id), None, "nothing to hand over yet");
+    assert!(
+        rt.save_handoff(p.id, "   ").is_err(),
+        "an empty note is refused"
+    );
+    let t = rt.create_task(p.id, new_task("a", "x", vec![])).unwrap();
+    let ctx = rt.session_context(p.id).unwrap();
+    assert!(
+        ctx.contains(&format!("- #{} task x: not started (a)", t.number)),
+        "{ctx}"
+    );
+    rt.save_handoff(p.id, "Did X. Next: Y.").unwrap();
+    assert_eq!(rt.handoff(p.id).unwrap().note, "Did X. Next: Y.");
+    let ctx = rt.session_context(p.id).unwrap();
+    assert!(
+        ctx.starts_with("Handoff from the last session (saved "),
+        "{ctx}"
+    );
+    assert!(
+        ctx.contains("Did X. Next: Y.\n\nOpen work Halyard knows of:"),
+        "{ctx}"
+    );
+    rt.cancel_task(t.id).unwrap();
+    assert!(
+        !rt.session_context(p.id).unwrap().contains("Open work"),
+        "cancelled work is not open"
+    );
+    // The wrap-up request: the default until the project has its own.
+    assert_eq!(rt.wrap_up_prompt(p.id), orch_runtime::DEFAULT_WRAP_UP);
+    rt.set_wrap_up_prompt(p.id, Some("Just save a handoff."))
+        .unwrap();
+    assert_eq!(rt.wrap_up_prompt(p.id), "Just save a handoff.");
+    rt.set_wrap_up_prompt(p.id, Some("  ")).unwrap();
+    assert_eq!(rt.wrap_up_prompt(p.id), orch_runtime::DEFAULT_WRAP_UP);
+    rt.save_handoff(p.id, "again").unwrap();
+    rt.remove_project(p.id, false).unwrap();
+    assert_eq!(rt.handoff(p.id), None, "goes with the project");
+}
+
 /// The real `agy` over ACP: a task, then a follow-up that continues its session.
 /// Needs agy installed and signed in; run with `cargo test -p orch-runtime -- --ignored acp`.
 #[tokio::test(flavor = "multi_thread")]

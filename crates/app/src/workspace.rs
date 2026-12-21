@@ -28,7 +28,7 @@ use gpui_kit::gpui::{
 };
 use orch_core::model::{ProjectId, TaskId};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -68,6 +68,9 @@ pub struct Workspace {
     board: PanelId,
     shell: PanelId,
     orchestrator_terms: HashMap<ProjectId, Entity<TerminalPanel>>,
+    /// "Wrap up, then quit": the projects whose wrap-up is still running. Halyard quits
+    /// when the last one saves its handoff.
+    quit_after: Option<BTreeSet<ProjectId>>,
     error: Option<String>,
     /// The pending layout save (replacing it cancels the previous one).
     save_task: Option<Task<()>>,
@@ -96,6 +99,7 @@ impl Workspace {
             board: placeholder,
             shell: placeholder,
             orchestrator_terms: HashMap::new(),
+            quit_after: None,
             error: None,
             save_task: None,
             save_window: None,
@@ -104,6 +108,14 @@ impl Workspace {
         if !this.restore(window, cx) {
             this.default_layout(window, cx);
         }
+
+        // Quit (menu, ⌘Q) and the window's close button may first offer a wrap-up.
+        let weak = cx.entity().downgrade();
+        cx.set_global(MainWorkspace(weak.clone(), window.window_handle()));
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |this, cx| this.request_quit(window, cx))
+                .is_err()
+        });
 
         cx.observe_window_bounds(window, |this, window, cx| {
             let saved = crate::window_state::SavedWindow::from_bounds(window.window_bounds());
@@ -166,6 +178,7 @@ impl Workspace {
                     ModelEvent::CloseTabs(panel, which) => {
                         this.close_tabs(*panel, *which, window, cx)
                     }
+                    ModelEvent::HandoffSaved(p) => this.wrap_up_done(*p, cx),
                     ModelEvent::Agent(_) => return,
                     _ => {}
                 }
@@ -1013,24 +1026,51 @@ impl Workspace {
 
     /// Start the selected project's orchestrator in a bottom terminal tab.
     fn start_orchestrator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.error = None;
-        let Some(project) = self.model.read(cx).selected_project() else {
-            return;
-        };
-        // Started before and its tab closed: show it again.
-        if let Some(term) = self.orchestrator_terms.get(&project).cloned() {
-            self.add_tab(
-                term.clone(),
-                Some(project),
-                DockPlacement::Bottom,
-                window,
-                cx,
-            );
-            term.read(cx).focus_handle_clone().focus(window, cx);
-            cx.notify();
-            return;
+        if let Some(project) = self.model.read(cx).selected_project() {
+            self.run_orchestrator(project, None, window, cx);
         }
-        match self.model.update(cx, |m, _| m.orchestrator_spawn(project)) {
+    }
+
+    /// Show the project's orchestrator, starting a new session if none is running. A `goal`
+    /// goes with the new session's instructions, or is typed into the running one.
+    fn run_orchestrator(
+        &mut self,
+        project: ProjectId,
+        goal: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.error = None;
+        if let Some(term) = self.orchestrator_terms.get(&project).cloned() {
+            if self.orchestrator_alive(project, cx) {
+                // Running, maybe with its tab closed: show it again.
+                self.add_tab(
+                    term.clone(),
+                    Some(project),
+                    DockPlacement::Bottom,
+                    window,
+                    cx,
+                );
+                term.read(cx).focus_handle_clone().focus(window, cx);
+                if let Some(goal) = goal {
+                    type_line(&term, &goal, cx);
+                }
+                cx.notify();
+                return;
+            }
+            // Its CLI has exited: the new session gets a new tab.
+            self.orchestrator_terms.remove(&project);
+            let id = PanelId::from(term.entity_id());
+            if let Some(close) = self.closers.remove(&id) {
+                self.dock.update(cx, |area, cx| close(area, window, cx));
+            }
+            self.owned.remove(&id);
+        }
+        let goal = goal.unwrap_or_default();
+        match self
+            .model
+            .update(cx, |m, _| m.orchestrator_spawn(project, goal))
+        {
             Ok(spawn) => {
                 let term = cx.new(|cx| TerminalPanel::new("Orchestrator", spawn, cx));
                 self.orchestrator_terms.insert(project, term.clone());
@@ -1117,6 +1157,106 @@ impl Workspace {
         self.start_orchestrator(window, cx);
     }
 
+    /// Send the project's wrap-up request to its orchestrator (a new session if none runs).
+    fn wrap_up(&mut self, project: ProjectId, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self.model.read(cx).wrap_up_prompt(project);
+        self.run_orchestrator(project, Some(prompt), window, cx);
+    }
+
+    /// Quit, unless a project's orchestrator did work since its last wrap-up: then ask
+    /// whether to wrap up first. A second Quit while wrap-ups run quits at once.
+    fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quit_after.is_some() {
+            cx.quit();
+            return;
+        }
+        let model = self.model.read(cx);
+        let due: Vec<(ProjectId, String)> = model
+            .projects()
+            .iter()
+            .filter(|p| model.wrap_up_due(p.id))
+            .map(|p| (p.id, p.name.clone()))
+            .collect();
+        if due.is_empty() {
+            cx.quit();
+            return;
+        }
+        let names = due
+            .iter()
+            .map(|(_, n)| n.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let theme = cx.theme().clone();
+            let (wrap, quit) = (this.clone(), this.clone());
+            let due = due.clone();
+            alert
+                .title("Wrap up before quitting?")
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .text_sm()
+                        .child(format!(
+                            "The orchestrator worked on {names} since the last wrap-up."
+                        ))
+                        .child(div().text_color(theme.muted_foreground).child(
+                            "A wrap-up brings the project's docs up to date and saves a \
+                                 handoff note that the next orchestrator session starts from. \
+                                 Halyard quits when it is done.",
+                        )),
+                )
+                .footer(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("quit-cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(Button::new("quit-now").label("Quit now").on_click(
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let _ = quit.update(cx, |_, cx| cx.quit());
+                            },
+                        ))
+                        .child(
+                            Button::new("quit-wrap-up")
+                                .primary()
+                                .label("Wrap up, then quit")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let due = due.clone();
+                                    let _ = wrap.update(cx, |this, cx| {
+                                        this.quit_after =
+                                            Some(due.iter().map(|(p, _)| *p).collect());
+                                        for (p, _) in &due {
+                                            this.wrap_up(*p, window, cx);
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// A project's orchestrator saved its handoff: quit if that was the last wrap-up waited
+    /// for.
+    fn wrap_up_done(&mut self, project: ProjectId, cx: &mut Context<Self>) {
+        if let Some(waiting) = &mut self.quit_after {
+            waiting.remove(&project);
+            if waiting.is_empty() {
+                cx.quit();
+            }
+        }
+    }
+
     fn toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.model.read(cx);
         let theme = cx.theme().clone();
@@ -1146,7 +1286,16 @@ impl Workspace {
         let term = project
             .as_ref()
             .and_then(|p| self.orchestrator_terms.get(&p.id));
-        let started = term.is_some();
+        // Started and its CLI still running (an exited one can be started again).
+        let started = project
+            .as_ref()
+            .is_some_and(|p| self.orchestrator_alive(p.id, cx));
+        let waiting: Vec<String> = self
+            .quit_after
+            .iter()
+            .flatten()
+            .filter_map(|p| model.project(*p).map(|p| p.name.clone()))
+            .collect();
         // A started orchestrator whose tab was closed keeps running; offer to show it.
         let shown = term.is_some_and(|t| {
             self.dock
@@ -1183,6 +1332,44 @@ impl Workspace {
             })
             .when_some(self.error.clone(), |el, e| {
                 el.child(div().text_sm().text_color(theme.danger).child(e))
+            })
+            .when(!waiting.is_empty(), |el| {
+                el.child(div().text_sm().text_color(theme.warning).child(format!(
+                    "Wrapping up {}\u{2026} Halyard quits when it is done",
+                    waiting.join(", ")
+                )))
+                .child(
+                    Button::new("quit-now-bar")
+                        .small()
+                        .label("Quit now")
+                        .on_click(|_, _, cx| cx.quit()),
+                )
+                .child(
+                    Button::new("quit-cancel-bar")
+                        .small()
+                        .ghost()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.quit_after = None;
+                            cx.notify();
+                        })),
+                )
+            })
+            .when_some(project.as_ref().filter(|_| started), |el, p| {
+                let id = p.id;
+                el.child(
+                    Button::new("wrap-up")
+                        .small()
+                        .outline()
+                        .label("Wrap up")
+                        .tooltip(
+                            "Ask the orchestrator to update the docs and save a handoff note \
+                             for the next session",
+                        )
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.wrap_up(id, window, cx)),
+                        ),
+                )
             })
             .when(started && !shown, |el| {
                 el.child(
@@ -1241,4 +1428,62 @@ fn closer<P: Panel>(panel: Entity<P>) -> RemoveTab {
             area.remove_panel(panel.clone(), window, cx)
         },
     )
+}
+
+gpui_kit::gpui::actions!(halyard, [Quit]);
+
+/// The main window's workspace, for Quit coming from any window (menu, ⌘Q).
+struct MainWorkspace(
+    gpui_kit::gpui::WeakEntity<Workspace>,
+    gpui_kit::gpui::AnyWindowHandle,
+);
+impl gpui_kit::gpui::Global for MainWorkspace {}
+
+/// The app menu with Quit, and its shortcut. Quit goes through `Workspace::request_quit`,
+/// which may offer a wrap-up first.
+pub fn init_quit(cx: &mut gpui_kit::gpui::App) {
+    use gpui_kit::gpui::{KeyBinding, Menu, MenuItem};
+    cx.on_action(|_: &Quit, cx| {
+        let main = cx.try_global::<MainWorkspace>().map(|m| (m.0.clone(), m.1));
+        let Some((workspace, handle)) = main else {
+            cx.quit();
+            return;
+        };
+        let asked = handle.update(cx, |_, window, cx| {
+            window.activate_window();
+            workspace.update(cx, |w, cx| w.request_quit(window, cx))
+        });
+        if !matches!(asked, Ok(Ok(()))) {
+            cx.quit();
+        }
+    });
+    let key = if cfg!(target_os = "macos") {
+        "cmd-q"
+    } else {
+        "ctrl-q"
+    };
+    cx.bind_keys([KeyBinding::new(key, Quit, None)]);
+    cx.set_menus([Menu {
+        name: "Halyard".into(),
+        items: vec![MenuItem::action("Quit Halyard", Quit)],
+        disabled: false,
+    }]);
+}
+
+/// Type one line into a terminal and press Return, as the user would: line breaks become
+/// spaces (a TUI would send at the first one), and Return follows after a moment so the
+/// program does not take it as part of a paste.
+fn type_line(term: &Entity<TerminalPanel>, text: &str, cx: &mut Context<Workspace>) {
+    let Some(session) = term.read(cx).session().cloned() else {
+        return;
+    };
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    session.write(line.into_bytes());
+    cx.spawn(async move |_, cx| {
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(400))
+            .await;
+        session.write(b"\r".to_vec());
+    })
+    .detach();
 }
