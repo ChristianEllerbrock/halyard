@@ -1,4 +1,4 @@
-//! The About page of the settings window: the app's name, version and build.
+//! The About page of the settings window: the app's name, build number and commit.
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::Button;
@@ -7,16 +7,25 @@ use gpui_kit::gpui::{
     Window, div, px,
 };
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Commit and its date (see `build.rs`); empty when built without git.
-const BUILD: &str = env!("HALYARD_BUILD");
+/// Goes up with every release; empty for a development build (see `build.rs`).
+const NUMBER: &str = env!("HALYARD_NUMBER");
+/// Commit and its date; empty when built without git.
+const COMMIT: &str = env!("HALYARD_COMMIT");
 
-/// Version and build in one line, e.g. "0.1.0 (d97d4ed, 2026-12-21)".
-pub fn version() -> String {
-    if BUILD.is_empty() {
-        VERSION.to_string()
+fn build() -> String {
+    if NUMBER.is_empty() {
+        "development build".to_string()
     } else {
-        format!("{VERSION} ({BUILD})")
+        format!("build {NUMBER}")
+    }
+}
+
+/// Build and commit in one line, e.g. "build 12 (d97d4ed, 2026-12-21)".
+pub fn version() -> String {
+    if COMMIT.is_empty() {
+        build()
+    } else {
+        format!("{} ({COMMIT})", build())
     }
 }
 
@@ -42,7 +51,12 @@ impl Render for AboutPanel {
                 .child(div().w(px(80.)).flex_none().text_color(muted).child(label))
                 .child(div().min_w_0().child(value))
         };
-        let build = if BUILD.is_empty() { "unknown" } else { BUILD };
+        let number = if NUMBER.is_empty() {
+            "development"
+        } else {
+            NUMBER
+        };
+        let commit = if COMMIT.is_empty() { "unknown" } else { COMMIT };
         div()
             .p_4()
             .flex()
@@ -60,13 +74,13 @@ impl Render for AboutPanel {
                     .text_color(muted)
                     .child("Orchestrates AI coding agents, each in its own git worktree."),
             )
-            .child(row("Version", VERSION.to_string()))
-            .child(row("Build", build.to_string()))
+            .child(row("Build", number.to_string()))
+            .child(row("Commit", commit.to_string()))
             .child(row("System", system()))
             .child(
                 div().pt_2().flex().child(
                     Button::new("copy-version")
-                        .label("Copy version info")
+                        .label("Copy build info")
                         .on_click(|_, _, cx| {
                             let text = format!("Halyard {}, {}", version(), system());
                             cx.write_to_clipboard(ClipboardItem::new_string(text));

@@ -1,5 +1,6 @@
-//! Tells the app which commit it was built from (shown on the About page and by
-//! `halyard --version`). Without git, for example from a source archive, it stays empty.
+//! Tells the app its build number (`HALYARD_BUILD_NUMBER`, set by the release workflow; empty
+//! for a development build) and which commit it was built from (empty without git, for example
+//! from a source archive). Shown on the About page and by `halyard --version`.
 
 use std::path::Path;
 use std::process::Command;
@@ -22,6 +23,7 @@ fn main() {
     // Look again when a source changes, and after a commit or checkout (which add a line
     // to HEAD's log).
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=HALYARD_BUILD_NUMBER");
     for path in SOURCES {
         println!("cargo:rerun-if-changed={}", root.join(path).display());
     }
@@ -31,11 +33,13 @@ fn main() {
             println!("cargo:rerun-if-changed={}", log.display());
         }
     }
-    let mut build = git(&["log", "-1", "--format=%h, %cs"]).unwrap_or_default();
+    let number = std::env::var("HALYARD_BUILD_NUMBER").unwrap_or_default();
+    println!("cargo:rustc-env=HALYARD_NUMBER={number}");
+    let mut commit = git(&["log", "-1", "--format=%h, %cs"]).unwrap_or_default();
     let mut status = vec!["status", "--porcelain", "--"];
     status.extend(SOURCES);
-    if !build.is_empty() && git(&status).is_some_and(|s| !s.is_empty()) {
-        build.push_str(", with uncommitted changes");
+    if !commit.is_empty() && git(&status).is_some_and(|s| !s.is_empty()) {
+        commit.push_str(", with uncommitted changes");
     }
-    println!("cargo:rustc-env=HALYARD_BUILD={build}");
+    println!("cargo:rustc-env=HALYARD_COMMIT={commit}");
 }

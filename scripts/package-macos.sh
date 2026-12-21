@@ -4,7 +4,8 @@
 #   scripts/package-macos.sh              # this Mac's architecture
 #   scripts/package-macos.sh --universal  # arm64 + x86_64 in one binary
 #
-# Signing: ad-hoc by default (runs on this Mac; other Macs need right-click → Open once).
+# Signing: ad-hoc by default (runs on this Mac; other Macs block it
+# until it is allowed once in System Settings → Privacy & Security).
 # With a Developer ID it is signed with the hardened runtime, and notarized too when a
 # notarytool keychain profile is given:
 #   SIGN_IDENTITY="Developer ID Application: …" NOTARY_PROFILE=halyard scripts/package-macos.sh
@@ -20,7 +21,10 @@ for arg in "$@"; do
   esac
 done
 
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+# The release workflow sets the build number; without one it is a development build.
+number="${HALYARD_BUILD_NUMBER:-}"
+name="${number:+build-$number}"
+name="${name:-dev}"
 bundle_id="dev.halyard.app"
 dist="dist"
 app="$dist/Halyard.app"
@@ -61,8 +65,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>halyard</string>
   <key>CFBundleIconFile</key><string>Halyard</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>$version</string>
-  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>${number:-0}</string>
+  <key>CFBundleShortVersionString</key><string>${number:-0}</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>NSHighResolutionCapable</key><true/>
@@ -78,12 +82,12 @@ else
 fi
 codesign --verify --deep --strict "$app"
 
-dmg="$dist/Halyard-$version-$arch.dmg"
+dmg="$dist/Halyard-$name-macos-$arch.dmg"
 staging=$(mktemp -d)
 cp -R "$app" "$staging/"
 ln -s /Applications "$staging/Applications"
 rm -f "$dmg"
-hdiutil create -quiet -volname "Halyard $version" -srcfolder "$staging" -ov -format UDZO "$dmg"
+hdiutil create -quiet -volname "Halyard" -srcfolder "$staging" -ov -format UDZO "$dmg"
 rm -rf "$staging"
 if [ "$identity" != "-" ]; then
   codesign --force --sign "$identity" "$dmg"

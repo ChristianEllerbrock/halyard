@@ -1,5 +1,19 @@
 # Packaging
 
+## Branches and builds
+
+- Work happens on `develop` (directly or through feature branches). `main` only gets merges:
+  `git switch main && git merge --no-ff develop && git push`.
+- Every push to `main` publishes a release (`.github/workflows/release.yml`): checks, then a
+  universal macOS .dmg and a Linux x86_64 .AppImage, tagged `build-<N>`. Its notes list the
+  commits since the last build.
+- **Build number instead of a version:** N goes up by one with every push to `main`. The
+  workflow passes it as `HALYARD_BUILD_NUMBER`; About and `halyard --version` show it with the
+  commit. Anything built elsewhere is a "development build". The version in `Cargo.toml` is not
+  used.
+- Pushes to `develop` and pull requests run the checks only (`ci.yml`). To try the packages
+  before merging, run the Build workflow by hand on `develop` (`build.yml`).
+
 ## macOS (.app and .dmg)
 
 ```sh
@@ -7,11 +21,12 @@ scripts/package-macos.sh              # this Mac's architecture
 scripts/package-macos.sh --universal  # arm64 + x86_64 in one binary
 ```
 
-Writes `dist/Halyard.app` and `dist/Halyard-<version>-<arch>.dmg` (the version is the
-workspace's in `Cargo.toml`). The .dmg holds the app and an Applications link to drag it onto.
+Writes `dist/Halyard.app` and `dist/Halyard-build-<N>-macos-<arch>.dmg` (`Halyard-dev-…`
+without a build number). The .dmg holds the app and an Applications link to drag it onto.
 
-- **Signing:** ad-hoc by default. That runs on the Mac that built it; on another Mac,
-  Gatekeeper blocks it until it is opened once with right-click → Open. For distribution, set
+- **Signing:** ad-hoc by default. That runs on the Mac that built it; on another Mac
+  (or once downloaded), Gatekeeper blocks it: open it once, then allow it in System Settings →
+  Privacy & Security → Open Anyway. The GitHub builds are signed this way too. For distribution, set
   `SIGN_IDENTITY` to a "Developer ID Application" identity (hardened runtime, timestamp) and
   `NOTARY_PROFILE` to a `xcrun notarytool store-credentials` profile to notarize and staple.
 - **Icon:** `assets/Halyard.icns`, drawn by `scripts/make-icon.swift` (a sail hoisted by its
@@ -32,12 +47,10 @@ workspace's in `Cargo.toml`). The .dmg holds the app and an Applications link to
 scripts/package-linux.sh
 ```
 
-Runs on Linux (x86_64 or aarch64) and writes `dist/Halyard-<version>-<arch>.AppImage`. Not yet
+Runs on Linux (x86_64 or aarch64) and writes `dist/Halyard-build-<N>-linux-<arch>.AppImage`. Not yet
 built or run on a Linux machine: expect a first round of fixes.
 
-- **Build dependencies** (Debian/Ubuntu): `build-essential pkg-config libxkbcommon-dev
-  libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev
-  libfreetype-dev libvulkan-dev libzstd-dev`. At run time GPUI needs Vulkan (Mesa or the GPU
+- **Build dependencies:** `scripts/linux-deps.sh` installs them on Debian/Ubuntu. At run time GPUI needs Vulkan (Mesa or the GPU
   driver) and an X11 or Wayland session.
 - **appimagetool:** taken from `$APPIMAGETOOL`, from PATH, or downloaded once to
   `target/appimagetool-<arch>.AppImage`. It runs with `APPIMAGE_EXTRACT_AND_RUN=1`, so no FUSE

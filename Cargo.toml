@@ -3,7 +3,8 @@ resolver = "3"
 members = ["crates/*", "bin/halyard"]
 
 [workspace.package]
-version = "0.1.0"
+# Not used: Halyard has build numbers instead (docs/packaging.md).
+version = "0.0.0"
 edition = "2024"
 license = "MIT"
 

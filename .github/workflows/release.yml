@@ -1,0 +1,44 @@
+# Every push to main becomes "Build N" on the Releases page, with both packages. N is this
+# workflow's run number: it goes up by one with every push to main (a failed run uses up its
+# number). Renaming this file would start again at 1.
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    with:
+      number: ${{ github.run_number }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      N: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Publish the release
+        run: |
+          last=$(git tag --list 'build-*' --sort=-v:refname | head -1)
+          if [ -n "$last" ]; then
+            git log --no-merges --format='- %s' "$last..$GITHUB_SHA" > notes.md
+          else
+            echo "The first build." > notes.md
+          fi
+          gh release create "build-$N" packages/* --target "$GITHUB_SHA" \
+            --title "Build $N" --notes-file notes.md

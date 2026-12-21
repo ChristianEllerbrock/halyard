@@ -1,13 +1,9 @@
 #!/usr/bin/env bash
-# Build dist/Halyard-<version>-<arch>.AppImage. Run on Linux (x86_64 or aarch64).
+# Build dist/Halyard-build-<N>-linux-<arch>.AppImage (or Halyard-dev-…). Run on Linux (x86_64 or aarch64).
 #
 #   scripts/package-linux.sh
 #
-# Needs the GPUI build dependencies (Debian/Ubuntu names):
-#   sudo apt install build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
-#     libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev libfreetype-dev \
-#     libvulkan-dev libzstd-dev
-# and appimagetool: on PATH, in $APPIMAGETOOL, or downloaded to target/appimagetool here.
+# Needs the GPUI build dependencies (scripts/linux-deps.sh installs them on Debian/Ubuntu) and appimagetool: on PATH, in $APPIMAGETOOL, or downloaded to target/appimagetool here.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -17,7 +13,10 @@ if [ "$(uname -s)" != "Linux" ]; then
   exit 1
 fi
 
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+# The release workflow sets the build number; without one it is a development build.
+number="${HALYARD_BUILD_NUMBER:-}"
+name="${number:+build-$number}"
+name="${name:-dev}"
 arch=$(uname -m)
 dist="dist"
 appdir="target/Halyard.AppDir"
@@ -43,7 +42,7 @@ Icon=halyard
 Terminal=false
 Categories=Development;
 StartupWMClass=halyard
-X-AppImage-Version=$version
+X-AppImage-Version=$name
 DESKTOP
 cp "$appdir/usr/share/applications/halyard.desktop" "$appdir/halyard.desktop"
 
@@ -72,7 +71,7 @@ if [ -z "$tool" ]; then
 fi
 
 mkdir -p "$dist"
-out="$dist/Halyard-$version-$arch.AppImage"
+out="$dist/Halyard-$name-linux-$arch.AppImage"
 # APPIMAGE_EXTRACT_AND_RUN: appimagetool works without FUSE (containers, CI).
 ARCH="$arch" APPIMAGE_EXTRACT_AND_RUN=1 "$tool" --no-appstream "$appdir" "$out"
 echo "$out ($(du -h "$out" | cut -f1))"
