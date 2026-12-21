@@ -856,13 +856,23 @@ impl AppModel {
 
     /// Register a git repository as a project and select it.
     pub fn add_project(&mut self, root: &Path, cx: &mut Context<Self>) -> Result<ProjectId> {
+        let known = self.projects.len();
+        let id = self.register_project(root, cx)?;
+        if self.projects.len() == known {
+            self.select_scope(id.into(), cx);
+        } else {
+            self.select_project(id, cx);
+        }
+        Ok(id)
+    }
+
+    /// Add `root` as a project without showing it; the existing one if Halyard knows the folder.
+    pub fn register_project(&mut self, root: &Path, cx: &mut Context<Self>) -> Result<ProjectId> {
         let root = root
             .canonicalize()
             .with_context(|| format!("{}", root.display()))?;
         if let Some(p) = self.projects.iter().find(|p| p.root == root) {
-            let id = p.id;
-            self.select_scope(id.into(), cx);
-            return Ok(id);
+            return Ok(p.id);
         }
         let name = root
             .file_name()
@@ -879,8 +889,8 @@ impl AppModel {
         if !self.projects.iter().any(|p| p.id == id) {
             self.projects.push(project);
         }
-        self.select_project(id, cx);
         cx.emit(ModelEvent::ProjectsChanged);
+        cx.notify();
         Ok(id)
     }
 

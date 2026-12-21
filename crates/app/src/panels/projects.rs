@@ -400,10 +400,8 @@ impl ProjectsPanel {
                                 }),
                         )
                         .item(
-                            // Needs two projects to join.
                             PopupMenuItem::new("New workspace\u{2026}")
                                 .icon(IconName::Layers)
-                                .disabled(projects.len() < 2)
                                 .on_click(|_, window, cx| {
                                     crate::workspace_dialogs::ask_new(window, cx)
                                 }),

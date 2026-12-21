@@ -886,20 +886,7 @@ impl Workspace {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        let has_files = std::fs::read_dir(&path)
-            .map(|mut d| d.any(|e| e.is_ok_and(|e| e.file_name() != ".DS_Store")))
-            .unwrap_or(false);
-        let has_ignore = path.join(".gitignore").exists();
-        let first_commit = match (has_files, has_ignore) {
-            (false, _) => "The repository starts with an empty first commit.".to_string(),
-            (true, true) => "Its current files go into a first commit, except those its \
-                             .gitignore excludes."
-                .to_string(),
-            (true, false) => "All of its current files go into a first commit. There is no \
-                              .gitignore, so add one first if the folder holds build output, \
-                              dependencies or secrets."
-                .to_string(),
-        };
+        let first_commit = crate::workspace_dialogs::first_commit_note(&path);
         let this = cx.entity().downgrade();
         let model = self.model.clone();
         let shown = path.display().to_string();
@@ -920,7 +907,7 @@ impl Workspace {
                     "This folder is not a git repository. Halyard needs one: every task works \
                      on its own branch, in its own worktree.",
                 )
-                .child(first_commit.clone());
+                .child(first_commit);
             let (this, model, path) = (this.clone(), model.clone(), path.clone());
             alert
                 .title(format!("Initialize a git repository in {name}?"))
