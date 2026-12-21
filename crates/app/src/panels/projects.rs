@@ -6,18 +6,23 @@ use crate::state::{AppModel, CenterView, ModelEvent, OpenTarget};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::gpui::{
-    App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
+    App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use orch_core::model::{ProjectId, Scope, TaskId, TaskState};
+use orch_git::{Branches, SwitchTo};
+use std::collections::HashMap;
 
 const MAX_TASKS: usize = 30;
 const MAX_TITLE: usize = 40;
@@ -26,15 +31,34 @@ const MAX_TITLE: usize = 40;
 pub struct ProjectsPanel {
     model: Entity<AppModel>,
     error: Option<String>,
+    /// The branches of the projects in the sidebar, read every few seconds.
+    branches: HashMap<ProjectId, Branches>,
     focus_handle: FocusHandle,
 }
 
 impl ProjectsPanel {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let model = AppModel::global(cx);
-        cx.subscribe(&model, |_, _, ev: &ModelEvent, cx| {
+        cx.subscribe(&model, |this, _, ev: &ModelEvent, cx| {
+            if matches!(
+                ev,
+                ModelEvent::RepoChanged(_)
+                    | ModelEvent::SelectionChanged
+                    | ModelEvent::ProjectsChanged
+            ) {
+                this.read_branches(cx);
+            }
             if !matches!(ev, ModelEvent::Agent(_)) {
                 cx.notify();
+            }
+        })
+        .detach();
+        // Branches also change outside Halyard.
+        cx.spawn(async move |this, cx| {
+            while this.update(cx, |this, cx| this.read_branches(cx)).is_ok() {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(5))
+                    .await;
             }
         })
         .detach();
@@ -63,8 +87,194 @@ impl ProjectsPanel {
         Self {
             model,
             error: None,
+            branches: HashMap::new(),
             focus_handle: cx.focus_handle(),
         }
+    }
+
+    fn read_branches(&mut self, cx: &mut Context<Self>) {
+        let m = self.model.read(cx);
+        let projects = m.scope().map(|s| m.scope_projects(s)).unwrap_or_default();
+        for p in projects {
+            let read = m.branches_async(p);
+            cx.spawn(async move |this, cx| {
+                let res = read.await;
+                let _ = this.update(cx, |this, cx| {
+                    let before = this.branches.get(&p).cloned();
+                    match res {
+                        Ok(b) => this.branches.insert(p, b),
+                        Err(_) => this.branches.remove(&p),
+                    };
+                    if this.branches.get(&p) != before.as_ref() {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// "New branch…": it starts at the current commit and is checked out at once.
+    fn ask_new_branch(&mut self, project: ProjectId, window: &mut Window, cx: &mut Context<Self>) {
+        let from = self.branches.get(&project).and_then(|b| b.current.clone());
+        let name =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Name, e.g. feature/search"));
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let intro = match &from {
+                Some(b) => format!(
+                    "It starts from {b} and is checked out in the project folder. New tasks \
+                     start from it and are merged into it."
+                ),
+                None => "It starts from the current commit and is checked out in the project \
+                         folder. New tasks start from it and are merged into it."
+                    .to_string(),
+            };
+            let value = name.clone();
+            alert
+                .title("New branch")
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .text_sm()
+                        .child(intro)
+                        .child(Input::new(&name)),
+                )
+                .show_cancel(true)
+                .ok_text("Create branch")
+                .on_ok(move |_, _, cx| {
+                    let name = value.read(cx).value().trim().to_string();
+                    if name.is_empty() {
+                        return false;
+                    }
+                    AppModel::global(cx).update(cx, |m, cx| {
+                        m.switch_branch(project, SwitchTo::New(name), cx)
+                    });
+                    true
+                })
+        });
+    }
+
+    /// The branch the project folder is on, with a menu to switch it, and a hint when
+    /// unfinished tasks belong to another one.
+    fn branch_row(
+        &self,
+        project: ProjectId,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let branches = self.branches.get(&project)?.clone();
+        let theme = cx.theme().clone();
+        let (others, base) = self
+            .model
+            .read(cx)
+            .tasks_on_other_branches(project, branches.current.as_deref());
+        let hint = (others > 0).then(|| {
+            format!(
+                "{others} open {} to {}",
+                if others == 1 {
+                    "task belongs"
+                } else {
+                    "tasks belong"
+                },
+                base.unwrap_or_else(|| "other branches".into())
+            )
+        });
+        let switching = self.model.read(cx).switching();
+        let label = if switching == Some(project) {
+            "Switching\u{2026}".to_string()
+        } else {
+            branches
+                .current
+                .clone()
+                .unwrap_or_else(|| "no branch checked out".into())
+        };
+        let error = switch_error_note(project, "sidebar", cx);
+        let this = cx.entity().downgrade();
+        let button = Button::new(SharedString::from(format!("branch-{project}")))
+            .ghost()
+            .small()
+            .w_full()
+            .disabled(switching.is_some())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::GitBranch)
+                            .xsmall()
+                            .text_color(theme.muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .font_family(theme.mono_font_family.clone())
+                            .child(label),
+                    ),
+            )
+            .dropdown_caret(true)
+            .tooltip("Switch the branch the orchestrator works on")
+            .dropdown_menu(move |menu, _, _| {
+                let item = |name: &str, to: Option<SwitchTo>| {
+                    PopupMenuItem::new(name.to_string())
+                        .checked(to.is_none())
+                        .on_click(move |_, _, cx| {
+                            if let Some(to) = to.clone() {
+                                AppModel::global(cx)
+                                    .update(cx, |m, cx| m.switch_branch(project, to, cx));
+                            }
+                        })
+                };
+                let new = this.clone();
+                let mut menu = menu.scrollable(true).item(
+                    PopupMenuItem::new("New branch\u{2026}")
+                        .icon(IconName::Plus)
+                        .on_click(move |_, window, cx| {
+                            let _ =
+                                new.update(cx, |this, cx| this.ask_new_branch(project, window, cx));
+                        }),
+                );
+                menu = menu.separator();
+                for b in branches.local.iter().filter(|b| !is_task_branch(b)) {
+                    let to =
+                        (branches.current.as_ref() != Some(b)).then(|| SwitchTo::Local(b.clone()));
+                    menu = menu.item(item(b, to));
+                }
+                let remote: Vec<_> = branches
+                    .remote
+                    .iter()
+                    .filter(|b| !b.split_once('/').is_some_and(|(_, b)| is_task_branch(b)))
+                    .collect();
+                if !remote.is_empty() {
+                    menu = menu.separator().label("Only on the remote");
+                }
+                for b in remote {
+                    menu = menu.item(item(b, Some(SwitchTo::Remote(b.clone()))));
+                }
+                menu
+            });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .child(button)
+                .children(error.map(|e| div().px_2().pb_1().child(e)))
+                .when_some(hint, |d, hint| {
+                    d.child(
+                        div()
+                            .px_2()
+                            .pb_1()
+                            .text_xs()
+                            .text_color(theme.warning)
+                            .child(hint),
+                    )
+                }),
+        )
     }
 
     fn pick_folder(&mut self, cx: &mut Context<Self>) {
@@ -103,6 +313,39 @@ fn state_color(state: TaskState, cx: &App) -> Hsla {
         TaskState::Backlog => t.muted_foreground.opacity(0.7),
         TaskState::Done | TaskState::Cancelled => t.muted_foreground.opacity(0.35),
     }
+}
+
+/// Why the last branch switch of `project` failed, with a button to dismiss it.
+pub(super) fn switch_error_note(
+    project: ProjectId,
+    place: &'static str,
+    cx: &App,
+) -> Option<impl IntoElement + use<>> {
+    let error = AppModel::global(cx).read(cx).switch_error(project)?;
+    Some(
+        div()
+            .text_xs()
+            .text_color(cx.theme().red)
+            .child(format!("Not switched. {error}"))
+            .child(
+                div().flex().child(
+                    Button::new(SharedString::from(format!(
+                        "switch-error-{place}-{project}"
+                    )))
+                    .ghost()
+                    .xsmall()
+                    .label("Dismiss")
+                    .on_click(|_, _, cx| {
+                        AppModel::global(cx).update(cx, |m, cx| m.dismiss_switch_error(cx))
+                    }),
+                ),
+            ),
+    )
+}
+
+/// Task branches are Halyard's own; nobody works on one directly.
+pub(super) fn is_task_branch(name: &str) -> bool {
+    name.starts_with("halyard/")
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -449,6 +692,11 @@ impl ProjectsPanel {
                 }),
         );
 
+        let branch = selected_project
+            .filter(|_| selected_workspace.is_none())
+            .and_then(|p| self.branch_row(p, cx))
+            .map(|row| div().px_2().pb_1().child(row));
+
         let nav = div()
             .flex()
             .flex_col()
@@ -480,7 +728,12 @@ impl ProjectsPanel {
                 .children(
                     repos
                         .iter()
-                        .map(|(p, name)| self.repo_row(*p, name.clone(), cx))
+                        .map(|(p, name)| {
+                            div().child(self.repo_row(*p, name.clone(), cx)).children(
+                                self.branch_row(*p, cx)
+                                    .map(|row| div().pl_6().pr_2().child(row)),
+                            )
+                        })
                         .collect::<Vec<_>>(),
                 )
             })
@@ -605,6 +858,7 @@ impl ProjectsPanel {
             .flex()
             .flex_col()
             .child(switcher)
+            .children(branch)
             .when_some(self.error.clone(), |d, e| {
                 d.child(div().px_3().pb_1().text_xs().text_color(theme.red).child(e))
             })

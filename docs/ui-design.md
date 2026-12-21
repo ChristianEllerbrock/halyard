@@ -4,6 +4,7 @@ These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (ag
 
 ## Layout (dock)
 - **Left: Project sidebar**, showing only the selected project: a project switcher (its menu lists all projects and "Add repo…"), the fixed entries **Board**, **Graph**, **Stats** and **Settings**, then the project's tasks. Each task row: status dot, number pill (`#12`), title and run time, with the agent and model below in small muted text. (The Git tab was dropped: the Graph and the Inspector show branches, tags and changes.)
+- **Branch menu:** under the project switcher (in a workspace: under each repository) stands the branch checked out in the project folder. Its menu switches to another local branch, one that is only on the remote, or a new one; task branches (`halyard/…`) are left out. A task remembers the branch checked out when it was created (`Task::base`, "Merges into" in the Inspector): it starts from it, also after a switch, and can be merged only while that branch is checked out. The menu shows how many open tasks belong to another branch. Uncommitted changes come along with a switch; git refuses it when they would be overwritten.
 - **Task numbers:** every task gets a per-project number (#1, #2, … in creation order; `Store::insert_task` assigns it). It shows as a pill (`format::number_pill`) in the sidebar, on board cards, in the thread tab and header, and in the Inspector; commits read `#12 Title [halyard task 1a2b3c4d]` and merges `Merge #12: Title`. The orchestrator sees the numbers and is told not to put its own prefixes ("A:") in titles.
 - **Task model:** the model a task was given, else the one its CLI reported at session start (`AppModel::task_model`).
 - **Center: tabs** of the selected project only: Board, Graph, task threads, diffs and files. Switching projects hides the other projects' tabs and brings back this project's. Board, Shell and the side panels have no close button; every other tab does.
@@ -76,9 +77,22 @@ Modeled on Zed's agent panel (`panels/thread.rs`, tool recognition in `panels/to
 - The header shows agent · model · branch · state · time · tokens · cost, totaled over all runs (the first and each follow-up), plus "N runs" when there are several. A failed run leaves a red "Failed" line where it ended; a successful one leaves nothing.
 - The CLIs name tools differently (claude `Bash/Read/Edit`, grok `grep/search_replace`, agy `run_command/edit_file`, copilot `bash/view/create`); `tool_view::classify` maps them. Add a name there when a new tool shows up as a wrench.
 
+## Credentials for test environments
+
+Rule: no AI sees a value, and Halyard never saves one. Whatever an AI reads ends up in our database, in its CLI's session files and at its provider (`orch_runtime::credentials`).
+
+- **Sets** belong to a workspace or a project (section CREDENTIALS in the settings of either, `panels/credentials.rs`): a name and environment variables. A task can use its project's sets and those of its workspace; of two with the same name, the project's own counts. The names are saved in the settings table (`Scope::key("credentials")`), the values stay in memory until Halyard quits, or until "Forget".
+- **Use:** a worker runs `"$HALYARD" with <set> -- <command>`. That process asks Halyard over loopback with a token that is valid while the task runs, starts the command with the variables and replaces hidden values in its output with `•••`, also URL-encoded, JSON-escaped, in Base64 and as `user:password` in Base64. Values under 4 characters can't be masked.
+- **Missing values:** the command waits 90 seconds at a time (exit code 75, the worker runs it again). The task moves to "Needs you" with "Enter…" on its card and in the Inspector.
+- **Safety nets:** events and results are masked before they are stored; a follow-up message with a value is refused; files or commits with a value are neither committed by Halyard nor merged.
+- **Limits:** a program that gets a value can pass it on, and nothing finds one in a screenshot, a trace or a saved login. `halyard run` (no window) offers no credentials.
+- New text that holds what an agent or the user wrote goes through `Runtime::emit` or `Runtime::masked` before it is stored.
+
 ## Graph tab
 
 A table, as in GitKraken (`panels/history.rs`, column model in `graph_columns.rs`): Branch / Tag, Graph, Commit message, Author, Date and SHA. Drag a header edge to resize a column; Commit message takes what is left (columns right of it are resized from their left edge). Right-click the header to show or hide columns (Commit message always shows; SHA starts hidden) or to reset the widths. The Graph column is as wide as its lanes need until it is dragged. Widths and visibility are shared by all Graph tabs and saved in the settings table (`graph.columns`).
+
+Double-click a branch label, or right-click a row with branches ("Check out develop"), to check a branch out; both use the same switch as the sidebar's branch menu (`AppModel::switch_branch`). Not offered: the current branch, task branches, and a remote branch that has a local one. A refused switch says why above the table, too.
 
 ## Commit details (Inspector)
 

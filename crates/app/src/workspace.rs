@@ -1644,7 +1644,7 @@ impl Workspace {
             .and_then(|s| Some((s, model.scope_name(s)?, model.scope_agent(s)?)));
         let (mut working, mut needs_you, mut cost, mut tokens) = (0, 0, 0.0, 0u64);
         for t in model.visible_tasks() {
-            match Lane::of(t, model.merge_pending(t.id)) {
+            match Lane::of(t, model) {
                 Lane::Working => working += 1,
                 Lane::NeedsYou | Lane::ReadyToMerge => needs_you += 1,
                 _ => {}

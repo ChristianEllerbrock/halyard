@@ -1,8 +1,10 @@
 //! Git worktree, diff and merge operations via the `git` CLI.
 
+mod branches;
 mod history;
 mod staging;
 
+pub use branches::{Branches, SwitchTo};
 pub use history::{CommitDetails, FileChange, GraphCommit, RefKind, RefLabel};
 pub use staging::WorkingState;
 
@@ -437,6 +439,20 @@ impl Repo {
         }
         files.sort();
         Ok(files)
+    }
+
+    /// The patches of the commits that merging `branch` into the current branch would bring in.
+    pub fn patches_of(&self, branch: &str) -> Result<String> {
+        git(
+            &self.root,
+            &[
+                "log",
+                "-p",
+                "--no-color",
+                "--format=%B",
+                &format!("HEAD..{branch}"),
+            ],
+        )
     }
 
     /// Files that merging `branch` into the current branch would change.

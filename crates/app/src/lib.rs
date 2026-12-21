@@ -1,6 +1,7 @@
 //! GPUI user interface.
 
 mod arrange;
+mod credentials_dialog;
 mod format;
 mod graph;
 mod graph_columns;

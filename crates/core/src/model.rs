@@ -246,6 +246,10 @@ pub struct Task {
     pub state: TaskState,
     /// Git branch, `halyard/<short-id>`; set when the worktree is created.
     pub branch: Option<String>,
+    /// The project branch the task starts from and is merged into: the one checked out when
+    /// it was created. `None` for older tasks and notes: the one checked out at the time.
+    #[serde(default)]
+    pub base: Option<String>,
     pub worktree: Option<PathBuf>,
     /// The CLI's own session/conversation id, used to resume for follow-up messages.
     pub session_id: Option<String>,

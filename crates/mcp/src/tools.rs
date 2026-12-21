@@ -206,6 +206,9 @@ pub(crate) struct TaskView {
     state: String,
     depends_on: Vec<String>,
     branch: Option<String>,
+    /// The project branch the task starts from and is merged into.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base: Option<String>,
     result: Option<String>,
     error: Option<String>,
     cost_usd: Option<f64>,
@@ -236,6 +239,7 @@ impl From<&Task> for TaskView {
                 .unwrap_or_default(),
             depends_on: t.depends_on.iter().map(|d| d.to_string()).collect(),
             branch: t.branch.clone(),
+            base: t.base.clone(),
             result: t.result.clone(),
             error: t.error.clone(),
             cost_usd: t.cost_usd,
@@ -690,6 +694,44 @@ impl OrchestratorTools {
     }
 
     #[tool(
+        description = "List the credential sets the user set up for logging in to test \
+        environments: their names, the repositories whose tasks can use them, their variables and whether \
+        they are entered right now. \
+        Values are never shown to any AI."
+    )]
+    async fn list_credentials(&self) -> Result<String, String> {
+        #[derive(Serialize)]
+        struct SetView {
+            name: String,
+            /// The repositories whose tasks can use it.
+            repos: Vec<String>,
+            variables: Vec<String>,
+            entered: bool,
+        }
+        let workspace = match self.scope {
+            Scope::Workspace(id) => Some(id),
+            Scope::Project(_) => None,
+        };
+        // By where a set belongs: a workspace's set is there once, for several repositories.
+        let mut sets = std::collections::BTreeMap::new();
+        for p in self.projects() {
+            for (scope, s) in self.rt.usable_credential_sets(p.id, workspace) {
+                sets.entry((s.name.clone(), scope))
+                    .or_insert_with(|| SetView {
+                        entered: s.entered(),
+                        name: s.name,
+                        repos: Vec::new(),
+                        variables: s.fields.into_iter().map(|f| f.name).collect(),
+                    })
+                    .repos
+                    .push(p.name.clone());
+            }
+        }
+        let sets: Vec<SetView> = sets.into_values().collect();
+        to_json(&sets)
+    }
+
+    #[tool(
         description = "Save a handoff note for the next orchestrator session of this project \
         or workspace (replaces the last one). The next session gets it in its first message. Call it at the \
         end of a wrap-up."
@@ -706,8 +748,8 @@ impl OrchestratorTools {
     }
 
     #[tool(
-        description = "Merge a reviewed task's branch into the main branch. Only works for \
-        tasks in review. Asks the user for approval first, unless the project allows \
+        description = "Merge a reviewed task's branch into the project branch it started from \
+        (`base`). Only works for tasks in review, while that branch is checked out. Asks the user for approval first, unless the project allows \
         auto-merge; then it merges at once. A merge that conflicts is never made."
     )]
     async fn merge_task(&self, Parameters(p): Parameters<TaskIdParams>) -> Result<String, String> {
@@ -729,6 +771,8 @@ impl OrchestratorTools {
                         TaskView::from(&task).state
                     ));
                 }
+                // Said before the user is asked for an approval that could not be carried out.
+                self.rt.check_merge_branch(&task).map_err(err)?;
                 let (tx, rx) = watch::channel(None);
                 self.merges
                     .lock()

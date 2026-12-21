@@ -1,6 +1,7 @@
 //! Task lifecycle: creates worktrees, runs worker agents, records their events and
 //! moves tasks through the state machine. Shared by the MCP server and the UI.
 
+pub mod credentials;
 mod owner;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -14,7 +15,7 @@ use orch_core::model::{
 };
 use orch_core::store::{Run, Store};
 use orch_core::task_engine::{self, TaskAction};
-use orch_git::{MergeOutcome, Repo};
+use orch_git::{Branches, MergeOutcome, Repo, SwitchTo};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -62,13 +63,26 @@ pub struct Runtime {
     models: Mutex<HashMap<String, Models>>,
     /// Serializes state changes per runtime (simple and sufficient for a desktop app).
     state_lock: Mutex<()>,
+    /// Held while a merge or a branch switch changes a project's main working tree.
+    tree_lock: Mutex<()>,
     /// Marks this process as alive; set by [`Runtime::recover`].
     owner: OnceLock<owner::Owner>,
+    credentials: credentials::Credentials,
 }
 
 /// The error of a task whose Halyard ended during its run.
 pub const INTERRUPTED: &str = "Interrupted: Halyard closed while the agent was working. Retry \
     starts the task again; what the agent changed so far is still in its worktree.";
+
+/// Said when a task's files contain a value of a credential set.
+fn leak_warning(files: &[String]) -> String {
+    format!(
+        "a value of your credentials for test environments is in: {}. It must not go into the repository, so \
+         Halyard did not commit or merge this. Have the agent remove the value (from its commits, \
+         too, by rewriting them) and read it from the environment instead",
+        list_some(files, 8)
+    )
+}
 
 /// Settings key of an AI's default model.
 fn default_model_key(agent: &str) -> String {
@@ -150,7 +164,9 @@ impl Runtime {
             running: Mutex::new(HashMap::new()),
             models: Mutex::new(HashMap::new()),
             state_lock: Mutex::new(()),
+            tree_lock: Mutex::new(()),
             owner: OnceLock::new(),
+            credentials: Default::default(),
         })
     }
 
@@ -383,6 +399,8 @@ impl Runtime {
         };
         self.store.upsert_workspace(&w)?;
         self.bus.publish(BusEvent::WorkspaceChanged(w.clone()));
+        // Its credentials are for the projects it has now.
+        self.credentials_changed();
         Ok(w)
     }
 
@@ -392,6 +410,7 @@ impl Runtime {
         for name in [HANDOFF, HANDOFF_AT, WRAP_UP] {
             let _ = self.set_setting(&Scope::Workspace(id).key(name), None);
         }
+        self.remove_credentials_of(id.into());
         self.bus.publish(BusEvent::WorkspaceRemoved(id));
         Ok(())
     }
@@ -637,7 +656,7 @@ impl Runtime {
 
     /// Persist a new task in Backlog. Call [`Runtime::start_ready`] or [`Runtime::start_task`] to run it.
     pub fn create_task(&self, project_id: ProjectId, new: NewTask) -> Result<Task> {
-        self.project(project_id)?;
+        let project = self.project(project_id)?;
         let agent = self.agent(&new.agent)?;
         let workers = self.workers(project_id);
         if !workers.contains(&agent.name) {
@@ -703,6 +722,7 @@ impl Runtime {
             cost_usd: None,
             tokens: None,
             merged_commit: None,
+            base: Repo::open(&project.root)?.branches()?.current,
             model,
             difficulty: new.difficulty,
             workspace_id: new.workspace,
@@ -772,6 +792,7 @@ impl Runtime {
             cost_usd: None,
             tokens: None,
             merged_commit: None,
+            base: None,
             model: None,
             difficulty: None,
             workspace_id: None,
@@ -856,6 +877,10 @@ impl Runtime {
             prompt.push_str("\n\n");
             prompt.push_str(&note);
         }
+        if let Some(note) = self.credentials_note(&task) {
+            prompt.push_str("\n\n");
+            prompt.push_str(&note);
+        }
         self.launch(task, prompt, None)
     }
 
@@ -896,6 +921,12 @@ impl Runtime {
         if task.state != TaskState::Review {
             bail!("task is {:?}; follow-ups need a task in review", task.state);
         }
+        if self.masker(&task).is_some_and(|m| m.finds(text.as_bytes())) {
+            bail!(
+                "the message contains a value of your credentials, which the AI would \
+                 save. Name the credential set instead"
+            );
+        }
         let session = task.session_id.clone();
         self.launch(task, text, session)
     }
@@ -920,13 +951,20 @@ impl Runtime {
                 .join(WORK_DIR)
                 .join("worktrees")
                 .join(task.id.short());
-            let base = repo.current_branch()?;
+            // The branch it was planned on, also when another one is checked out by now.
+            let base = match task.base.take().filter(|b| repo.branch_exists(b)) {
+                Some(b) => b,
+                None => repo.current_branch()?,
+            };
             repo.ensure_excluded(&format!("{WORK_DIR}/"))?;
             repo.create_worktree(&branch, &path, &base)?;
             task.branch = Some(branch);
             task.worktree = Some(path);
+            // "HEAD": no branch is checked out.
+            task.base = Some(base).filter(|b| b != "HEAD");
         }
         self.record_run(task.id, None);
+        self.set_request(task.id, None);
         self.transition(&mut task, TaskAction::Start)?;
 
         let cwd = task.worktree.clone().expect("worktree set above");
@@ -958,6 +996,7 @@ impl Runtime {
                 rt.run_headless(id, adapter.as_ref(), &req, cancel_rx).await
             };
             rt.running.lock().expect("running lock").remove(&id);
+            rt.revoke_credentials(id);
             if let Err(e) = rt.finish(id, outcome) {
                 tracing::error!(task = %id, "finishing task failed: {e:#}");
             }
@@ -984,6 +1023,7 @@ impl Runtime {
         cmd.args(&spec.args)
             .current_dir(&spec.cwd)
             .envs(spec.env.iter().cloned())
+            .envs(self.credentials_env(id))
             .env_remove("CLAUDECODE")
             .env_remove("CLAUDE_CODE_ENTRYPOINT")
             .stdin(Stdio::piped())
@@ -1087,6 +1127,7 @@ impl Runtime {
         cmd.args(&spec.args)
             .current_dir(&spec.cwd)
             .envs(spec.env.iter().cloned())
+            .envs(self.credentials_env(id))
             // A worker must not think it runs nested inside another Claude Code session.
             .env_remove("CLAUDECODE")
             .env_remove("CLAUDE_CODE_ENTRYPOINT")
@@ -1186,8 +1227,19 @@ impl Runtime {
                 return Ok(());
             }
             RunOutcome::Succeeded { text, cost, tokens } => {
+                let text = text.map(|t| self.masked(&task, t));
+                let leaks = self.files_with_credentials(&task);
+                let text = if leaks.is_empty() {
+                    text
+                } else {
+                    Some(format!(
+                        "{}\n\n{}",
+                        leak_warning(&leaks),
+                        text.unwrap_or_default()
+                    ))
+                };
                 // Commit whatever the agent changed so review and merge see a clean branch.
-                if let Some(wt) = &task.worktree {
+                if let Some(wt) = task.worktree.as_ref().filter(|_| leaks.is_empty()) {
                     let repo = Repo::open(wt)?;
                     let msg = commit_subject(&task);
                     if let Err(e) = repo.commit_all(wt, &msg) {
@@ -1206,6 +1258,7 @@ impl Runtime {
                 )?;
             }
             RunOutcome::Failed(error) => {
+                let error = self.masked(&task, error);
                 self.emit(
                     id,
                     AgentEventKind::Error {
@@ -1239,8 +1292,7 @@ impl Runtime {
         self.task(id)
     }
 
-    /// Unified diff of the task branch against the project's current branch.
-    /// The task's changes: its branch against the project branch, or once merged, what
+    /// The task's changes: its branch against the one it started from, or once merged, what
     /// the merge commit brought in.
     pub fn diff(&self, id: TaskId) -> Result<String> {
         let task = self.task(id)?;
@@ -1255,7 +1307,48 @@ impl Runtime {
         let branch = task
             .branch
             .ok_or_else(|| anyhow!("task has no branch yet"))?;
-        Ok(repo.diff(&repo.current_branch()?, &branch)?)
+        let base = match task.base.filter(|b| repo.branch_exists(b)) {
+            Some(b) => b,
+            None => repo.current_branch()?,
+        };
+        Ok(repo.diff(&base, &branch)?)
+    }
+
+    pub fn branches(&self, project: ProjectId) -> Result<Branches> {
+        Ok(Repo::open(&self.project(project)?.root)?.branches()?)
+    }
+
+    /// Check out another branch in the project folder: the orchestrator reads it, new tasks
+    /// start from it and are merged into it. Existing tasks keep the branch they belong to.
+    pub fn switch_branch(&self, project: ProjectId, to: &SwitchTo) -> Result<()> {
+        let repo = Repo::open(&self.project(project)?.root)?;
+        let _tree = self.tree_lock.lock().expect("tree lock");
+        repo.switch(to)?;
+        Ok(())
+    }
+
+    /// Refuses when the project folder is on another branch than the task belongs to: a
+    /// merge goes into the branch that is checked out.
+    pub fn check_merge_branch(&self, task: &Task) -> Result<()> {
+        let project = self.project(task.project_id)?;
+        let repo = Repo::open(&project.root)?;
+        let Some(base) = task.base.as_ref().filter(|b| repo.branch_exists(b)) else {
+            return Ok(());
+        };
+        let current = repo.current_branch()?;
+        if *base != current {
+            let current = match current.as_str() {
+                "HEAD" => "no branch".to_string(),
+                b => format!("the branch \"{b}\""),
+            };
+            bail!(
+                "can't merge #{} yet: it belongs to the branch \"{base}\", but {} is on \
+                 {current}. The user has to switch back to \"{base}\" in the sidebar first",
+                task.number,
+                project.name
+            );
+        }
+        Ok(())
     }
 
     /// Uncommitted files in the project's main working tree (outside Halyard's own work dir).
@@ -1271,7 +1364,8 @@ impl Runtime {
             .collect())
     }
 
-    /// Merge a task in Review into the project's current branch, then remove its worktree
+    /// Merge a task in Review into the branch it started from, which must be the one checked
+    /// out (see [`Self::check_merge_branch`]), then remove its worktree
     /// and branch. On conflict, the task stays in Review and the conflict is returned.
     pub fn merge_task(self: &Arc<Self>, id: TaskId) -> Result<MergeOutcome> {
         let mut task = self.task(id)?;
@@ -1287,9 +1381,15 @@ impl Runtime {
             .branch
             .clone()
             .ok_or_else(|| anyhow!("task has no branch"))?;
+        let leaks = self.files_with_credentials(&task);
+        if !leaks.is_empty() {
+            bail!("can't merge #{}: {}", task.number, leak_warning(&leaks));
+        }
         if let Some(wt) = &task.worktree {
             repo.commit_all(wt, &commit_subject(&task))?;
         }
+        let tree = self.tree_lock.lock().expect("tree lock");
+        self.check_merge_branch(&task)?;
         let blocking = blocking_files(&repo.uncommitted_files()?, &repo.files_changed_by(&branch)?);
         if !blocking.is_empty() {
             bail!(
@@ -1300,6 +1400,7 @@ impl Runtime {
             );
         }
         let outcome = repo.merge(&branch, &format!("Merge #{}: {}", task.number, task.title))?;
+        drop(tree);
         if matches!(outcome, MergeOutcome::Conflict { .. }) {
             return Ok(outcome);
         }
@@ -1466,6 +1567,7 @@ impl Runtime {
         ] {
             let _ = self.set_setting(&key, None);
         }
+        self.remove_credentials_of(project.into());
         self.bus.publish(BusEvent::ProjectRemoved(project));
         // Its workspaces go on with their other projects; one left empty goes too.
         for mut w in workspaces {
@@ -1490,8 +1592,9 @@ impl Runtime {
         // Re-read so concurrent changes (e.g. a cancel racing a finish) are not lost.
         let mut current = self.task(task.id)?;
         task_engine::apply(&mut current, action, Utc::now())?;
-        // Keep fields the caller set (branch/worktree) that are not part of the transition.
+        // Keep fields the caller set (branch/base/worktree) that are not part of the transition.
         current.branch = task.branch.clone().or(current.branch);
+        current.base = task.base.clone().or(current.base);
         current.worktree = task.worktree.clone().or(current.worktree);
         self.store.update_task(&current)?;
         self.bus.publish(BusEvent::TaskChanged(current.clone()));
@@ -1517,7 +1620,22 @@ impl Runtime {
         Ok(())
     }
 
+    /// `text` without the values of the task's credentials.
+    fn masked(&self, task: &Task, text: String) -> String {
+        match self.masker(task) {
+            Some(m) => m.mask(&text),
+            None => text,
+        }
+    }
+
     fn emit(&self, task_id: TaskId, kind: AgentEventKind) -> Result<()> {
+        // Agents should never have a value; if one shows up anyway, it is not saved here.
+        let task = self.credentials.any().then(|| self.task(task_id).ok());
+        let masker = task.flatten().and_then(|t| self.masker(&t));
+        let kind = match masker {
+            Some(m) => m.mask_json(kind),
+            None => kind,
+        };
         let _g = self.state_lock.lock().expect("state lock");
         let seq = self.store.last_seq(task_id)?.map_or(0, |s| s + 1);
         let event = AgentEvent {

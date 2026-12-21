@@ -12,6 +12,11 @@ pub enum Command {
     Help,
     /// MCP stdio bridge to the app's server for CLIs without HTTP MCP config per session.
     McpStdio,
+    /// Run a command with a credential set of the project (used by worker agents).
+    With {
+        set: String,
+        command: Vec<String>,
+    },
     Run {
         repo: PathBuf,
         goal: String,
@@ -30,6 +35,19 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         "--version" | "-V" => Ok(Command::Version),
         "--help" | "-h" | "help" => Ok(Command::Help),
         "run" => parse_run(args),
+        "with" => {
+            let set = args
+                .next()
+                .ok_or("with needs the name of a credential set")?;
+            if args.next().as_deref() != Some("--") {
+                return Err("with needs \"--\" between the set and the command".into());
+            }
+            let command: Vec<String> = args.collect();
+            if command.is_empty() {
+                return Err("with needs a command after \"--\"".into());
+            }
+            Ok(Command::With { set, command })
+        }
         "mcp-stdio" => match args.next() {
             None => Ok(Command::McpStdio),
             Some(extra) => Err(format!("unexpected argument '{extra}'")),
@@ -85,6 +103,20 @@ mod tests {
     fn mcp_stdio_takes_no_arguments() {
         assert_eq!(p(&["mcp-stdio"]), Ok(Command::McpStdio));
         assert!(p(&["mcp-stdio", "x"]).is_err());
+    }
+
+    #[test]
+    fn with_takes_a_set_and_a_command() {
+        assert_eq!(
+            p(&["with", "staging", "--", "npm", "test", "--", "-x"]),
+            Ok(Command::With {
+                set: "staging".into(),
+                command: ["npm", "test", "--", "-x"].map(String::from).to_vec(),
+            })
+        );
+        assert!(p(&["with"]).is_err());
+        assert!(p(&["with", "staging", "npm"]).is_err());
+        assert!(p(&["with", "staging", "--"]).is_err());
     }
 
     #[test]

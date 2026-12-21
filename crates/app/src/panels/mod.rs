@@ -4,6 +4,7 @@ mod about;
 mod board;
 pub(crate) mod code;
 mod commit_details;
+mod credentials;
 mod diff;
 pub(crate) mod file_list;
 mod history;

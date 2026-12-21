@@ -13,6 +13,8 @@ Usage:
   halyard --help              print this help
   halyard run <repo-path> <goal...> [--orchestrator <agent-name>] [--auto-merge]
                               run an orchestration headless from the terminal
+  halyard with <set> -- <command...>
+                              run a command with a credential set (used by worker agents)
   halyard mcp-stdio           MCP stdio bridge to the app (used by orchestrator CLIs)";
 
 fn main() -> ExitCode {
@@ -55,6 +57,25 @@ fn main() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("error: {e:#}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Command::With { set, command } => {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    eprintln!("error: could not start async runtime: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            match rt.block_on(orch_runtime::credentials::run_with(set, command)) {
+                Ok(code) => ExitCode::from(code),
+                Err(e) => {
+                    eprintln!("halyard: {e:#}");
                     ExitCode::from(1)
                 }
             }

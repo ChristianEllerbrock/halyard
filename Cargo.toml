@@ -24,7 +24,7 @@ gpui-kit = { version = "1.0.0", features = [
     "tree-sitter-python",
     "tree-sitter-go",
 ] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time", "net", "signal", "io-std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
@@ -34,6 +34,8 @@ chrono = { version = "0.4", features = ["serde"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 toml = "0.9"
 tracing = "0.1"
+base64 = "0.22"
+zeroize = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 orch-core = { path = "crates/core" }

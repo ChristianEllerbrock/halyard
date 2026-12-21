@@ -63,8 +63,8 @@ fn effect_rank(e: ToolEffect) -> u8 {
 /// placed, and the catalog test fails so it gets placed.
 fn effect_of(name: &str) -> ToolEffect {
     match name {
-        "list_agents" | "list_tasks" | "get_task" | "read_task_output" | "get_diff"
-        | "wait_for_tasks" => ToolEffect::Reads,
+        "list_agents" | "list_credentials" | "list_tasks" | "get_task" | "read_task_output"
+        | "get_diff" | "wait_for_tasks" => ToolEffect::Reads,
         "merge_task" => ToolEffect::NeedsApproval,
         _ => ToolEffect::ChangesTasks,
     }
@@ -142,7 +142,7 @@ mod tests {
     fn every_tool_is_listed_with_a_description_and_placed() {
         let cat = tool_catalog();
         let names: Vec<&str> = cat.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names.len(), 12, "{names:?}");
+        assert_eq!(names.len(), 13, "{names:?}");
         for t in &cat {
             assert!(!t.description.is_empty(), "{} has no description", t.name);
             if t.effect == ToolEffect::ChangesTasks {

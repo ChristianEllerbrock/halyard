@@ -1,5 +1,6 @@
 //! Center tab: the project's commit graph across all branches (GitKraken-style).
 
+use super::projects::{is_task_branch, switch_error_note};
 use crate::format::{initials, lane_color, relative_time, selection_bg, status_color};
 use crate::graph::{self, Row};
 use crate::graph_columns::Column;
@@ -20,7 +21,7 @@ use gpui_kit::gpui::{
     div, point, px, uniform_list,
 };
 use orch_core::model::{ProjectId, TaskId};
-use orch_git::{FileChange, GraphCommit, RefKind, RefLabel, Repo};
+use orch_git::{FileChange, GraphCommit, RefKind, RefLabel, Repo, SwitchTo};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
@@ -55,6 +56,35 @@ fn with_wip(commits: &[GraphCommit], wip: bool) -> Vec<(String, Vec<String>)> {
     out
 }
 
+/// The branches of a commit that can be checked out. A remote branch counts only without a
+/// local one of its name: that one may be at another commit.
+fn checkouts(refs: &[RefLabel], commits: &[GraphCommit]) -> Vec<(String, SwitchTo)> {
+    let has_local = |name: &str| {
+        commits
+            .iter()
+            .flat_map(|c| &c.refs)
+            .any(|r| matches!(r.kind, RefKind::Local { .. }) && r.name == name)
+    };
+    refs.iter()
+        .filter_map(|r| {
+            let (name, to) = match r.kind {
+                RefKind::Local { current: false } => {
+                    (r.name.as_str(), SwitchTo::Local(r.name.clone()))
+                }
+                RefKind::Remote => {
+                    let (_, name) = r.name.split_once('/')?;
+                    (name, SwitchTo::Remote(r.name.clone()))
+                }
+                _ => return None,
+            };
+            if is_task_branch(name) || (r.kind == RefKind::Remote && has_local(name)) {
+                return None;
+            }
+            Some((r.name.clone(), to))
+        })
+        .collect()
+}
+
 /// (modified incl. renamed/type changes, added incl. untracked, deleted).
 fn wip_counts(files: &[FileChange]) -> (usize, usize, usize) {
     let mut m = (0, 0, 0);
@@ -74,6 +104,8 @@ fn fingerprint(commits: &[GraphCommit], wip: &[FileChange]) -> u64 {
         c.id.hash(&mut h);
         for r in &c.refs {
             r.name.hash(&mut h);
+            // A switch between two branches changes no name.
+            matches!(r.kind, RefKind::Local { current: true }).hash(&mut h);
         }
     }
     for f in wip {
@@ -164,7 +196,7 @@ impl HistoryPanel {
                 cx.notify();
             }
             ModelEvent::RepoChanged(p) if *p == this.project => this.reload(cx),
-            ModelEvent::GraphColumnsChanged => cx.notify(),
+            ModelEvent::GraphColumnsChanged | ModelEvent::BranchSwitch => cx.notify(),
             _ => {}
         })
         .detach();
@@ -537,6 +569,7 @@ impl Render for HistoryPanel {
                             .items_center()
                             .gap_1();
                         let refs: &[RefLabel] = commit.as_ref().map_or(&[], |c| &c.refs);
+                        let targets = checkouts(refs, &this.commits);
                         if let Some(first) = refs.first() {
                             let mut task_id: Option<TaskId> = None;
                             let mut label = first.name.clone();
@@ -591,7 +624,23 @@ impl Render for HistoryPanel {
                                         this.model.update(cx, |m, cx| m.select_task(Some(id), cx));
                                     },
                                 )),
-                                None => pill,
+                                // Double-click checks the branch out, as in GitKraken.
+                                None => match targets.iter().find(|(n, _)| *n == first.name) {
+                                    Some((_, to)) => {
+                                        let to = to.clone();
+                                        pill.on_click(cx.listener(
+                                            move |this, ev: &ClickEvent, _, cx| {
+                                                if ev.click_count() == 2 {
+                                                    let to = to.clone();
+                                                    this.model.update(cx, |m, cx| {
+                                                        m.switch_branch(project, to, cx)
+                                                    });
+                                                }
+                                            },
+                                        ))
+                                    }
+                                    None => pill,
+                                },
                             };
                             pills = pills.child(pill);
                             if refs.len() > 1 {
@@ -761,7 +810,7 @@ impl Render for HistoryPanel {
                             .collect();
 
                         let hover = theme.list_hover;
-                        div()
+                        let line = div()
                             .id(("hrow", ix))
                             .flex()
                             .items_center()
@@ -776,7 +825,27 @@ impl Render for HistoryPanel {
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 window.focus(&this.focus_handle, cx);
                                 this.select(ix, cx);
-                            }))
+                            }));
+                        if targets.is_empty() {
+                            return line.into_any_element();
+                        }
+                        line.context_menu(move |mut menu, _, _| {
+                            for (name, to) in &targets {
+                                let to = to.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(format!("Check out {name}"))
+                                        .icon(IconName::GitBranch)
+                                        .on_click(move |_, _, cx| {
+                                            let to = to.clone();
+                                            AppModel::global(cx).update(cx, |m, cx| {
+                                                m.switch_branch(project, to, cx)
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        })
+                        .into_any_element()
                     })
                     .collect::<Vec<_>>()
             }),
@@ -796,6 +865,15 @@ impl Render for HistoryPanel {
                 this.model.update(cx, |m, cx| m.set_graph_columns(cols, cx));
             }),
         )
+        .children(switch_error_note(self.project, "graph", cx).map(|e| {
+            div()
+                .flex_none()
+                .px_3()
+                .py_1()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(e)
+        }))
         .child(head)
         .child(list)
     }
@@ -823,6 +901,45 @@ impl HistoryPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offers_the_branches_that_can_be_checked_out() {
+        let r = |name: &str, kind| RefLabel {
+            name: name.into(),
+            kind,
+        };
+        let local = |name, current| r(name, RefKind::Local { current });
+        let here = vec![
+            local("main", true),
+            local("develop", false),
+            local("halyard/1234", false),
+            r("origin/main", RefKind::Remote),
+            r("origin/old", RefKind::Remote),
+            r("origin/release/next", RefKind::Remote),
+            r("v1", RefKind::Tag),
+        ];
+        // `old` exists locally, at another commit.
+        let mut commits = vec![
+            commit("b", &["a"], here.clone()),
+            commit("a", &[], vec![local("old", false)]),
+        ];
+        assert_eq!(
+            checkouts(&here, &commits),
+            [
+                ("develop".into(), SwitchTo::Local("develop".into())),
+                (
+                    "origin/release/next".into(),
+                    SwitchTo::Remote("origin/release/next".into())
+                ),
+            ]
+        );
+
+        // A switch alone must redraw the graph.
+        let before = fingerprint(&commits, &[]);
+        commits[0].refs[0] = local("main", false);
+        commits[1].refs[0] = local("old", true);
+        assert_ne!(before, fingerprint(&commits, &[]));
+    }
 
     fn commit(id: &str, parents: &[&str], refs: Vec<RefLabel>) -> GraphCommit {
         GraphCommit {

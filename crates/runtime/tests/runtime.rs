@@ -3,7 +3,7 @@
 use orch_core::bus::EventBus;
 use orch_core::model::*;
 use orch_core::store::Store;
-use orch_git::{MergeOutcome, Repo};
+use orch_git::{MergeOutcome, Repo, SwitchTo};
 use orch_runtime::{NewTask, Runtime};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -978,4 +978,54 @@ async fn a_note_waits_until_the_orchestrator_makes_it_a_task() {
     assert_eq!(gone.number, 2);
     rt.delete_note(gone.id).unwrap();
     assert!(rt.task(gone.id).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tasks_keep_the_branch_they_were_planned_on() {
+    let a = fake_agent("writer", r#"echo "$PROMPT" > out.txt"#, true);
+    let (rt, p) = setup(vec![a]);
+    let home = rt.branches(p.id).unwrap().current.unwrap();
+    let t = rt
+        .create_task(p.id, new_task("writer", "for home", vec![]))
+        .unwrap();
+    assert_eq!(t.base.as_deref(), Some(home.as_str()));
+
+    // The user switches before the task starts, and the new branch moves on.
+    rt.switch_branch(p.id, &SwitchTo::New("other".into()))
+        .unwrap();
+    fs::write(p.root.join("other.txt"), "x\n").unwrap();
+    let repo = Repo::open(&p.root).unwrap();
+    repo.commit_all(&p.root, "only on other").unwrap();
+    rt.start_ready(p.id).unwrap();
+    let t = rt.wait_for(&[t.id], WAIT).await.unwrap().remove(0);
+    assert_eq!(t.state, TaskState::Review, "error: {:?}", t.error);
+    assert_eq!(t.base.as_deref(), Some(home.as_str()));
+    assert!(!t.worktree.as_ref().unwrap().join("other.txt").exists());
+    assert!(rt.diff(t.id).unwrap().contains("out.txt"));
+
+    // Not merged into the wrong branch.
+    let err = rt.merge_task(t.id).unwrap_err().to_string();
+    assert!(err.contains(&home) && err.contains("other"), "{err}");
+    assert_eq!(rt.task(t.id).unwrap().state, TaskState::Review);
+    assert!(!p.root.join("out.txt").exists());
+
+    rt.switch_branch(p.id, &SwitchTo::Local(home)).unwrap();
+    assert!(matches!(
+        rt.merge_task(t.id).unwrap(),
+        MergeOutcome::Merged { .. }
+    ));
+    assert!(p.root.join("out.txt").exists());
+    let new = rt
+        .create_task(p.id, new_task("writer", "next", vec![]))
+        .unwrap();
+    assert_ne!(new.base.as_deref(), Some("other"));
+
+    // A task whose branch was deleted falls back to the one checked out.
+    rt.switch_branch(p.id, &SwitchTo::Local("other".into()))
+        .unwrap();
+    git(&p.root, &["branch", "-D", new.base.as_ref().unwrap()]);
+    rt.start_ready(p.id).unwrap();
+    let new = rt.wait_for(&[new.id], WAIT).await.unwrap().remove(0);
+    assert_eq!(new.base.as_deref(), Some("other"));
+    rt.merge_task(new.id).unwrap();
 }

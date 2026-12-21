@@ -5069,6 +5069,7 @@ dependencies = [
  "similar",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -5130,13 +5131,17 @@ name = "orch-runtime"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "orch-agents",
  "orch-core",
  "orch-git",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

@@ -62,6 +62,10 @@ pub enum ModelEvent {
     /// The project's working tree, index or commits changed through Halyard; git views
     /// reload now instead of at their next poll.
     RepoChanged(ProjectId),
+    /// Credential sets, or who waits for them, changed.
+    CredentialsChanged,
+    /// A branch switch started or ended, or its error was dismissed.
+    BranchSwitch,
     /// The center tab on display changed between the Board, a Graph and anything else.
     CenterViewChanged,
     /// A tab's right-click menu: close tabs of its group.
@@ -205,6 +209,10 @@ pub struct AppModel {
     clocks: HashMap<TaskId, RunClock>,
     /// The Graph tabs' columns (shared, saved in the settings table).
     graph_columns: GraphColumns,
+    /// The project whose branch is being switched.
+    switching: Option<ProjectId>,
+    /// Why the last switch failed, until dismissed.
+    switch_error: Option<(ProjectId, String)>,
     _save_columns: Option<gpui_kit::gpui::Task<()>>,
 }
 
@@ -235,6 +243,10 @@ impl AppModel {
         let rt = Runtime::new(store.clone(), EventBus::default(), agents);
         if let Err(e) = rt.recover(&default_db_path().with_file_name("run")) {
             tracing::error!("checking for interrupted tasks failed: {e:#}");
+        }
+
+        if let Err(e) = tokio.block_on(rt.serve_credentials()) {
+            tracing::error!("workers can't use credentials: {e:#}");
         }
 
         let projects = store.list_projects()?;
@@ -290,6 +302,8 @@ impl AppModel {
             terminals: HashMap::new(),
             clocks,
             graph_columns,
+            switching: None,
+            switch_error: None,
             _save_columns: None,
         });
 
@@ -366,6 +380,7 @@ impl AppModel {
                 cx.emit(ModelEvent::Agent(e))
             }
             BusEvent::MergeRequested { task_id } => cx.emit(ModelEvent::MergeRequested(task_id)),
+            BusEvent::CredentialsChanged => cx.emit(ModelEvent::CredentialsChanged),
             BusEvent::HandoffSaved(scope) => {
                 cx.emit(ModelEvent::HandoffSaved(scope));
                 cx.notify();
@@ -648,6 +663,11 @@ impl AppModel {
 
     pub fn selected_task(&self) -> Option<TaskId> {
         self.selected_task
+    }
+
+    /// The credential set the task asked for and that is not entered yet, and where it belongs.
+    pub fn credential_request(&self, task: TaskId) -> Option<(Scope, String)> {
+        self.rt.credential_request(task)
     }
 
     pub fn merge_pending(&self, task: TaskId) -> bool {
@@ -1312,6 +1332,96 @@ impl AppModel {
         async move { job.await.map_err(|e| anyhow!("merge failed: {e}"))? }
     }
 
+    /// The project's branches, read on a worker thread.
+    pub fn branches_async(
+        &self,
+        project: ProjectId,
+    ) -> impl std::future::Future<Output = Result<orch_git::Branches>> + 'static {
+        let rt = self.rt.clone();
+        let job = self.tokio.spawn_blocking(move || rt.branches(project));
+        async move {
+            job.await
+                .map_err(|e| anyhow!("reading branches failed: {e}"))?
+        }
+    }
+
+    /// Check out another branch in the project folder, on a worker thread. One at a time.
+    pub fn switch_branch(
+        &mut self,
+        project: ProjectId,
+        to: orch_git::SwitchTo,
+        cx: &mut Context<Self>,
+    ) {
+        if self.switching.is_some() {
+            return;
+        }
+        self.switching = Some(project);
+        self.switch_error = None;
+        cx.emit(ModelEvent::BranchSwitch);
+        let rt = self.rt.clone();
+        let job = self
+            .tokio
+            .spawn_blocking(move || rt.switch_branch(project, &to));
+        cx.spawn(async move |this, cx| {
+            let res = match job.await {
+                Ok(res) => res,
+                Err(e) => Err(anyhow!("{e}")),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.switching = None;
+                this.switch_error = res.err().map(|e| (project, switch_error(&e)));
+                cx.emit(ModelEvent::BranchSwitch);
+                this.repo_changed(project, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The project whose branch is being switched.
+    pub fn switching(&self) -> Option<ProjectId> {
+        self.switching
+    }
+
+    /// Why the last switch failed, if it was in `project`.
+    pub fn switch_error(&self, project: ProjectId) -> Option<String> {
+        let (p, e) = self.switch_error.as_ref()?;
+        (*p == project).then(|| e.clone())
+    }
+
+    pub fn dismiss_switch_error(&mut self, cx: &mut Context<Self>) {
+        self.switch_error = None;
+        cx.emit(ModelEvent::BranchSwitch);
+    }
+
+    /// Tasks still to be merged that belong to another branch than `current` (they are merged there),
+    /// and that branch if it is the same for all.
+    pub fn tasks_on_other_branches(
+        &self,
+        project: ProjectId,
+        current: Option<&str>,
+    ) -> (usize, Option<String>) {
+        let mut bases: Vec<&str> = self
+            .tasks_of(project)
+            .into_iter()
+            .filter(|t| {
+                matches!(
+                    t.state,
+                    TaskState::Backlog | TaskState::Running | TaskState::Review
+                )
+            })
+            .filter_map(|t| t.base.as_deref())
+            .filter(|b| Some(*b) != current)
+            .collect();
+        let n = bases.len();
+        bases.sort_unstable();
+        bases.dedup();
+        let one = match bases[..] {
+            [b] => Some(b.to_string()),
+            _ => None,
+        };
+        (n, one)
+    }
+
     /// [`Self::diff`] on a worker thread.
     pub fn diff_async(
         &self,
@@ -1388,7 +1498,15 @@ impl Lane {
         Lane::Done,
     ];
 
-    pub fn of(task: &Task, merge_pending: bool) -> Lane {
+    pub fn of(task: &Task, model: &AppModel) -> Lane {
+        // A worker waits for credentials that only the user can enter.
+        if task.state == TaskState::Running && model.credential_request(task.id).is_some() {
+            return Lane::NeedsYou;
+        }
+        Self::of_state(task, model.merge_pending(task.id))
+    }
+
+    fn of_state(task: &Task, merge_pending: bool) -> Lane {
         if merge_pending {
             return Lane::ReadyToMerge;
         }
@@ -1413,6 +1531,25 @@ impl Lane {
     }
 }
 
+/// What git says about a failed switch, without the command and its prefixes.
+fn switch_error(e: &anyhow::Error) -> String {
+    let Some(orch_git::GitError::Command { stderr, .. }) = e.downcast_ref::<orch_git::GitError>()
+    else {
+        return format!("{e:#}");
+    };
+    let text: Vec<&str> = stderr
+        .lines()
+        .map(|l| {
+            let l = l.trim();
+            l.strip_prefix("error: ")
+                .or_else(|| l.strip_prefix("fatal: "))
+                .unwrap_or(l)
+        })
+        .filter(|l| !l.is_empty() && *l != "Aborting" && !l.starts_with("hint:"))
+        .collect();
+    text.join("\n")
+}
+
 /// Whether `e` says the folder is not a git repository.
 pub fn is_not_a_repo(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
@@ -1421,4 +1558,25 @@ pub fn is_not_a_repo(e: &anyhow::Error) -> bool {
             Some(orch_git::GitError::NotARepo(_))
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_switch_reads_like_a_sentence() {
+        let e = anyhow::Error::from(orch_git::GitError::Command {
+            args: "switch --no-guess main".into(),
+            stderr: "error: Your local changes to the following files would be overwritten by \
+                     checkout:\n\tREADME.md\nPlease commit your changes or stash them before you \
+                     switch branches.\nAborting"
+                .into(),
+        });
+        assert_eq!(
+            switch_error(&e),
+            "Your local changes to the following files would be overwritten by checkout:\n\
+             README.md\nPlease commit your changes or stash them before you switch branches."
+        );
+    }
 }

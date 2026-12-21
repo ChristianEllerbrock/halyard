@@ -1,5 +1,7 @@
-//! Center tab: one project's settings: which AIs take its tasks, the wrap-up, auto-merge.
+//! Center tab: one project's settings: which AIs take its tasks, credentials, the
+//! wrap-up, auto-merge.
 
+use crate::panels::credentials::CredentialsSection;
 use crate::panels::wrap_up::WrapUpSection;
 use crate::state::{AppModel, CenterView, OpenTarget};
 use gpui_kit::base::dock::PanelEvent;
@@ -23,6 +25,7 @@ pub struct ProjectSettingsPanel {
     model: Entity<AppModel>,
     focus_handle: FocusHandle,
     error: Option<String>,
+    credentials: Entity<CredentialsSection>,
     wrap_up: Entity<WrapUpSection>,
 }
 
@@ -40,6 +43,7 @@ impl ProjectSettingsPanel {
             model,
             focus_handle: cx.focus_handle(),
             error: None,
+            credentials: cx.new(|cx| CredentialsSection::new(project.into(), cx)),
             wrap_up,
         }
     }
@@ -241,6 +245,7 @@ impl Render for ProjectSettingsPanel {
                              and easy tasks are set in Settings \u{2192} AIs.",
                         )),
                 )
+                .child(self.credentials.clone())
                 .child(self.wrap_up.clone())
                 .child(section("MERGING"))
                 .child(

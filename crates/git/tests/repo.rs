@@ -1,6 +1,6 @@
 //! Integration tests against real temporary git repositories.
 
-use orch_git::{GitError, MergeOutcome, Repo};
+use orch_git::{GitError, MergeOutcome, Repo, SwitchTo};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -652,4 +652,44 @@ fn init_of_an_empty_folder_makes_an_empty_first_commit() {
     let repo = Repo::init(&t.0).unwrap();
     assert!(committed_files(&t.0).is_empty());
     assert!(repo.head_commit().is_ok());
+}
+
+#[test]
+fn lists_and_switches_branches() {
+    let (origin, o) = temp_repo();
+    o.switch(&SwitchTo::New("feature/x".into())).unwrap();
+    o.switch(&SwitchTo::Local("main".into())).unwrap();
+
+    let main = "main".to_string();
+    let dir = origin.0.with_extension("clone");
+    let _ = fs::remove_dir_all(&dir);
+    let _clone = TempRepo(dir.clone());
+    let (from, to) = (origin.0.to_string_lossy(), dir.to_string_lossy());
+    sh(&origin.0, &["clone", "-q", &from, &to]);
+    sh(&dir, &["config", "user.email", "test@example.com"]);
+    sh(&dir, &["config", "user.name", "Test"]);
+    let r = Repo::open(&dir).unwrap();
+    let b = r.branches().unwrap();
+    assert_eq!(b.current.as_deref(), Some(main.as_str()));
+    assert_eq!(b.local, ["main"]);
+    // Neither origin/HEAD nor the remote side of a local branch.
+    assert_eq!(b.remote, ["origin/feature/x"]);
+
+    r.switch(&SwitchTo::Remote("origin/feature/x".into()))
+        .unwrap();
+    let b = r.branches().unwrap();
+    assert_eq!(b.current.as_deref(), Some("feature/x"));
+    assert!(b.remote.is_empty());
+
+    // An uncommitted change that the other branch would overwrite stops the switch.
+    fs::write(dir.join("b.txt"), "on feature\n").unwrap();
+    r.commit_all(&dir, "a").unwrap();
+    r.switch(&SwitchTo::Local(main.clone())).unwrap();
+    fs::write(dir.join("b.txt"), "mine\n").unwrap();
+    assert!(r.switch(&SwitchTo::Local("feature/x".into())).is_err());
+    assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "mine\n");
+    assert!(r.switch(&SwitchTo::New("not valid".into())).is_err());
+
+    sh(&dir, &["checkout", "-q", "--detach"]);
+    assert_eq!(r.branches().unwrap().current, None);
 }
