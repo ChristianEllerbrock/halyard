@@ -16,7 +16,7 @@ I build Halyard mainly for my own work and add features as I need them.
 
 ## Install
 
-Download the latest build from the Releases page: a `.dmg` for macOS (Apple Silicon and Intel),
+Download the latest build from the Releases page: a `.dmg` for Macs with an Apple chip,
 a `.deb` for Debian and Ubuntu (22.04 or newer) or an `.AppImage` for other Linux systems (both
 x86_64). You also need git and at least one of the AI tools above,
 installed and signed in.

@@ -29,7 +29,11 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - run: scripts/package-macos.sh --universal
+      # Apple chips only (macos-latest is one). The file keeps the name "universal": installed
+      # builds look for it when they update. With Intel again: --universal, without the renaming.
+      - run: |
+          scripts/package-macos.sh
+          for f in dist/*-macos-arm64.dmg; do mv "$f" "${f%arm64.dmg}universal.dmg"; done
       - uses: actions/upload-artifact@v7
         with:
           name: macos
