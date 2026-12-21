@@ -731,6 +731,7 @@ async fn a_workspace_orchestrator_works_on_all_its_repositories() {
                 model: None,
                 difficulty: None,
                 workspace: None,
+                note: None,
             },
         )
         .unwrap();
@@ -751,5 +752,72 @@ async fn a_workspace_orchestrator_works_on_all_its_repositories() {
     )
     .await;
     assert_eq!(rt.handoff(w.id).unwrap().note, "both merged");
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_orchestrator_turns_a_note_into_a_task() {
+    let (rt, p, server) = start().await;
+    let c = connect(&server).await;
+    let note = rt
+        .add_note(
+            p.id,
+            orch_core::model::Note {
+                kind: orch_core::model::NoteKind::Bug,
+                title: "Login fails".into(),
+                text: "after a reset".into(),
+            },
+        )
+        .unwrap();
+    let id = note.id.to_string();
+    let json = |r: &CallToolResult| serde_json::from_str::<serde_json::Value>(&text(r)).unwrap();
+
+    let list = json(&call(&c, "list_tasks", serde_json::json!({})).await);
+    assert_eq!(list[0]["state"], "note");
+    assert_eq!(list[0]["note"]["kind"], "bug");
+    assert_eq!(list[0]["note"]["text"], "after a reset");
+    // Waiting for it would never end.
+    let w = call(&c, "wait_for_tasks", serde_json::json!({"ids": [id]})).await;
+    assert_eq!(w.is_error, Some(true));
+    let other = json(
+        &call(
+            &c,
+            "create_task",
+            serde_json::json!({"title": "o", "description": "o", "agent": "fake"}),
+        )
+        .await,
+    );
+    let w = call(
+        &c,
+        "wait_for_tasks",
+        serde_json::json!({"ids": [other["id"]], "timeout_seconds": 20}),
+    )
+    .await;
+    assert_eq!(json(&w)["open_notes"][0]["id"], id.as_str());
+
+    let made = json(
+        &call(
+            &c,
+            "create_task",
+            serde_json::json!({"title": "Fix the login", "description": "brief", "agent": "fake",
+                "note": id}),
+        )
+        .await,
+    );
+    assert_eq!(
+        (&made["id"], &made["number"]),
+        (&list[0]["id"], &list[0]["number"])
+    );
+    assert_eq!(made["title"], "Fix the login");
+    let w = call(
+        &c,
+        "wait_for_tasks",
+        serde_json::json!({"ids": [id], "timeout_seconds": 20}),
+    )
+    .await;
+    assert_eq!(json(&w)["tasks"][0]["state"], "review", "{}", text(&w));
+    assert_eq!(json(&w)["open_notes"].as_array().unwrap().len(), 0);
+    let get = json(&call(&c, "get_task", serde_json::json!({"id": id})).await);
+    assert_eq!(get["note"]["title"], "Login fails");
     server.shutdown();
 }

@@ -99,6 +99,7 @@ fn state_color(state: TaskState, cx: &App) -> Hsla {
         TaskState::Running => t.blue,
         TaskState::Review => t.green,
         TaskState::Failed => t.red,
+        TaskState::Note => t.muted_foreground.opacity(0.35),
         TaskState::Backlog => t.muted_foreground.opacity(0.7),
         TaskState::Done | TaskState::Cancelled => t.muted_foreground.opacity(0.35),
     }
@@ -304,7 +305,10 @@ impl ProjectsPanel {
                 id: t.id,
                 number: t.number,
                 state: t.state,
-                agent: t.agent.clone(),
+                agent: match t.state {
+                    TaskState::Note => format!("note ({})", orch_runtime::note_kind(t)),
+                    _ => t.agent.clone(),
+                },
                 model: m.task_model(t),
                 title: truncate_chars(&t.title, MAX_TITLE),
                 repo: m.repo_name(t.project_id),

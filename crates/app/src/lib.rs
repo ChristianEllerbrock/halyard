@@ -6,6 +6,7 @@ mod graph;
 mod graph_columns;
 mod layout;
 mod links;
+mod note_dialog;
 mod panels;
 mod run_clock;
 mod settings_window;
@@ -96,6 +97,7 @@ gpui_kit::assets::icon_assets!(
         ArrowDownZA,
         ArrowUpAZ,
         Brain,
+        Bug,
         ChevronsUpDown,
         CircleAlert,
         CircleCheck,
@@ -118,7 +120,9 @@ gpui_kit::assets::icon_assets!(
         PanelTop,
         Pencil,
         Rows2,
+        Send,
         SquareKanban,
+        StickyNote,
         Trash,
         ChartColumn,
         Wrench

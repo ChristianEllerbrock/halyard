@@ -111,6 +111,7 @@ fn new_task(agent: &str, desc: &str, deps: Vec<TaskId>) -> NewTask {
         model: None,
         difficulty: None,
         workspace: None,
+        note: None,
     }
 }
 
@@ -662,6 +663,7 @@ async fn a_task_waits_for_the_merge_of_one_in_another_repository() {
     assert_eq!(w.projects, [api.id, web.id], "each project once, in order");
     let ws = |desc: &str, deps| NewTask {
         workspace: Some(w.id),
+        note: None,
         ..new_task("a", desc, deps)
     };
     let back = rt.create_task(api.id, ws("endpoint", vec![])).unwrap();
@@ -927,4 +929,53 @@ async fn quitting_stops_the_agents_and_marks_their_tasks() {
     assert_eq!(task.state, TaskState::Failed);
     assert_eq!(task.error.as_deref(), Some(orch_runtime::INTERRUPTED));
     assert!(!rt.is_running(t.id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_note_waits_until_the_orchestrator_makes_it_a_task() {
+    let (rt, p) = setup(vec![fake_agent("a", "echo x > out.txt", true)]);
+    let note = |title: &str, text: &str| Note {
+        kind: NoteKind::Bug,
+        title: title.into(),
+        text: text.into(),
+    };
+    assert!(rt.add_note(p.id, note("  ", "x")).is_err(), "needs a title");
+    let n = rt
+        .add_note(p.id, note("Login\n fails", " after a reset "))
+        .unwrap();
+    assert_eq!((n.number, n.title.as_str()), (1, "Login fails"));
+
+    // Nothing starts it: not a finished task, not a direct start, retry or cancel.
+    assert!(rt.start_ready(p.id).unwrap().is_empty());
+    assert!(rt.start_task(n.id).is_err());
+    assert!(rt.retry_task(n.id).is_err());
+    assert!(rt.cancel_task(n.id).is_err());
+    let context = rt.session_context(p.id).unwrap();
+    assert!(context.contains("- #1 (bug): Login fails"), "{context}");
+
+    let n = rt
+        .edit_note(n.id, note("Login fails", "after a password reset"))
+        .unwrap();
+    let new = NewTask {
+        note: Some(n.id),
+        ..new_task("a", "Brief for the worker", vec![])
+    };
+    let t = rt.create_task(p.id, new.clone()).unwrap();
+    assert_eq!((t.id, t.number, t.state), (n.id, 1, TaskState::Backlog));
+    assert_eq!(t.description, "Brief for the worker");
+    // The user's words stay with it, also in the database.
+    let stored = rt.task(t.id).unwrap();
+    assert_eq!(stored.note.unwrap().text, "after a password reset");
+    assert!(rt.open_notes(p.id).is_empty());
+
+    // It is a task now: no second one from it, and the user cannot change it as a note.
+    assert!(rt.create_task(p.id, new).is_err());
+    assert!(rt.edit_note(n.id, note("x", "")).is_err());
+    assert!(rt.delete_note(n.id).is_err());
+    assert_eq!(rt.start_ready(p.id).unwrap().len(), 1);
+
+    let gone = rt.add_note(p.id, note("Second", "")).unwrap();
+    assert_eq!(gone.number, 2);
+    rt.delete_note(gone.id).unwrap();
+    assert!(rt.task(gone.id).is_err());
 }

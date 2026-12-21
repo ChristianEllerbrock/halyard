@@ -4,7 +4,7 @@
 //! MCP tool error (is_error = true) with a message the model can act on.
 
 use orch_core::model::{
-    AgentEventKind, AgentMode, Difficulty, Project, Scope, Task, TaskId, TaskState,
+    AgentEventKind, AgentMode, Difficulty, Note, Project, Scope, Task, TaskId, TaskState,
 };
 use orch_runtime::{NewTask, Runtime};
 use rmcp::handler::server::wrapper::Parameters;
@@ -214,6 +214,9 @@ pub(crate) struct TaskView {
     model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     difficulty: Option<Difficulty>,
+    /// What the user wrote, for a note (state "note") and in get_task for a task made from one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<Note>,
 }
 
 impl From<&Task> for TaskView {
@@ -226,6 +229,7 @@ impl From<&Task> for TaskView {
             agent: t.agent.clone(),
             model: t.model.clone(),
             difficulty: t.difficulty,
+            note: t.note.clone().filter(|_| t.state == TaskState::Note),
             state: serde_json::to_value(t.state)
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_string))
@@ -273,6 +277,10 @@ pub struct CreateTaskParams {
     /// (mechanical, well specified, small). Always give it: it picks the model.
     #[serde(default)]
     pub difficulty: Option<String>,
+    /// Id of the user's note this task carries out: the note becomes the task and keeps its
+    /// number. When a note needs several tasks, give it to the first one only.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -428,7 +436,20 @@ impl OrchestratorTools {
                     format!("difficulty must be \"hard\" or \"easy\", not \"{d}\"")
                 })?),
             };
-        let project = self.repo(p.repo.as_deref())?;
+        let note = p.note.as_deref().map(str::trim).filter(|n| !n.is_empty());
+        let note = note.map(|n| self.own_task(n)).transpose()?;
+        let project = match &note {
+            // The note says which repository, unless `repo` contradicts it.
+            Some(n) if p.repo.is_none() => self.rt.project(n.project_id).map_err(err)?,
+            _ => self.repo(p.repo.as_deref())?,
+        };
+        if let Some(n) = note.as_ref().filter(|n| n.project_id != project.id) {
+            return Err(format!(
+                "note #{} was written for another repository. Create this task without `note`, \
+                 and tell the user that the note can be deleted",
+                n.number
+            ));
+        }
         let mut deps = Vec::new();
         for d in &p.depends_on {
             deps.push(self.own_task(d)?.id);
@@ -455,6 +476,7 @@ impl OrchestratorTools {
                         Scope::Workspace(w) => Some(w),
                         Scope::Project(_) => None,
                     },
+                    note: note.map(|n| n.id),
                 },
             )
             .map_err(err)?;
@@ -482,7 +504,7 @@ impl OrchestratorTools {
         description = "Block until all given tasks have stopped working (state review, done, \
         failed or cancelled) and none of them has a merge waiting for the user's approval, or \
         at most 45 seconds. Returns their current state and the outcome of merges the user \
-        answered since; if all_settled is false, call it again to keep waiting. Prefer this \
+        answered since, and the user's notes not planned yet (`open_notes`); if all_settled is false, call it again to keep waiting. Prefer this \
         over polling get_task."
     )]
     async fn wait_for_tasks(
@@ -492,7 +514,14 @@ impl OrchestratorTools {
         let ids = p
             .ids
             .iter()
-            .map(|id| self.own_task(id).map(|t| t.id))
+            .map(|id| match self.own_task(id)? {
+                t if t.state == TaskState::Note => Err(format!(
+                    "#{} is a note, not a task: nothing works on it until you create a task \
+                     from it",
+                    t.number
+                )),
+                t => Ok(t.id),
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let limit = self.call_limit.as_secs().max(1);
         let secs = p.timeout_seconds.unwrap_or(limit).clamp(1, limit);
@@ -506,7 +535,9 @@ impl OrchestratorTools {
             let (merges, waiting) = self.take_merge_outcomes(&ids);
             let all_settled = tasks.iter().all(|t| t.state.is_settled()) && waiting.is_empty();
             if all_settled || !merges.is_empty() || remaining.is_zero() {
+                let notes = self.rt.open_notes(self.scope);
                 return to_json(&serde_json::json!({
+                    "open_notes": notes.iter().map(|t| self.view(t)).collect::<Vec<_>>(),
                     "all_settled": all_settled,
                     "tasks": tasks.iter().map(|t| self.view(t)).collect::<Vec<_>>(),
                     "merges": merges,
@@ -523,7 +554,8 @@ impl OrchestratorTools {
 
     #[tool(
         description = "List every task of this project, or of every repository in the workspace \
-        (oldest first), with its state, agent and result."
+        (oldest first), with its state, agent and result. State \"note\" is a bug or task the \
+        user wrote down that you have not planned yet."
     )]
     async fn list_tasks(&self) -> Result<String, String> {
         let mut tasks = Vec::new();
@@ -538,7 +570,9 @@ impl OrchestratorTools {
     #[tool(description = "Get the current state, result and error of one task.")]
     async fn get_task(&self, Parameters(p): Parameters<TaskIdParams>) -> Result<String, String> {
         let task = self.own_task(&p.id)?;
-        to_json(&self.view(&task))
+        let mut view = self.view(&task);
+        view.note = task.note;
+        to_json(&view)
     }
 
     #[tool(

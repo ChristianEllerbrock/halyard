@@ -29,7 +29,7 @@ use gpui_kit::gpui::{
     AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render,
     Styled as _, Task, Window, div, prelude::FluentBuilder as _, px,
 };
-use orch_core::model::{ProjectId, Scope, TaskId};
+use orch_core::model::{ProjectId, Scope, TaskId, TaskState};
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -199,8 +199,13 @@ impl Workspace {
             }
             this.sync_project(window, cx);
             match event {
+                ModelEvent::HandOver(note) => this.hand_over(*note, window, cx),
                 ModelEvent::OpenThread { task, beside } => {
-                    if *beside {
+                    let task_state = this.model.read(cx).task(*task).map(|t| t.state);
+                    if task_state == Some(TaskState::Note) {
+                        // Nothing has worked on it: show the note itself.
+                        crate::note_dialog::ask_edit(*task, window, cx)
+                    } else if *beside {
                         this.open_beside(*task, window, cx)
                     } else {
                         this.open_thread(*task, window, cx)
@@ -1425,6 +1430,27 @@ impl Workspace {
             return;
         }
         self.start_orchestrator(window, cx);
+    }
+
+    /// Tell the orchestrator shown to plan a note now (a new session if none runs).
+    fn hand_over(&mut self, note: TaskId, window: &mut Window, cx: &mut Context<Self>) {
+        let (scope, text) = {
+            let m = self.model.read(cx);
+            let (Some(scope), Some(t)) = (m.scope(), m.task(note)) else {
+                return;
+            };
+            let label = m.task_label(t);
+            let text = format!(
+                "Pick up my note {label} \"{}\" next (note id {note}): create its task now, and \
+                 let it wait for running tasks that could touch the same files.",
+                t.title
+            );
+            (scope, text)
+        };
+        self.run_orchestrator(scope, Some(text), window, cx);
+        if self.error.is_none() {
+            self.model.update(cx, |m, cx| m.set_handed_over(note, cx));
+        }
     }
 
     /// Send the scope's wrap-up request to its orchestrator (a new session if none runs).

@@ -109,11 +109,13 @@ CREATE TABLE events (
         pid INTEGER,
         started TEXT
     );",
+    // The user's note a task came from (JSON).
+    "ALTER TABLE tasks ADD COLUMN note TEXT;",
 ];
 
 const TASK_COLUMNS: &str = "id, project_id, title, description, agent, mode, state, branch, \
     worktree, session_id, depends_on, result, error, cost_usd, created_at, updated_at, \
-    merged_commit, tokens, model, number, difficulty, workspace_id";
+    merged_commit, tokens, model, number, difficulty, workspace_id, note";
 
 fn conv_err<E>(idx: usize, e: E) -> rusqlite::Error
 where
@@ -200,6 +202,10 @@ fn task_from_row(r: &Row<'_>) -> rusqlite::Result<Task> {
         workspace_id: r
             .get::<_, Option<String>>(21)?
             .map(|id| parse_id(21, &id))
+            .transpose()?,
+        note: r
+            .get::<_, Option<String>>(22)?
+            .map(|n| serde_json::from_str(&n).map_err(|e| conv_err(22, e)))
             .transpose()?,
     })
 }
@@ -420,11 +426,12 @@ impl Store {
         let sql = format!(
             "INSERT INTO tasks ({TASK_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, \
              ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, \
-             (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks WHERE project_id = ?2), ?20, ?21)"
+             (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks WHERE project_id = ?2), ?20, ?21, ?22)"
         );
         let mode = enum_to_string(&task.mode)?;
         let state = enum_to_string(&task.state)?;
         let deps = serde_json::to_string(&task.depends_on)?;
+        let note = task.note.as_ref().map(serde_json::to_string).transpose()?;
         let conn = self.lock();
         conn.execute(
             &sql,
@@ -450,6 +457,7 @@ impl Store {
                 task.model,
                 task.difficulty.map(Difficulty::as_str),
                 task.workspace_id.map(|w| w.to_string()),
+                note,
             ],
         )?;
         let number: i64 = conn.query_row(
@@ -465,12 +473,13 @@ impl Store {
         let mode = enum_to_string(&task.mode)?;
         let state = enum_to_string(&task.state)?;
         let deps = serde_json::to_string(&task.depends_on)?;
+        let note = task.note.as_ref().map(serde_json::to_string).transpose()?;
         let n = self.lock().execute(
             "UPDATE tasks SET project_id = ?2, title = ?3, description = ?4, agent = ?5,
                 mode = ?6, state = ?7, branch = ?8, worktree = ?9, session_id = ?10,
                 depends_on = ?11, result = ?12, error = ?13, cost_usd = ?14,
                 created_at = ?15, updated_at = ?16, merged_commit = ?17, tokens = ?18, model = ?19,
-                difficulty = ?20, workspace_id = ?21
+                difficulty = ?20, workspace_id = ?21, note = ?22
              WHERE id = ?1",
             params![
                 task.id.to_string(),
@@ -494,6 +503,7 @@ impl Store {
                 task.model,
                 task.difficulty.map(Difficulty::as_str),
                 task.workspace_id.map(|w| w.to_string()),
+                note,
             ],
         )?;
         if n == 0 {
@@ -508,6 +518,15 @@ impl Store {
             .lock()
             .query_row(&sql, params![id.to_string()], task_from_row)
             .optional()?)
+    }
+
+    /// Delete a task that is still a note; false when there is none (any more).
+    pub fn delete_note(&self, id: TaskId) -> StoreResult<bool> {
+        let n = self.lock().execute(
+            "DELETE FROM tasks WHERE id = ?1 AND state = 'note'",
+            params![id.to_string()],
+        )?;
+        Ok(n > 0)
     }
 
     /// Ordered by created_at ascending.

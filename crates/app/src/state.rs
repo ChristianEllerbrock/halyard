@@ -26,7 +26,7 @@ use orch_mcp::launcher::{
 use orch_mcp::{McpServer, MergeApprover};
 use orch_pty::SpawnOptions;
 use orch_runtime::{Runtime, default_db_path, migrate_legacy_data};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -49,6 +49,8 @@ pub enum ModelEvent {
         task: TaskId,
         beside: bool,
     },
+    /// "Hand to orchestrator" on a note: the workspace tells the orchestrator to plan it.
+    HandOver(TaskId),
     /// Open the threads of these tasks, as tabs next to the Board or side by side.
     OpenThreads {
         tasks: Vec<TaskId>,
@@ -193,6 +195,8 @@ pub struct AppModel {
     selected_commit: Option<CommitSelection>,
     center_view: Option<CenterView>,
     pending_merges: HashMap<TaskId, oneshot::Sender<bool>>,
+    /// Notes handed to the orchestrator in this run of Halyard.
+    handed: HashSet<TaskId>,
     approvals: mpsc::UnboundedSender<MergeRequest>,
     orchestrators: HashMap<Scope, OrchestratorSession>,
     /// The orchestrators' terminals (owned by the main window).
@@ -280,6 +284,7 @@ impl AppModel {
             selected_commit: None,
             center_view: None,
             pending_merges: HashMap::new(),
+            handed: HashSet::new(),
             approvals,
             orchestrators: HashMap::new(),
             terminals: HashMap::new(),
@@ -345,6 +350,15 @@ impl AppModel {
             BusEvent::TaskChanged(t) => {
                 let id = t.id;
                 self.tasks.insert(id, t);
+                cx.emit(ModelEvent::TaskChanged(id));
+            }
+            BusEvent::NoteDeleted(id) => {
+                self.tasks.remove(&id);
+                self.handed.remove(&id);
+                if self.selected_task == Some(id) {
+                    self.selected_task = None;
+                    cx.emit(ModelEvent::SelectionChanged);
+                }
                 cx.emit(ModelEvent::TaskChanged(id));
             }
             BusEvent::Agent(e) => {
@@ -1072,6 +1086,8 @@ impl AppModel {
                     && self
                         .tasks
                         .values()
+                        // Notes are the user's: the orchestrator has nothing to wrap up.
+                        .filter(|t| t.state != TaskState::Note)
                         .any(|t| projects.contains(&t.project_id) && t.updated_at > since)
             })
             .map(|(scope, _)| *scope)
@@ -1093,6 +1109,16 @@ impl AppModel {
             free
         });
         due
+    }
+
+    /// Whether the note was handed to the orchestrator (which may take a while to plan it).
+    pub fn handed_over(&self, note: TaskId) -> bool {
+        self.handed.contains(&note)
+    }
+
+    pub fn set_handed_over(&mut self, note: TaskId, cx: &mut Context<Self>) {
+        self.handed.insert(note);
+        cx.notify();
     }
 
     pub fn cancel_task(&mut self, id: TaskId) -> Result<()> {
@@ -1361,7 +1387,7 @@ impl Lane {
             return Lane::ReadyToMerge;
         }
         match task.state {
-            TaskState::Backlog => Lane::Queued,
+            TaskState::Note | TaskState::Backlog => Lane::Queued,
             TaskState::Running => Lane::Working,
             TaskState::Failed => Lane::NeedsYou,
             TaskState::Review => Lane::InReview,

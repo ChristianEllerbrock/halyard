@@ -147,6 +147,23 @@ impl Difficulty {
     }
 }
 
+/// What a note is about, as the user filed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteKind {
+    Bug,
+    Task,
+}
+
+/// What the user wrote on the board for the orchestrator. It stays with the task the note
+/// became, whose own title and description the orchestrator writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    pub kind: NoteKind,
+    pub title: String,
+    pub text: String,
+}
+
 /// Which built-in adapter parses the CLI's output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -185,6 +202,9 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskState {
+    /// Written down by the user; the orchestrator has not planned it yet. It has no agent and
+    /// never starts by itself.
+    Note,
     /// Created, not started (e.g. waiting on dependencies).
     Backlog,
     /// Agent process is running.
@@ -250,6 +270,9 @@ pub struct Task {
     /// May name a workspace that was deleted since.
     #[serde(default)]
     pub workspace_id: Option<WorkspaceId>,
+    /// The user's note the task came from; `None`: the orchestrator's own task.
+    #[serde(default)]
+    pub note: Option<Note>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

@@ -1,6 +1,7 @@
 //! Pure task state machine. No I/O.
 //!
 //! Legal transitions:
+//!   Note     --Plan-->     Backlog     (the orchestrator made it a task)
 //!   Backlog  --Start-->    Running
 //!   Review   --Start-->    Running     (follow-up message)
 //!   Running  --Complete--> Review
@@ -14,6 +15,7 @@ use chrono::{DateTime, Utc};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TaskAction {
+    Plan,
     Start,
     Complete {
         result: Option<String>,
@@ -38,6 +40,7 @@ pub struct TransitionError {
 impl TaskAction {
     pub fn name(&self) -> &'static str {
         match self {
+            TaskAction::Plan => "plan",
             TaskAction::Start => "start",
             TaskAction::Complete { .. } => "complete",
             TaskAction::Fail { .. } => "fail",
@@ -52,6 +55,7 @@ impl TaskAction {
 pub fn next_state(from: TaskState, action: &TaskAction) -> Result<TaskState, TransitionError> {
     use TaskState::*;
     match (from, action) {
+        (Note, TaskAction::Plan) => Ok(Backlog),
         (Backlog, TaskAction::Start) | (Review, TaskAction::Start) => Ok(Running),
         (Running, TaskAction::Complete { .. }) => Ok(Review),
         (Running, TaskAction::Fail { .. }) => Ok(Failed),
@@ -89,7 +93,7 @@ pub fn apply(
         }
         TaskAction::Fail { error } => task.error = Some(error),
         TaskAction::Start | TaskAction::Retry => task.error = None,
-        TaskAction::Cancel | TaskAction::Merge => {}
+        TaskAction::Plan | TaskAction::Cancel | TaskAction::Merge => {}
     }
     Ok(())
 }

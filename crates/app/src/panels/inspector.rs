@@ -141,6 +141,7 @@ fn relative_time(t: DateTime<Utc>) -> String {
 
 fn state_label(s: TaskState) -> &'static str {
     match s {
+        TaskState::Note => "note, not planned yet",
         TaskState::Backlog => "backlog",
         TaskState::Running => "running",
         TaskState::Review => "review",
@@ -275,6 +276,30 @@ impl InspectorPanel {
                             .child(task.title.clone()),
                     ),
             );
+        if task.state == TaskState::Note {
+            return col
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            Button::new("note-hand-over")
+                                .primary()
+                                .label("Hand to orchestrator")
+                                .on_click(move |_, _, cx| crate::note_dialog::hand_over(id, cx)),
+                        )
+                        .child(Button::new("note-edit").label("Edit note").on_click(
+                            move |_, window, cx| crate::note_dialog::ask_edit(id, window, cx),
+                        )),
+                )
+                .child(field("State", state_label(task.state), muted))
+                .child(field("Kind", orch_runtime::note_kind(&task), muted))
+                .child(field("Created", relative_time(task.created_at), muted))
+                .child(TextView::markdown("inspector-note", task.description))
+                .into_any_element();
+        }
         let mut details = div()
             .flex()
             .flex_col()
@@ -339,6 +364,17 @@ impl InspectorPanel {
                 },
                 muted,
             ));
+        if let Some(n) = &task.note {
+            let text = match n.text.as_str() {
+                "" => n.title.clone(),
+                text => format!("**{}**\n\n{text}", n.title),
+            };
+            details = details.child(field(
+                "Your note",
+                TextView::markdown("inspector-note", text),
+                muted,
+            ));
+        }
         if let Some(e) = &task.error {
             details = details.child(field(
                 "Error",

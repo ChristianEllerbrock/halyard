@@ -17,7 +17,7 @@ use gpui_kit::gpui::{
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, font, px,
 };
-use orch_core::model::{AgentEventKind, Task, TaskId, TaskState};
+use orch_core::model::{AgentEventKind, NoteKind, Task, TaskId, TaskState};
 use orch_core::task_engine::dependency_met;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -209,6 +209,82 @@ impl Focusable for BoardPanel {
 }
 
 impl BoardPanel {
+    /// A note's card: its kind and title, and the button that hands it over.
+    fn note_card(&self, task: &Task, cx: &mut Context<Self>) -> AnyElement {
+        let id = task.id;
+        let theme = cx.theme();
+        let m = self.model.read(cx);
+        let selected = m.selected_task() == Some(id);
+        let handed = m.handed_over(id);
+        let bug = task.note.as_ref().is_some_and(|n| n.kind == NoteKind::Bug);
+        let (icon, color, kind) = if bug {
+            (IconName::Bug, theme.danger, "Bug")
+        } else {
+            (IconName::StickyNote, theme.info, "Task")
+        };
+        let muted = theme.muted_foreground;
+        let hover_border = muted.opacity(0.5);
+        let model = self.model.clone();
+        div()
+            .id(SharedString::from(format!("card-{id}")))
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap_1p5()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_dashed()
+            .border_color(muted.opacity(0.35))
+            .when(selected, |el| el.bg(crate::format::selection_bg(theme)))
+            .when(!selected, |el| el.hover(|s| s.border_color(hover_border)))
+            .cursor_pointer()
+            .on_click(move |_, _, cx| model.update(cx, |m, cx| m.select_task(Some(id), cx)))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .child(Icon::new(icon).small().text_color(color))
+                    .child(crate::format::number_pill(m.task_label(task), theme))
+                    .child(div().text_color(color).child(kind))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(muted)
+                            .child(ago(task.updated_at, Utc::now())),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .child(truncate(&task.title, 80)),
+            )
+            .child(
+                div().flex().flex_row().child(
+                    Button::new(SharedString::from(format!("hand-{id}")))
+                        .xsmall()
+                        .icon(IconName::Send)
+                        .label(if handed {
+                            "Hand over again"
+                        } else {
+                            "Hand to orchestrator"
+                        })
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            crate::note_dialog::hand_over(id, cx);
+                        }),
+                ),
+            )
+            .into_any_element()
+    }
+
     fn card(
         &self,
         task: &Task,
@@ -626,6 +702,10 @@ impl Render for BoardPanel {
                 items.sort_by_key(|(t, _)| std::cmp::Reverse(t.updated_at));
                 items.truncate(DONE_LIMIT);
             }
+            if lane == Lane::Queued {
+                // The user's notes first.
+                items.sort_by_key(|(t, _)| t.state != TaskState::Note);
+            }
             // Only worth it for several tasks; one opens with a click on its card.
             let watch: Vec<TaskId> = match lane {
                 Lane::Working if count > 1 => items.iter().map(|(t, _)| t.id).collect(),
@@ -633,7 +713,10 @@ impl Render for BoardPanel {
             };
             let cards: Vec<_> = items
                 .into_iter()
-                .map(|(t, l)| self.card(t, *l, &info, &dependents, linked.get(&t.id).copied(), cx))
+                .map(|(t, l)| match t.state {
+                    TaskState::Note => self.note_card(t, cx),
+                    _ => self.card(t, *l, &info, &dependents, linked.get(&t.id).copied(), cx),
+                })
                 .collect();
             let dot = lane_color(lane, cx.theme());
             lanes = lanes.child(
@@ -661,6 +744,18 @@ impl Render for BoardPanel {
                             .when(!watch.is_empty(), |d| {
                                 d.child(self.open_all(&watch, false))
                                     .child(self.open_all(&watch, true))
+                            })
+                            .when(lane == Lane::Queued, |d| {
+                                d.child(
+                                    Button::new("add-note")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Plus)
+                                        .tooltip("Add a bug or task")
+                                        .on_click(|_, window, cx| {
+                                            crate::note_dialog::ask_new(window, cx)
+                                        }),
+                                )
                             })
                             .child(div().text_xs().text_color(muted).child(count.to_string())),
                     )
@@ -690,7 +785,7 @@ impl Render for BoardPanel {
                         .p_2()
                         .text_sm()
                         .text_color(muted)
-                        .child("Start the orchestrator and describe a goal."),
+                        .child("Start the orchestrator and describe a goal, or write down a bug or task with + in Queued."),
                 )
             })
             .child(

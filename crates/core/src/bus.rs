@@ -15,6 +15,8 @@ pub enum BusEvent {
     WorkspaceRemoved(WorkspaceId),
     /// A task was created or any of its fields changed. Carries the full new value.
     TaskChanged(Task),
+    /// The user deleted a note.
+    NoteDeleted(TaskId),
     Agent(AgentEvent),
     /// The orchestrator asked to merge a task; the UI must call `approve_merge`/`reject_merge`.
     MergeRequested {

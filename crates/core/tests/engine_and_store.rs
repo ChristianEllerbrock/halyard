@@ -24,6 +24,7 @@ fn task(p: &Project) -> Task {
         number: 0,
         difficulty: None,
         workspace_id: None,
+        note: None,
         title: "t".into(),
         description: "do it".into(),
         agent: "grok".into(),
@@ -364,6 +365,7 @@ fn workspaces_keep_their_projects_in_order() {
     assert_eq!(s.list_workspaces().unwrap(), [w.clone()]);
     let t = Task {
         workspace_id: Some(w.id),
+        note: None,
         ..task(&a)
     };
     s.insert_task(&t).unwrap();

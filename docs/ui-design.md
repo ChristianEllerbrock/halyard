@@ -18,7 +18,7 @@ These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (ag
 
 ## Board
 - Inspired by orchestrator.inc's board. Lanes are **derived** from task state rather than stored separately:
-  - **Queued** = Backlog
+  - **Queued** = Note or Backlog
   - **Working** = Running
   - **Needs you** = Failed
   - **In review** = Review
@@ -36,6 +36,10 @@ These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (ag
   - The status of a Queued card names what it waits for: "Waiting on <title>", "Waiting on <title> +N" for more, or "Ready to start" when every dependency is satisfied.
   - Hovering a card gives the cards it depends on, and the cards that depend on it, an info-colored (blue) border. This relation highlight is not a selection: a selected card keeps its selection background.
 - Clicking a card opens its Thread tab and selects it in the Inspector.
+- **Notes:** "+" on the Queued header opens a dialog (`note_dialog.rs`: Bug or Task, title, text, and in a workspace the repository) and stores a note for the orchestrator: a task in the state `Note`, with its number but no agent, which nothing can start.
+  - Its card is dashed, comes before the queued tasks and shows a Bug or Task label. Clicking it (or its sidebar row) opens the dialog to change or delete it. Escape does not close the dialog, so typed text is not lost.
+  - "Hand to orchestrator" types a request into the running orchestrator, or starts one with it (`Workspace::hand_over`); the button then reads "Hand over again" until the note is planned.
+  - The orchestrator also sees open notes by itself (session start, `list_tasks`, `open_notes` in `wait_for_tasks`) and makes one a task with `create_task`'s `note`. The task keeps the note's number, and the Inspector shows the user's text as "Your note".
 - The button at the right of a card's footer (panel icon, "Open next to the Inspector") opens the thread in a tab of the right dock instead (`AppModel::open_beside`), so the Board stays in sight, and selects the task in the Inspector. One such tab is reused; one with an unsent follow-up is kept and a second opens. The tab goes and comes back with its project, like the center tabs, and never counts as the displayed view (`ThreadPanel::set_in_center`).
 - With two or more tasks, the Working lane's header has two buttons: **Open all as tabs** and **Open all side by side** (`ModelEvent::OpenThreads`, `Workspace::open_threads`). Side by side, up to three threads sit in a row and up to six in two rows (`arrange::splits`); more stay tabs. The first shares its pane with the Board. Both buttons first gather all open threads next to the Board, so tabs undoes a split.
 

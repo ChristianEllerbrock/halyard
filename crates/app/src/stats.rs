@@ -64,7 +64,8 @@ pub fn compute<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> Stats {
         ..Stats::default()
     };
     let mut top = Vec::new();
-    for t in tasks {
+    // Notes are not tasks yet: no agent, no cost.
+    for t in tasks.into_iter().filter(|t| t.state != TaskState::Note) {
         s.total.add(t);
         group(&mut s.by_agent, &t.agent).add(t);
         let model = format!(
@@ -133,6 +134,7 @@ mod tests {
             number: 0,
             difficulty: None,
             workspace_id: None,
+            note: None,
             title: title.into(),
             description: String::new(),
             agent: agent.into(),

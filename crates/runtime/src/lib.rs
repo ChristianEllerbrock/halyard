@@ -9,8 +9,8 @@ use orch_agents::models::{Models, list_models};
 use orch_agents::{AgentAdapter, RunRequest, adapter_for};
 use orch_core::bus::{BusEvent, EventBus};
 use orch_core::model::{
-    AgentEvent, AgentEventKind, AgentMode, AgentSpec, Difficulty, Project, ProjectId, Scope, Task,
-    TaskId, TaskState, Workspace, WorkspaceId,
+    AgentEvent, AgentEventKind, AgentMode, AgentSpec, Difficulty, Note, NoteKind, Project,
+    ProjectId, Scope, Task, TaskId, TaskState, Workspace, WorkspaceId,
 };
 use orch_core::store::{Run, Store};
 use orch_core::task_engine::{self, TaskAction};
@@ -45,6 +45,8 @@ pub struct NewTask {
     pub difficulty: Option<Difficulty>,
     /// The workspace whose orchestrator creates the task (`None`: the project's own).
     pub workspace: Option<WorkspaceId>,
+    /// The user's note that becomes this task; it keeps its number.
+    pub note: Option<TaskId>,
 }
 
 struct Running {
@@ -495,14 +497,20 @@ impl Runtime {
         tasks.sort_by_key(|t| t.number);
         let mut lines: Vec<String> = tasks
             .iter()
-            .filter(|t| !matches!(t.state, TaskState::Done | TaskState::Cancelled))
+            // Notes are told apart (see `session_context`).
+            .filter(|t| {
+                !matches!(
+                    t.state,
+                    TaskState::Done | TaskState::Cancelled | TaskState::Note
+                )
+            })
             .map(|t| {
                 let state = match t.state {
                     TaskState::Backlog => "not started",
                     TaskState::Running => "running",
                     TaskState::Review => "in review, not merged",
                     TaskState::Failed => "failed",
-                    TaskState::Done | TaskState::Cancelled => "",
+                    TaskState::Done | TaskState::Cancelled | TaskState::Note => "",
                 };
                 let branch = t
                     .branch
@@ -533,6 +541,27 @@ impl Runtime {
                 "Handoff from the last session (saved {}):\n{}",
                 h.saved_at.with_timezone(&Local).format("%-d %b %Y, %H:%M"),
                 h.note
+            ));
+        }
+        let notes = self.open_notes(scope);
+        if !notes.is_empty() {
+            let lines: Vec<String> = notes
+                .iter()
+                .map(|t| {
+                    let repo = match scope {
+                        Scope::Workspace(_) => self
+                            .project(t.project_id)
+                            .map(|p| format!("{} ", p.name))
+                            .unwrap_or_default(),
+                        Scope::Project(_) => String::new(),
+                    };
+                    let kind = note_kind(t);
+                    format!("- {repo}#{} ({kind}): {}", t.number, t.title)
+                })
+                .collect();
+            parts.push(format!(
+                "The user's notes not planned yet (list_tasks has their text):\n{}",
+                lines.join("\n")
             ));
         }
         let open = self.open_work(scope);
@@ -581,7 +610,7 @@ impl Runtime {
             .ok_or_else(|| anyhow!("unknown agent '{name}'"))
     }
 
-    fn project(&self, id: ProjectId) -> Result<Project> {
+    pub fn project(&self, id: ProjectId) -> Result<Project> {
         self.store
             .get_project(id)?
             .ok_or_else(|| anyhow!("unknown project {id}"))
@@ -677,9 +706,26 @@ impl Runtime {
             model,
             difficulty: new.difficulty,
             workspace_id: new.workspace,
+            note: None,
             created_at: now,
             updated_at: now,
         };
+        if let Some(id) = new.note {
+            let _g = self.state_lock.lock().expect("state lock");
+            // Read under the lock: the user may have edited or deleted the note.
+            let note = self.open_note(id)?;
+            if note.project_id != project_id {
+                bail!("the note belongs to another repository");
+            }
+            task.id = note.id;
+            task.number = note.number;
+            task.note = note.note;
+            task.created_at = note.created_at;
+            task.state = task_engine::next_state(note.state, &TaskAction::Plan)?;
+            self.store.update_task(&task)?;
+            self.bus.publish(BusEvent::TaskChanged(task.clone()));
+            return Ok(task);
+        }
         task.number = self.store.insert_task(&task)?;
         self.bus.publish(BusEvent::TaskChanged(task.clone()));
         Ok(task)
@@ -689,6 +735,88 @@ impl Runtime {
         self.workspaces()
             .iter()
             .any(|w| w.projects.contains(&a) && w.projects.contains(&b))
+    }
+
+    fn open_note(&self, id: TaskId) -> Result<Task> {
+        let task = self
+            .store
+            .get_task(id)?
+            .ok_or_else(|| anyhow!("the note was deleted"))?;
+        if task.state != TaskState::Note {
+            bail!("the note already became task #{}", task.number);
+        }
+        Ok(task)
+    }
+
+    /// Write down a bug or task for the orchestrator to plan. It waits as a note: nothing
+    /// starts it before the orchestrator made it a task (`NewTask::note`).
+    pub fn add_note(&self, project: ProjectId, note: Note) -> Result<Task> {
+        let project = self.project(project)?;
+        let note = checked_note(note)?;
+        let now = Utc::now();
+        let mut task = Task {
+            id: TaskId::new(),
+            project_id: project.id,
+            number: 0,
+            title: note.title.clone(),
+            description: note.text.clone(),
+            agent: String::new(),
+            mode: AgentMode::Headless,
+            state: TaskState::Note,
+            branch: None,
+            worktree: None,
+            session_id: None,
+            depends_on: Vec::new(),
+            result: None,
+            error: None,
+            cost_usd: None,
+            tokens: None,
+            merged_commit: None,
+            model: None,
+            difficulty: None,
+            workspace_id: None,
+            note: Some(note),
+            created_at: now,
+            updated_at: now,
+        };
+        task.number = self.store.insert_task(&task)?;
+        self.bus.publish(BusEvent::TaskChanged(task.clone()));
+        Ok(task)
+    }
+
+    /// Refused once the note became a task.
+    pub fn edit_note(&self, id: TaskId, note: Note) -> Result<Task> {
+        let note = checked_note(note)?;
+        let _g = self.state_lock.lock().expect("state lock");
+        let mut task = self.open_note(id)?;
+        task.title = note.title.clone();
+        task.description = note.text.clone();
+        task.note = Some(note);
+        task.updated_at = Utc::now();
+        self.store.update_task(&task)?;
+        self.bus.publish(BusEvent::TaskChanged(task.clone()));
+        Ok(task)
+    }
+
+    /// Refused once the note became a task.
+    pub fn delete_note(&self, id: TaskId) -> Result<()> {
+        let _g = self.state_lock.lock().expect("state lock");
+        self.open_note(id)?;
+        self.store.delete_note(id)?;
+        self.bus.publish(BusEvent::NoteDeleted(id));
+        Ok(())
+    }
+
+    /// The notes of the scope the orchestrator has not planned yet, oldest first.
+    pub fn open_notes(&self, scope: impl Into<Scope>) -> Vec<Task> {
+        let mut notes: Vec<Task> = self
+            .projects_in(scope.into())
+            .iter()
+            .flat_map(|p| self.store.list_tasks(p.id).unwrap_or_default())
+            .filter(|t| t.state == TaskState::Note)
+            .collect();
+        notes.sort_by_key(|t| t.created_at);
+        notes
     }
 
     /// Start every Backlog task of the project whose dependencies are all met (see
@@ -1402,6 +1530,27 @@ impl Runtime {
         self.bus.publish(BusEvent::Agent(event));
         Ok(())
     }
+}
+
+/// "bug" or "task".
+pub fn note_kind(task: &Task) -> &'static str {
+    match task.note.as_ref().map(|n| n.kind) {
+        Some(NoteKind::Bug) => "bug",
+        _ => "task",
+    }
+}
+
+fn checked_note(note: Note) -> Result<Note> {
+    // One line: it is a title, and it is typed into the orchestrator's terminal.
+    let title = note.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() {
+        bail!("Give it a title.");
+    }
+    Ok(Note {
+        title,
+        text: note.text.trim().to_string(),
+        ..note
+    })
 }
 
 enum RunOutcome {

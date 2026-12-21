@@ -77,6 +77,7 @@ mod tests {
             model: None,
             difficulty: None,
             workspace_id: None,
+            note: None,
             created_at: now,
             updated_at: now,
         }
