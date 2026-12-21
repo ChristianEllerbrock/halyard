@@ -665,8 +665,8 @@ impl AppModel {
         self.selected_task
     }
 
-    /// The credential set the task asked for and that is not entered yet.
-    pub fn credential_request(&self, task: TaskId) -> Option<String> {
+    /// The credential set the task asked for and that is not entered yet, and where it belongs.
+    pub fn credential_request(&self, task: TaskId) -> Option<(Scope, String)> {
         self.rt.credential_request(task)
     }
 

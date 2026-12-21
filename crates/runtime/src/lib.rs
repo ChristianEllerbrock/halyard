@@ -74,10 +74,10 @@ pub struct Runtime {
 pub const INTERRUPTED: &str = "Interrupted: Halyard closed while the agent was working. Retry \
     starts the task again; what the agent changed so far is still in its worktree.";
 
-/// Said when a task's files contain a value of the project's credentials.
+/// Said when a task's files contain a value of a credential set.
 fn leak_warning(files: &[String]) -> String {
     format!(
-        "a value of the project's credentials is in: {}. It must not go into the repository, so \
+        "a value of your credentials for test environments is in: {}. It must not go into the repository, so \
          Halyard did not commit or merge this. Have the agent remove the value (from its commits, \
          too, by rewriting them) and read it from the environment instead",
         list_some(files, 8)
@@ -399,6 +399,8 @@ impl Runtime {
         };
         self.store.upsert_workspace(&w)?;
         self.bus.publish(BusEvent::WorkspaceChanged(w.clone()));
+        // Its credentials are for the projects it has now.
+        self.credentials_changed();
         Ok(w)
     }
 
@@ -408,6 +410,7 @@ impl Runtime {
         for name in [HANDOFF, HANDOFF_AT, WRAP_UP] {
             let _ = self.set_setting(&Scope::Workspace(id).key(name), None);
         }
+        self.remove_credentials_of(id.into());
         self.bus.publish(BusEvent::WorkspaceRemoved(id));
         Ok(())
     }
@@ -918,12 +921,9 @@ impl Runtime {
         if task.state != TaskState::Review {
             bail!("task is {:?}; follow-ups need a task in review", task.state);
         }
-        if self
-            .masker(task.project_id)
-            .is_some_and(|m| m.finds(text.as_bytes()))
-        {
+        if self.masker(&task).is_some_and(|m| m.finds(text.as_bytes())) {
             bail!(
-                "the message contains a value of the project's credentials, which the AI would \
+                "the message contains a value of your credentials, which the AI would \
                  save. Name the credential set instead"
             );
         }
@@ -1227,7 +1227,7 @@ impl Runtime {
                 return Ok(());
             }
             RunOutcome::Succeeded { text, cost, tokens } => {
-                let text = text.map(|t| self.masked(task.project_id, t));
+                let text = text.map(|t| self.masked(&task, t));
                 let leaks = self.files_with_credentials(&task);
                 let text = if leaks.is_empty() {
                     text
@@ -1258,7 +1258,7 @@ impl Runtime {
                 )?;
             }
             RunOutcome::Failed(error) => {
-                let error = self.masked(task.project_id, error);
+                let error = self.masked(&task, error);
                 self.emit(
                     id,
                     AgentEventKind::Error {
@@ -1567,7 +1567,7 @@ impl Runtime {
         ] {
             let _ = self.set_setting(&key, None);
         }
-        self.forget_project_credentials(project);
+        self.remove_credentials_of(project.into());
         self.bus.publish(BusEvent::ProjectRemoved(project));
         // Its workspaces go on with their other projects; one left empty goes too.
         for mut w in workspaces {
@@ -1620,9 +1620,9 @@ impl Runtime {
         Ok(())
     }
 
-    /// `text` without the values of the project's credentials.
-    fn masked(&self, project: ProjectId, text: String) -> String {
-        match self.masker(project) {
+    /// `text` without the values of the task's credentials.
+    fn masked(&self, task: &Task, text: String) -> String {
+        match self.masker(task) {
             Some(m) => m.mask(&text),
             None => text,
         }
@@ -1631,7 +1631,7 @@ impl Runtime {
     fn emit(&self, task_id: TaskId, kind: AgentEventKind) -> Result<()> {
         // Agents should never have a value; if one shows up anyway, it is not saved here.
         let task = self.credentials.any().then(|| self.task(task_id).ok());
-        let masker = task.flatten().and_then(|t| self.masker(t.project_id));
+        let masker = task.flatten().and_then(|t| self.masker(&t));
         let kind = match masker {
             Some(m) => m.mask_json(kind),
             None => kind,

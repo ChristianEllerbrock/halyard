@@ -277,8 +277,7 @@ impl InspectorPanel {
                             .child(task.title.clone()),
                     ),
             );
-        if let Some(set) = self.model.read(cx).credential_request(id) {
-            let project = task.project_id;
+        if let Some((scope, set)) = self.model.read(cx).credential_request(id) {
             col = col.child(
                 div()
                     .flex()
@@ -300,7 +299,7 @@ impl InspectorPanel {
                             .label("Enter\u{2026}")
                             .on_click(move |_, window, cx| {
                                 let set = Some(set.clone());
-                                crate::credentials_dialog::ask(project, set, window, cx)
+                                crate::credentials_dialog::ask(scope, set, window, cx)
                             }),
                     ),
             );

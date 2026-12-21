@@ -678,6 +678,39 @@ async fn a_workspace_orchestrator_works_on_all_its_repositories() {
     let agents = json(&call(&c, "list_agents", serde_json::json!({})).await);
     assert_eq!(agents[0]["allowed_in"], serde_json::json!(["demo", "web"]));
 
+    // Credential sets: names and who can use them, never a value.
+    let field = |value: &str| orch_runtime::credentials::FieldInput {
+        name: "PASS".into(),
+        hidden: true,
+        value: Some(value.to_string().into()),
+    };
+    for (scope, set) in [
+        (Scope::from(w.id), "staging"),
+        (w.id.into(), "common"),
+        (web.id.into(), "staging"),
+        (other.id.into(), "elsewhere"),
+    ] {
+        rt.save_credential_set(scope, None, set, vec![field("very-secret")])
+            .unwrap();
+    }
+    let r = call(&c, "list_credentials", serde_json::json!({})).await;
+    assert!(!text(&r).contains("very-secret"));
+    let mut sets: Vec<String> = json(&r)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| format!("{} {}", s["name"], s["repos"]))
+        .collect();
+    sets.sort();
+    assert_eq!(
+        sets,
+        [
+            r#""common" ["demo","web"]"#,
+            r#""staging" ["demo"]"#,
+            r#""staging" ["web"]"#
+        ]
+    );
+
     // The repository must be named, and be one of the workspace's.
     let r = call(&c, "create_task", task(None, vec![])).await;
     assert_eq!(r.is_error, Some(true));

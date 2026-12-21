@@ -316,7 +316,7 @@ impl BoardPanel {
             Lane::NeedsYou | Lane::InReview if wants.is_some() => {
                 format!(
                     "Needs credentials: {}",
-                    wants.as_deref().unwrap_or_default()
+                    wants.as_ref().map_or("", |(_, set)| set)
                 )
             }
             Lane::Working => live
@@ -594,8 +594,7 @@ impl BoardPanel {
                         beside.update(cx, |m, cx| m.open_beside(id, cx));
                     }),
             );
-        if let Some(set) = wants {
-            let project = task.project_id;
+        if let Some((scope, set)) = wants {
             footer = footer.child(
                 Button::new(SharedString::from(format!("credentials-{id}")))
                     .xsmall()
@@ -603,7 +602,7 @@ impl BoardPanel {
                     .label("Enter\u{2026}")
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
-                        crate::credentials_dialog::ask(project, Some(set.clone()), window, cx);
+                        crate::credentials_dialog::ask(scope, Some(set.clone()), window, cx);
                     }),
             );
         }

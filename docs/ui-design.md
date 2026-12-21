@@ -81,7 +81,7 @@ Modeled on Zed's agent panel (`panels/thread.rs`, tool recognition in `panels/to
 
 Rule: no AI sees a value, and Halyard never saves one. Whatever an AI reads ends up in our database, in its CLI's session files and at its provider (`orch_runtime::credentials`).
 
-- **Sets** belong to a project (Project settings, CREDENTIALS): a name and environment variables. The names are saved in the settings table (`project.<id>.credentials`), the values stay in memory until Halyard quits, or until "Forget".
+- **Sets** belong to a workspace or a project (section CREDENTIALS in the settings of either, `panels/credentials.rs`): a name and environment variables. A task can use its project's sets and those of its workspace; of two with the same name, the project's own counts. The names are saved in the settings table (`Scope::key("credentials")`), the values stay in memory until Halyard quits, or until "Forget".
 - **Use:** a worker runs `"$HALYARD" with <set> -- <command>`. That process asks Halyard over loopback with a token that is valid while the task runs, starts the command with the variables and replaces hidden values in its output with `•••`, also URL-encoded, JSON-escaped, in Base64 and as `user:password` in Base64. Values under 4 characters can't be masked.
 - **Missing values:** the command waits 90 seconds at a time (exit code 75, the worker runs it again). The task moves to "Needs you" with "Enter…" on its card and in the Inspector.
 - **Safety nets:** events and results are masked before they are stored; a follow-up message with a value is refused; files or commits with a value are neither committed by Halyard nor merged.

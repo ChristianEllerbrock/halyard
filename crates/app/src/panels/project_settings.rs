@@ -1,9 +1,9 @@
 //! Center tab: one project's settings: which AIs take its tasks, credentials, the
 //! wrap-up, auto-merge.
 
+use crate::panels::credentials::CredentialsSection;
 use crate::panels::wrap_up::WrapUpSection;
 use crate::state::{AppModel, CenterView, OpenTarget};
-use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Disableable as _;
@@ -25,6 +25,7 @@ pub struct ProjectSettingsPanel {
     model: Entity<AppModel>,
     focus_handle: FocusHandle,
     error: Option<String>,
+    credentials: Entity<CredentialsSection>,
     wrap_up: Entity<WrapUpSection>,
 }
 
@@ -42,6 +43,7 @@ impl ProjectSettingsPanel {
             model,
             focus_handle: cx.focus_handle(),
             error: None,
+            credentials: cx.new(|cx| CredentialsSection::new(project.into(), cx)),
             wrap_up,
         }
     }
@@ -178,107 +180,6 @@ impl Render for ProjectSettingsPanel {
                 }
                 menu
             });
-        let sets = m.runtime().credential_sets(project);
-        let mut credentials = div().flex().flex_col().gap_2();
-        for (ix, set) in sets.into_iter().enumerate() {
-            let entered = set.entered();
-            let some = set.fields.iter().any(|f| f.entered);
-            let names: Vec<_> = set.fields.iter().map(|f| f.name.as_str()).collect();
-            let (edit, forget, delete) = (set.name.clone(), set.name.clone(), set.name.clone());
-            credentials = credentials.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_sm().child(set.name.clone()))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .font_family(theme.mono_font_family.clone())
-                                    .child(names.join(", ")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(if entered {
-                                theme.success
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .child(if entered { "Entered" } else { "Not entered" }),
-                    )
-                    .child(
-                        Button::new(("credentials-edit", ix))
-                            .small()
-                            .outline()
-                            .label(if entered {
-                                "Change\u{2026}"
-                            } else {
-                                "Enter\u{2026}"
-                            })
-                            .on_click(move |_, window, cx| {
-                                let set = Some(edit.clone());
-                                crate::credentials_dialog::ask(project, set, window, cx)
-                            }),
-                    )
-                    .when(some, |d| {
-                        d.child(
-                            Button::new(("credentials-forget", ix))
-                                .small()
-                                .ghost()
-                                .label("Forget")
-                                .tooltip("Drop the values now, keep the names")
-                                .on_click(move |_, _, cx| {
-                                    let model = AppModel::global(cx);
-                                    let rt = model.read(cx).runtime().clone();
-                                    rt.forget_credentials(project, &forget);
-                                }),
-                        )
-                    })
-                    .child(
-                        Button::new(("credentials-delete", ix))
-                            .small()
-                            .ghost()
-                            .icon(IconName::Trash)
-                            .tooltip("Remove this set")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let rt = this.model.read(cx).runtime().clone();
-                                let res = rt.delete_credential_set(project, &delete);
-                                this.error = res.err().map(|e| e.to_string());
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
-        let credentials = credentials
-            .child(
-                div().flex().flex_row().child(
-                    Button::new("credentials-add")
-                        .small()
-                        .outline()
-                        .icon(IconName::Plus)
-                        .label("Add credentials\u{2026}")
-                        .on_click(move |_, window, cx| {
-                            crate::credentials_dialog::ask(project, None, window, cx)
-                        }),
-                ),
-            )
-            .child(div().text_sm().text_color(theme.muted_foreground).child(
-                "For logging in to test environments. The AIs only see the names. A worker runs \
-                 the command that needs them through Halyard, which passes the values to that \
-                 command and hides them in its output. Values stay in memory until you quit. \
-                 This prevents accidents, not misuse: use test accounts with few rights, and \
-                 never type a password into the chat.",
-            ));
         let section = |title: &'static str| {
             div()
                 .pt_2()
@@ -344,8 +245,7 @@ impl Render for ProjectSettingsPanel {
                              and easy tasks are set in Settings \u{2192} AIs.",
                         )),
                 )
-                .child(section("CREDENTIALS"))
-                .child(credentials)
+                .child(self.credentials.clone())
                 .child(self.wrap_up.clone())
                 .child(section("MERGING"))
                 .child(

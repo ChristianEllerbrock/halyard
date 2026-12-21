@@ -145,7 +145,10 @@ echo "outside=$APP_PASS"
         assert!(std::time::Instant::now() < until, "no request");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(rt.credential_request(id).as_deref(), Some("staging"));
+    assert_eq!(
+        rt.credential_request(id),
+        Some((p.into(), "staging".into()))
+    );
     rt.save_credential_set(p, Some("staging"), "staging", staging(Some(PASSWORD)))
         .unwrap();
     assert_eq!(rt.credential_request(id), None);
@@ -215,6 +218,91 @@ echo "it is $(cat login.txt)""#;
     git(&wt, &["reset", "-q", "--hard", "main"]);
     fs::write(wt.join("fine.txt"), "x").unwrap();
     rt.merge_task(id).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workspace_shares_its_sets_with_its_repositories() {
+    let body = r#"
+"$H" with staging -- sh -c 'echo "user=$APP_USER pass=$APP_PASS"'
+"$H" with common -- sh -c 'echo "common=$APP_PASS"'; echo "exit=$?""#;
+    let (dir, rt, p) = setup("shared", body).await;
+    let other = dir.0.join("other");
+    fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "main"]);
+    let other = rt
+        .add_project(Project {
+            id: ProjectId::new(),
+            name: "other".into(),
+            root: other,
+            orchestrator_agent: "ai".into(),
+            created_at: chrono::Utc::now(),
+        })
+        .unwrap()
+        .id;
+    let workspace = |projects| Workspace {
+        id: WorkspaceId::new(),
+        name: "both".into(),
+        projects,
+        orchestrator_agent: "ai".into(),
+        created_at: chrono::Utc::now(),
+    };
+    let mut w = rt.save_workspace(workspace(vec![other, p])).unwrap();
+    // One the project is not in: nobody gets its sets here.
+    let far = rt.save_workspace(workspace(vec![other])).unwrap();
+    rt.save_credential_set(far.id, None, "far", staging(Some("faraway")))
+        .unwrap();
+    rt.save_credential_set(w.id, None, "staging", staging(Some("not-this-one")))
+        .unwrap();
+    rt.save_credential_set(w.id, None, "common", staging(None))
+        .unwrap();
+    let mut own = staging(Some(PASSWORD));
+    own[0].value = Some("ben".to_string().into());
+    rt.save_credential_set(p, None, "staging", own).unwrap();
+    let names = |p| -> Vec<(Scope, String)> {
+        let sets = rt.usable_credential_sets(p, None);
+        sets.into_iter().map(|(s, set)| (s, set.name)).collect()
+    };
+    let shared = |name: &str| (Scope::from(w.id), name.to_string());
+    assert_eq!(names(p), [shared("common"), (p.into(), "staging".into())]);
+    assert_eq!(rt.usable_credential_sets(other, Some(w.id)).len(), 2);
+    assert_eq!(names(other).len(), 3);
+
+    // The project's own set counts; the workspace's is asked for on the board.
+    let id = start(&rt, p);
+    let until = std::time::Instant::now() + WAIT;
+    while rt.credential_request(id).is_none() {
+        assert!(std::time::Instant::now() < until, "no request");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(rt.credential_request(id), Some(shared("common")));
+    rt.save_credential_set(w.id, Some("common"), "common", staging(Some("shared-pw")))
+        .unwrap();
+    let t = rt.wait_for(&[id], WAIT).await.unwrap().remove(0);
+    let out = t.result.unwrap();
+    assert!(out.contains(&format!("user=ben pass={MASK}")), "{out}");
+    assert!(out.contains(&format!("common={MASK}|exit=0")), "{out}");
+    // A value of the workspace is caught like one of the project.
+    let err = rt.send_message(id, "use shared-pw".into()).unwrap_err();
+    assert!(err.to_string().contains("credentials"), "{err}");
+
+    // A worker that waits is told when its repository leaves the workspace.
+    rt.forget_credentials(w.id, "common");
+    let id = start(&rt, p);
+    let until = std::time::Instant::now() + WAIT;
+    while rt.credential_request(id).is_none() {
+        assert!(std::time::Instant::now() < until, "no request");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    w.projects = vec![other];
+    let id_w = w.id;
+    rt.save_workspace(w).unwrap();
+    let t = rt.wait_for(&[id], WAIT).await.unwrap().remove(0);
+    assert!(t.result.unwrap().contains("there is no credential set"));
+    assert_eq!(rt.credential_request(id), None);
+    // Deleting the workspace deletes its sets.
+    rt.remove_workspace(id_w).unwrap();
+    assert!(rt.credential_sets(id_w).is_empty());
+    assert_not_saved(&dir);
 }
 
 #[test]

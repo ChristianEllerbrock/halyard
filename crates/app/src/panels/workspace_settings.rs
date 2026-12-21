@@ -1,5 +1,7 @@
-//! Center tab: a workspace's settings: its name, its repositories and the wrap-up.
+//! Center tab: a workspace's settings: its name, its repositories, credentials and the
+//! wrap-up.
 
+use crate::panels::credentials::CredentialsSection;
 use crate::panels::wrap_up::WrapUpSection;
 use crate::state::{AppModel, CenterView, OpenTarget};
 use gpui_kit::base::dock::PanelEvent;
@@ -25,6 +27,7 @@ pub struct WorkspaceSettingsPanel {
     error: Option<String>,
     /// Saved when the field loses focus or on Return.
     name: Entity<InputState>,
+    credentials: Entity<CredentialsSection>,
     wrap_up: Entity<WrapUpSection>,
 }
 
@@ -55,6 +58,7 @@ impl WorkspaceSettingsPanel {
             focus_handle: cx.focus_handle(),
             error: None,
             name,
+            credentials: cx.new(|cx| CredentialsSection::new(workspace.into(), cx)),
             wrap_up,
         }
     }
@@ -220,6 +224,7 @@ impl Render for WorkspaceSettingsPanel {
                      A running orchestrator is told about a repository you add when it next \
                      starts.",
                 ))
+                .child(self.credentials.clone())
                 .child(self.wrap_up.clone())
                 .child(section("DELETE"))
                 .child(

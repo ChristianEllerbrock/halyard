@@ -13,7 +13,7 @@ use gpui_kit::gpui::{
     App, AppContext as _, Entity, Focusable as _, InteractiveElement as _, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
-use orch_core::model::ProjectId;
+use orch_core::model::Scope;
 use orch_runtime::credentials::{CredentialField, FieldInput, MASK, MIN_MASKED};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -57,17 +57,23 @@ struct Draft {
     error: Option<String>,
 }
 
-/// Create a credential set for `project`, or change and enter the one named `set`.
-pub fn ask(project: ProjectId, set: Option<String>, window: &mut Window, cx: &mut App) {
+/// Create a credential set for `scope`, or change and enter the one named `set`.
+pub fn ask(scope: Scope, set: Option<String>, window: &mut Window, cx: &mut App) {
     let model = AppModel::global(cx);
     let old = set.as_ref().and_then(|name| {
-        let sets = model.read(cx).runtime().credential_sets(project);
+        let sets = model.read(cx).runtime().credential_sets(scope);
         sets.into_iter().find(|s| s.name == *name)
     });
     if set.is_some() && old.is_none() {
         return;
     }
-    let repo = model.read(cx).project(project).map(|p| p.name.clone());
+    let who = {
+        let name = model.read(cx).scope_name(scope).unwrap_or_default();
+        match scope {
+            Scope::Project(_) => format!("Workers of {name}"),
+            Scope::Workspace(_) => format!("Workers of all repositories in {name}"),
+        }
+    };
     let rows: Vec<Row> = match &old {
         Some(s) => s
             .fields
@@ -154,9 +160,8 @@ pub fn ask(project: ProjectId, set: Option<String>, window: &mut Window, cx: &mu
             .gap_3()
             .text_sm()
             .child(note(format!(
-                "Workers of {} can run commands with these environment variables. The values \
-                 stay in memory until you quit Halyard and are never saved; the names are.",
-                repo.as_deref().unwrap_or("this project")
+                "{who} can run commands with these environment variables. The values stay in \
+                 memory until you quit Halyard and are never saved; the names are."
             )))
             .child(Input::new(&name))
             .child(
@@ -226,7 +231,7 @@ pub fn ask(project: ProjectId, set: Option<String>, window: &mut Window, cx: &mu
                         .read(cx)
                         .runtime()
                         .save_credential_set(
-                            project,
+                            scope,
                             set.as_deref(),
                             name.read(cx).value().trim(),
                             fields,

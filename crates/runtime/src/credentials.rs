@@ -10,7 +10,7 @@ use crate::Runtime;
 use anyhow::{Context as _, Result, anyhow, bail};
 use base64::Engine as _;
 use orch_core::bus::BusEvent;
-use orch_core::model::{ProjectId, Task, TaskId, TaskState};
+use orch_core::model::{ProjectId, Scope, Task, TaskId, TaskState, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
@@ -78,7 +78,7 @@ struct SavedField {
     hidden: bool,
 }
 
-type FieldKey = (ProjectId, String, String);
+type FieldKey = (Scope, String, String);
 
 /// The values and who waits for them. Never saved, never printed.
 #[derive(Default)]
@@ -86,8 +86,8 @@ pub(crate) struct Credentials {
     values: Mutex<HashMap<FieldKey, Zeroizing<String>>>,
     /// The tasks running now, by the token their agents got.
     tokens: Mutex<HashMap<String, TaskId>>,
-    /// The set a task asked for and did not get yet.
-    requests: Mutex<HashMap<TaskId, String>>,
+    /// The set a task asked for and did not get yet, and where it belongs.
+    requests: Mutex<HashMap<TaskId, (Scope, String)>>,
     changed: tokio::sync::Notify,
     addr: OnceLock<SocketAddr>,
 }
@@ -126,9 +126,8 @@ impl Drop for ReplyField {
     }
 }
 
-fn sets_key(project: ProjectId) -> String {
-    format!("project.{project}.credentials")
-}
+/// Settings key of a project's or workspace's sets, see `Scope::key`.
+const SETS: &str = "credentials";
 
 /// A set name goes on a command line, so it needs no quoting.
 fn check_set_name(name: &str) -> Result<()> {
@@ -217,9 +216,10 @@ impl Runtime {
             let changed = self.credentials.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let sets = self.credential_sets(task.project_id);
-            let Some(set) = sets.iter().find(|s| s.name == req.set) else {
-                let names: Vec<_> = sets.iter().map(|s| s.name.as_str()).collect();
+            let sets = self.usable_credential_sets(task.project_id, task.workspace_id);
+            let Some((scope, set)) = sets.iter().find(|(_, s)| s.name == req.set) else {
+                self.drop_request(task.id, &req.set);
+                let names: Vec<_> = sets.iter().map(|(_, s)| s.name.as_str()).collect();
                 return Reply::Refused(format!(
                     "there is no credential set \"{}\" (there is: {})",
                     req.set,
@@ -231,9 +231,10 @@ impl Runtime {
                 ));
             };
             if set.entered() {
-                return Reply::Fields(self.reply_fields(task.project_id, set));
+                self.drop_request(task.id, &req.set);
+                return Reply::Fields(self.reply_fields(*scope, set));
             }
-            self.set_request(task.id, Some(&req.set));
+            self.set_request(task.id, Some((*scope, req.set.clone())));
             if tokio::time::timeout_at(deadline, changed).await.is_err() {
                 return Reply::Waiting;
             }
@@ -246,12 +247,12 @@ impl Runtime {
         }
     }
 
-    fn reply_fields(&self, project: ProjectId, set: &CredentialSet) -> Vec<ReplyField> {
+    fn reply_fields(&self, scope: Scope, set: &CredentialSet) -> Vec<ReplyField> {
         let values = self.credentials.values.lock().expect("values lock");
         set.fields
             .iter()
             .filter_map(|f| {
-                let value = values.get(&(project, set.name.clone(), f.name.clone()))?;
+                let value = values.get(&(scope, set.name.clone(), f.name.clone()))?;
                 Some(ReplyField {
                     name: f.name.clone(),
                     value: value.as_str().to_owned(),
@@ -290,19 +291,19 @@ impl Runtime {
     /// Tells a worker which credential sets there are and how to use them.
     pub(crate) fn credentials_note(&self, task: &Task) -> Option<String> {
         self.credentials.addr.get()?;
-        let sets = self.credential_sets(task.project_id);
+        let sets = self.usable_credential_sets(task.project_id, task.workspace_id);
         if sets.is_empty() {
             return None;
         }
         let list: Vec<String> = sets
             .iter()
-            .map(|s| {
+            .map(|(_, s)| {
                 let fields: Vec<_> = s.fields.iter().map(|f| f.name.as_str()).collect();
                 format!("- {}: {}", s.name, fields.join(", "))
             })
             .collect();
         Some(format!(
-            "Credentials: this project has credential sets to log in to test environments. You \
+            "Credentials: you can use credential sets to log in to test environments. You \
              get their names, never their values:\n\n{}\n\nWhen your task needs one, run the \
              command that logs in through Halyard: \"${BIN_ENV}\" with <set> -- <command>. Only \
              that command gets the fields, as environment variables; to use one in a shell, \
@@ -318,15 +319,50 @@ impl Runtime {
         ))
     }
 
-    fn saved_sets(&self, project: ProjectId) -> Vec<SavedSet> {
-        self.setting(&sets_key(project))
+    fn saved_sets(&self, scope: Scope) -> Vec<SavedSet> {
+        self.setting(&scope.key(SETS))
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
     }
 
-    /// The project's credential sets, by name.
-    pub fn credential_sets(&self, project: ProjectId) -> Vec<CredentialSet> {
-        let saved = self.saved_sets(project);
+    /// The sets a task of `project` can use, by name, and where each belongs: the project's
+    /// own and those of its workspace. Of two with the same name, the project's own counts.
+    /// `workspace` is the one the task was made in; without it (or if the project left it),
+    /// every workspace with the project counts.
+    pub fn usable_credential_sets(
+        &self,
+        project: ProjectId,
+        workspace: Option<WorkspaceId>,
+    ) -> Vec<(Scope, CredentialSet)> {
+        let mut workspaces = self.workspaces_with(project);
+        if let Some(id) = workspace.filter(|id| workspaces.contains(id)) {
+            workspaces = vec![id];
+        }
+        let mut out: Vec<(Scope, CredentialSet)> = Vec::new();
+        for scope in std::iter::once(project.into()).chain(workspaces.into_iter().map(Scope::from))
+        {
+            for set in self.credential_sets(scope) {
+                if !out.iter().any(|(_, s)| s.name == set.name) {
+                    out.push((scope, set));
+                }
+            }
+        }
+        out.sort_by(|(_, a), (_, b)| a.name.cmp(&b.name));
+        out
+    }
+
+    fn workspaces_with(&self, project: ProjectId) -> Vec<WorkspaceId> {
+        self.workspaces()
+            .into_iter()
+            .filter(|w| w.projects.contains(&project))
+            .map(|w| w.id)
+            .collect()
+    }
+
+    /// The credential sets of a project or workspace itself, by name.
+    pub fn credential_sets(&self, scope: impl Into<Scope>) -> Vec<CredentialSet> {
+        let scope = scope.into();
+        let saved = self.saved_sets(scope);
         let values = self.credentials.values.lock().expect("values lock");
         saved
             .into_iter()
@@ -335,7 +371,7 @@ impl Runtime {
                     .fields
                     .into_iter()
                     .map(|f| CredentialField {
-                        entered: values.contains_key(&(project, s.name.clone(), f.name.clone())),
+                        entered: values.contains_key(&(scope, s.name.clone(), f.name.clone())),
                         name: f.name,
                         hidden: f.hidden,
                     })
@@ -349,11 +385,12 @@ impl Runtime {
     /// memory until Halyard quits.
     pub fn save_credential_set(
         &self,
-        project: ProjectId,
+        scope: impl Into<Scope>,
         old: Option<&str>,
         name: &str,
         fields: Vec<FieldInput>,
     ) -> Result<()> {
+        let scope = scope.into();
         check_set_name(name)?;
         if fields.is_empty() {
             bail!("Add at least one variable.");
@@ -365,7 +402,7 @@ impl Runtime {
                 bail!("The variable {} is there twice.", f.name);
             }
         }
-        let mut sets = self.saved_sets(project);
+        let mut sets = self.saved_sets(scope);
         if old != Some(name) && sets.iter().any(|s| s.name == name) {
             bail!("There already is a set named {name}.");
         }
@@ -384,110 +421,125 @@ impl Runtime {
             None => sets.push(set),
         }
         sets.sort_by(|a, b| a.name.cmp(&b.name));
-        self.set_setting(&sets_key(project), Some(&serde_json::to_string(&sets)?))?;
+        self.set_setting(&scope.key(SETS), Some(&serde_json::to_string(&sets)?))?;
         {
             let mut values = self.credentials.values.lock().expect("values lock");
             let before = old.unwrap_or(name).to_string();
             let mut next = Vec::new();
             for f in fields {
-                let kept = values.remove(&(project, before.clone(), f.name.clone()));
+                let kept = values.remove(&(scope, before.clone(), f.name.clone()));
                 if let Some(v) = f.value.filter(|v| !v.is_empty()).or(kept) {
-                    next.push(((project, name.to_string(), f.name), v));
+                    next.push(((scope, name.to_string(), f.name), v));
                 }
             }
             // Fields that are gone.
-            values.retain(|(p, s, _), _| *p != project || *s != before);
+            values.retain(|(p, s, _), _| *p != scope || *s != before);
             values.extend(next);
         }
-        self.credentials_changed(project);
+        self.credentials_changed();
         Ok(())
     }
 
     /// Drop a set's values; its names stay.
-    pub fn forget_credentials(&self, project: ProjectId, set: &str) {
-        self.drop_values(project, Some(set));
-        self.credentials_changed(project);
+    pub fn forget_credentials(&self, scope: impl Into<Scope>, set: &str) {
+        let scope = scope.into();
+        self.drop_values(scope, Some(set));
+        self.credentials_changed();
     }
 
-    pub fn delete_credential_set(&self, project: ProjectId, set: &str) -> Result<()> {
-        let mut sets = self.saved_sets(project);
+    pub fn delete_credential_set(&self, scope: impl Into<Scope>, set: &str) -> Result<()> {
+        let scope = scope.into();
+        let mut sets = self.saved_sets(scope);
         sets.retain(|s| s.name != set);
         let json = if sets.is_empty() {
             None
         } else {
             Some(serde_json::to_string(&sets)?)
         };
-        self.set_setting(&sets_key(project), json.as_deref())?;
-        self.forget_credentials(project, set);
+        self.set_setting(&scope.key(SETS), json.as_deref())?;
+        self.forget_credentials(scope, set);
         Ok(())
     }
 
-    /// The project was removed.
-    pub(crate) fn forget_project_credentials(&self, project: ProjectId) {
-        let _ = self.set_setting(&sets_key(project), None);
-        self.drop_values(project, None);
+    /// The project or workspace was removed.
+    pub(crate) fn remove_credentials_of(&self, scope: Scope) {
+        let _ = self.set_setting(&scope.key(SETS), None);
+        self.drop_values(scope, None);
+        self.credentials_changed();
     }
 
-    fn drop_values(&self, project: ProjectId, set: Option<&str>) {
+    fn drop_values(&self, scope: Scope, set: Option<&str>) {
         let mut values = self.credentials.values.lock().expect("values lock");
-        values.retain(|(p, s, _), _| *p != project || set.is_some_and(|set| s != set));
+        values.retain(|(p, s, _), _| *p != scope || set.is_some_and(|set| s != set));
     }
 
-    fn credentials_changed(&self, project: ProjectId) {
+    /// Values, sets or a workspace's projects changed: whoever waits looks again.
+    pub(crate) fn credentials_changed(&self) {
         // Requests that are answered now, or whose set is gone.
-        let open: Vec<String> = self
-            .credential_sets(project)
-            .into_iter()
-            .filter(|s| !s.entered())
-            .map(|s| s.name)
-            .collect();
         self.credentials
             .requests
             .lock()
             .expect("requests lock")
-            .retain(|t, set| {
-                self.task(*t)
-                    .is_ok_and(|t| t.project_id != project || open.contains(set))
+            .retain(|_, (scope, set)| {
+                self.credential_sets(*scope)
+                    .iter()
+                    .any(|s| s.name == *set && !s.entered())
             });
         self.credentials.changed.notify_waiters();
         self.bus.publish(BusEvent::CredentialsChanged);
     }
 
-    pub(crate) fn set_request(&self, task: TaskId, set: Option<&str>) {
+    pub(crate) fn set_request(&self, task: TaskId, set: Option<(Scope, String)>) {
         let mut requests = self.credentials.requests.lock().expect("requests lock");
-        let before = match set {
-            Some(set) => requests.insert(task, set.to_string()),
+        let before = match set.clone() {
+            Some(set) => requests.insert(task, set),
             None => requests.remove(&task),
         };
         drop(requests);
-        if before.as_deref() != set {
+        if before != set {
             self.bus.publish(BusEvent::CredentialsChanged);
         }
     }
 
-    /// The credential set the task asked for and that is not entered yet.
-    pub fn credential_request(&self, task: TaskId) -> Option<String> {
+    /// The task does not wait for `set` any more.
+    fn drop_request(&self, task: TaskId, set: &str) {
+        if self.credential_request(task).is_some_and(|(_, s)| s == set) {
+            self.set_request(task, None);
+        }
+    }
+
+    /// The credential set the task asked for and that is not entered yet, and where it belongs.
+    pub fn credential_request(&self, task: TaskId) -> Option<(Scope, String)> {
         let requests = self.credentials.requests.lock().expect("requests lock");
         requests.get(&task).cloned()
     }
 
-    /// Masks the values Halyard has for the project now.
-    pub(crate) fn masker(&self, project: ProjectId) -> Option<Masker> {
+    /// Masks the values Halyard has now for the task's project and all of its workspaces: also
+    /// those the task itself can't use, as its agent reads the other repositories.
+    pub(crate) fn masker(&self, task: &Task) -> Option<Masker> {
         if !self.credentials.any() {
             return None;
         }
+        let mut scopes: BTreeSet<Scope> = self
+            .workspaces_with(task.project_id)
+            .into_iter()
+            .chain(task.workspace_id)
+            .map(Scope::from)
+            .collect();
+        scopes.insert(task.project_id.into());
         let mut patterns = Vec::new();
-        for set in self.credential_sets(project) {
-            let fields = self.reply_fields(project, &set);
-            patterns.extend(patterns_of(&fields));
+        for scope in scopes {
+            for set in self.credential_sets(scope) {
+                patterns.extend(patterns_of(&self.reply_fields(scope, &set)));
+            }
         }
         Masker::new(patterns)
     }
 
-    /// Files the task added or changed that contain a value of the project's credentials, and
+    /// Files the task added or changed that contain a value of its credentials, and
     /// "its commits" when one of these has it (also if a later one removed it).
     pub(crate) fn files_with_credentials(&self, task: &Task) -> Vec<String> {
-        let (Some(masker), Some(wt)) = (self.masker(task.project_id), &task.worktree) else {
+        let (Some(masker), Some(wt)) = (self.masker(task), &task.worktree) else {
             return Vec::new();
         };
         let Ok(repo) = orch_git::Repo::open(wt) else {

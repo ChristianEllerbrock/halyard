@@ -695,28 +695,39 @@ impl OrchestratorTools {
 
     #[tool(
         description = "List the credential sets the user set up for logging in to test \
-        environments: their names, their variables and whether they are entered right now. \
+        environments: their names, the repositories whose tasks can use them, their variables and whether \
+        they are entered right now. \
         Values are never shown to any AI."
     )]
     async fn list_credentials(&self) -> Result<String, String> {
         #[derive(Serialize)]
         struct SetView {
-            repo: String,
             name: String,
+            /// The repositories whose tasks can use it.
+            repos: Vec<String>,
             variables: Vec<String>,
             entered: bool,
         }
-        let mut sets = Vec::new();
+        let workspace = match self.scope {
+            Scope::Workspace(id) => Some(id),
+            Scope::Project(_) => None,
+        };
+        // By where a set belongs: a workspace's set is there once, for several repositories.
+        let mut sets = std::collections::BTreeMap::new();
         for p in self.projects() {
-            for s in self.rt.credential_sets(p.id) {
-                sets.push(SetView {
-                    repo: p.name.clone(),
-                    entered: s.entered(),
-                    name: s.name,
-                    variables: s.fields.into_iter().map(|f| f.name).collect(),
-                });
+            for (scope, s) in self.rt.usable_credential_sets(p.id, workspace) {
+                sets.entry((s.name.clone(), scope))
+                    .or_insert_with(|| SetView {
+                        entered: s.entered(),
+                        name: s.name,
+                        repos: Vec::new(),
+                        variables: s.fields.into_iter().map(|f| f.name).collect(),
+                    })
+                    .repos
+                    .push(p.name.clone());
             }
         }
+        let sets: Vec<SetView> = sets.into_values().collect();
         to_json(&sets)
     }
 
