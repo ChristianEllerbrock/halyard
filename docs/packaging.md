@@ -81,7 +81,7 @@ scripts/package-linux.sh
 
 Runs on Linux (x86_64 or aarch64) and writes `dist/Halyard-build-<N>-linux-<arch>.AppImage`
 and `.deb`. GitHub builds both on Ubuntu 22.04, then installs and starts them (`--version`) on
-22.04 and 24.04. The window has not been tried on a Linux machine yet.
+22.04 and 24.04. The .deb of Build 1 also runs on a real Linux desktop.
 
 - **.deb:** the same files as in the AppImage, under `/usr`. `dpkg-shlibdeps` finds the packages
   of the linked libraries; those loaded while running (Vulkan, xkbcommon, Wayland) are listed in

@@ -25,7 +25,7 @@ installed and signed in.
   certificate. Open it once, then allow it in System Settings → Privacy & Security.
 - **Linux, .deb:** `sudo apt install ./Halyard-*.deb`, then start Halyard from the app menu.
 - **Linux, .AppImage:** make the file executable (`chmod +x Halyard-*.AppImage`) and start it.
-- Linux needs a Vulkan driver. The Linux builds are new and little tested.
+- Linux needs a Vulkan driver.
 
 **Updates:** Halyard asks GitHub for a newer build when it starts and every 6 hours, and then
 shows "Update to build N" in the title bar. Nothing is downloaded or installed before you click.
