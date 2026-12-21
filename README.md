@@ -41,4 +41,8 @@ described in [docs/packaging.md](docs/packaging.md), the user interface in
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE): use it, change it and build on it, also in commercial products.
+
+The packages contain the license texts of all libraries in Halyard, in
+`THIRD-PARTY-LICENSES.txt` (macOS: `Halyard.app/Contents/Resources`, Linux:
+`usr/share/doc/halyard` inside the AppImage).

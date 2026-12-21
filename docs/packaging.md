@@ -41,6 +41,17 @@ without a build number). The .dmg holds the app and an Applications link to drag
 - **MCP registration:** (claude and copilot need none.) grok and agy are registered with the path of the running binary. After
   moving the app (for example into /Applications), use Settings → AIs → Connect again.
 
+## License texts
+
+Both packages contain Halyard's `LICENSE` and `THIRD-PARTY-LICENSES.txt`, written while
+packaging by `scripts/third-party-licenses.py` from the libraries built in for that platform.
+Packaging fails when a library has no license text and declares neither MIT nor Apache-2.0:
+look its license up and teach the script about it.
+
+Checked on 2026-12-21: everything is MIT, Apache-2.0 or similar, except two libraries under
+MPL-2.0 (only changes to those libraries must be shared) and, on Linux only, KDE's Wayland
+protocol descriptions under LGPL-2.1 (`wayland-protocols-plasma`, through GPUI).
+
 ## Linux (AppImage)
 
 ```sh

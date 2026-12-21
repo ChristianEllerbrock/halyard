@@ -29,6 +29,10 @@ mkdir -p "$appdir/usr/bin" "$appdir/usr/share/applications" \
 cp target/release/halyard "$appdir/usr/bin/halyard"
 cp assets/halyard-512.png "$appdir/usr/share/icons/hicolor/512x512/apps/halyard.png"
 cp assets/halyard-512.png "$appdir/halyard.png"
+mkdir -p "$appdir/usr/share/doc/halyard"
+cp LICENSE "$appdir/usr/share/doc/halyard/LICENSE.txt"
+scripts/third-party-licenses.py "$appdir/usr/share/doc/halyard/THIRD-PARTY-LICENSES.txt" \
+  "$(rustc -vV | sed -n 's/^host: //p')"
 ln -s halyard.png "$appdir/.DirIcon"
 
 # app_id "halyard" in the window options matches this file's name (StartupWMClass for X11).

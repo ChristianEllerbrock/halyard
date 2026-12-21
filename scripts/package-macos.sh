@@ -31,7 +31,8 @@ app="$dist/Halyard.app"
 
 if $universal; then
   arch="universal"
-  for t in aarch64-apple-darwin x86_64-apple-darwin; do
+  targets=(aarch64-apple-darwin x86_64-apple-darwin)
+  for t in "${targets[@]}"; do
     rustup target add "$t" >/dev/null
     cargo build --release -p halyard --target "$t"
   done
@@ -42,6 +43,7 @@ if $universal; then
   binary="$bin_tmp"
 else
   arch=$(uname -m)
+  targets=("$(rustc -vV | sed -n 's/^host: //p')")
   cargo build --release -p halyard
   binary="target/release/halyard"
 fi
@@ -50,6 +52,8 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/halyard"
 chmod +x "$app/Contents/MacOS/halyard"
+cp LICENSE "$app/Contents/Resources/LICENSE.txt"
+scripts/third-party-licenses.py "$app/Contents/Resources/THIRD-PARTY-LICENSES.txt" "${targets[@]}"
 if [ -f assets/Halyard.icns ]; then
   cp assets/Halyard.icns "$app/Contents/Resources/Halyard.icns"
 fi
