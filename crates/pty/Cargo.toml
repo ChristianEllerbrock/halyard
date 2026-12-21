@@ -7,3 +7,5 @@ license.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 alacritty_terminal = "0.26"
+# Its types are part of alacritty_terminal's interface: keep the version that uses.
+polling = "3.8"
