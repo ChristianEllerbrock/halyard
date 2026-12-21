@@ -399,6 +399,18 @@ impl ProjectsPanel {
                                     let _ = this.update(cx, |this, cx| this.pick_folder(cx));
                                 }),
                         )
+                        .when_some(
+                            selected_project.filter(|_| selected_workspace.is_none()),
+                            |menu, p| {
+                                menu.item(
+                                    PopupMenuItem::new("Add another repo\u{2026}")
+                                        .icon(IconName::Layers)
+                                        .on_click(move |_, window, cx| {
+                                            crate::workspace_dialogs::ask_grow(p, window, cx)
+                                        }),
+                                )
+                            },
+                        )
                         .item(
                             PopupMenuItem::new("New workspace\u{2026}")
                                 .icon(IconName::Layers)

@@ -107,10 +107,38 @@ pub fn first_commit_note(path: &Path) -> &'static str {
 /// "New workspace…": a name and the repositories that belong to it, from Halyard's projects (the
 /// selected one is ticked) and from folders picked here.
 pub fn ask_new(window: &mut Window, cx: &mut App) {
+    ask(None, window, cx)
+}
+
+/// "Add another repo…": `base` and the repositories picked here become a workspace, which starts
+/// with the handoff note of `base`.
+pub fn ask_grow(base: ProjectId, window: &mut Window, cx: &mut App) {
+    ask(Some(base), window, cx)
+}
+
+/// A workspace name for a project that grows into one: without the part that names its role.
+fn suggested_name(project: &str) -> &str {
+    [
+        "backend", "frontend", "server", "client", "api", "web", "app", "ui",
+    ]
+    .iter()
+    .find_map(|role| {
+        let rest = project.strip_suffix(role)?;
+        rest.strip_suffix(['-', '_', '.'])
+    })
+    .filter(|rest| !rest.is_empty())
+    .unwrap_or(project)
+}
+
+fn ask(base: Option<ProjectId>, window: &mut Window, cx: &mut App) {
     let model = AppModel::global(cx);
+    let base_name = base.and_then(|p| model.read(cx).project(p).map(|p| p.name.clone()));
+    if base.is_some() && base_name.is_none() {
+        return;
+    }
     let (draft, agent) = {
         let m = model.read(cx);
-        let selected = m.selected_project();
+        let selected = base.or(m.selected_project());
         let draft = Draft {
             rows: m
                 .projects()
@@ -128,11 +156,39 @@ pub fn ask_new(window: &mut Window, cx: &mut App) {
             .unwrap_or_else(|| "claude".into());
         (Rc::new(RefCell::new(draft)), agent)
     };
-    let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name, e.g. Shop"));
+    let suggested = base_name
+        .as_deref()
+        .map(|n| suggested_name(n).to_string())
+        .unwrap_or_default();
+    let name = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder("Name, e.g. Shop")
+            .default_value(suggested)
+    });
+    let (title, intro) = match &base_name {
+        None => (
+            "New workspace".to_string(),
+            "One orchestrator plans work across the repositories you pick. Each task still \
+             runs in one repository and is merged there."
+                .to_string(),
+        ),
+        Some(n) => (
+            format!("Add another repo to {n}"),
+            format!(
+                "{n} and the repositories you pick become a workspace: one orchestrator plans \
+                 work across them. {n} keeps its tasks, and its last handoff note is copied to \
+                 the workspace."
+            ),
+        ),
+    };
     window.open_alert_dialog(cx, move |alert, _, cx| {
         let theme = cx.theme().clone();
         let mut checks = div().flex().flex_col().gap_2();
         for (ix, row) in draft.borrow().rows.iter().enumerate() {
+            // The project that grows is always part of it.
+            if base.is_some_and(|p| row.choice == Choice::Project(p)) {
+                continue;
+            }
             let (choice, on) = (
                 row.choice.clone(),
                 draft.borrow().ticked.contains(&row.choice),
@@ -175,9 +231,15 @@ pub fn ask_new(window: &mut Window, cx: &mut App) {
             .flex_col()
             .gap_3()
             .text_sm()
-            .child(
-                "One orchestrator plans work across the repositories you pick. Each task still \
-                 runs in one repository and is merged there.",
+            .child(intro.clone())
+            .when(
+                base.is_some_and(|p| model.read(cx).orchestrator_alive(p.into(), cx)),
+                |d| {
+                    d.child(div().text_color(theme.warning).child(
+                        "Its orchestrator is still running. Wrap up first, so that the newest \
+                         handoff note is copied, and quit it before you start the workspace's.",
+                    ))
+                },
             )
             .child(Input::new(&name))
             .child(
@@ -204,7 +266,7 @@ pub fn ask_new(window: &mut Window, cx: &mut App) {
         let (name, draft) = (name.clone(), draft.clone());
         let (model, agent) = (model.clone(), agent.clone());
         alert
-            .title("New workspace")
+            .title(title.clone())
             .child(body)
             .show_cancel(true)
             .ok_text("Create workspace")
@@ -215,9 +277,14 @@ pub fn ask_new(window: &mut Window, cx: &mut App) {
                 let res = if name.is_empty() {
                     Err("Give the workspace a name.".to_string())
                 } else if ticked.len() < 2 {
-                    Err("Pick at least two repositories.".to_string())
+                    Err(match base {
+                        Some(_) => "Pick at least one repository to add.",
+                        None => "Pick at least two repositories.",
+                    }
+                    .to_string())
                 } else {
-                    create(&model, name, &ticked, agent.clone(), cx).map_err(|e| format!("{e:#}"))
+                    create(&model, name, &ticked, base, agent.clone(), cx)
+                        .map_err(|e| format!("{e:#}"))
                 };
                 let done = res.is_ok();
                 draft.borrow_mut().error = res.err();
@@ -264,6 +331,7 @@ fn create(
     model: &Entity<AppModel>,
     name: String,
     ticked: &[Choice],
+    base: Option<ProjectId>,
     agent: String,
     cx: &mut App,
 ) -> anyhow::Result<()> {
@@ -291,6 +359,9 @@ fn create(
             },
             cx,
         )?;
+        if let Some(base) = base {
+            m.copy_handoff(base, id)?;
+        }
         m.select_scope(id.into(), cx);
         Ok(())
     })
@@ -338,6 +409,15 @@ pub fn ask_delete(id: WorkspaceId, window: &mut Window, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suggested_names_drop_the_role() {
+        assert_eq!(suggested_name("shop-backend"), "shop");
+        assert_eq!(suggested_name("shop_web"), "shop");
+        assert_eq!(suggested_name("gta"), "gta");
+        assert_eq!(suggested_name("webapp"), "webapp");
+        assert_eq!(suggested_name("api"), "api");
+    }
 
     #[test]
     fn picked_folders_become_choices() {

@@ -807,3 +807,19 @@ async fn acp_task_and_follow_up_with_real_agy() {
         "file: {text:?}"
     );
 }
+
+#[test]
+fn a_workspace_starts_with_the_note_of_the_project_it_grew_from() {
+    let (rt, api, web, w) = shop(vec![fake_agent("a", "", true)]);
+    rt.copy_handoff(api.id, w.id).unwrap();
+    assert_eq!(rt.handoff(w.id), None, "nothing to copy");
+    let saved = rt.save_handoff(api.id, "Next: #3.").unwrap();
+    rt.copy_handoff(api.id, w.id).unwrap();
+    let copy = rt.handoff(w.id).unwrap();
+    assert!(copy.note.starts_with("(From the repository api,"));
+    assert!(copy.note.ends_with("\n\nNext: #3."));
+    assert_eq!(copy.saved_at, saved.saved_at);
+    // The project keeps its own.
+    assert_eq!(rt.handoff(api.id).unwrap().note, "Next: #3.");
+    assert_eq!(rt.handoff(web.id), None);
+}

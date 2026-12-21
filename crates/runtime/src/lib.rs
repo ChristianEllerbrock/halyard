@@ -355,6 +355,23 @@ impl Runtime {
         })
     }
 
+    /// Give a new workspace the handoff note of the project it grew from, with the time it was
+    /// saved. A first line says where it is from: task numbers in it are that project's.
+    pub fn copy_handoff(&self, from: ProjectId, to: WorkspaceId) -> Result<()> {
+        let Some(h) = self.handoff(from) else {
+            return Ok(());
+        };
+        let name = self.project(from)?.name;
+        let note = format!(
+            "(From the repository {name}, before it joined this workspace. \
+             Task numbers below are {name}'s.)\n\n{}",
+            h.note
+        );
+        let to = Scope::Workspace(to);
+        self.set_setting(&to.key(HANDOFF), Some(&note))?;
+        self.set_setting(&to.key(HANDOFF_AT), Some(&h.saved_at.to_rfc3339()))
+    }
+
     /// What "Wrap up" asks the scope's orchestrator.
     pub fn wrap_up_prompt(&self, scope: impl Into<Scope>) -> String {
         let scope = scope.into();

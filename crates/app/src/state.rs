@@ -995,6 +995,10 @@ impl AppModel {
 
     // ----- Wrap-up -----
 
+    pub fn copy_handoff(&self, from: ProjectId, to: WorkspaceId) -> Result<()> {
+        self.rt.copy_handoff(from, to)
+    }
+
     /// The handoff note the scope's last orchestrator session saved.
     pub fn handoff(&self, scope: Scope) -> Option<orch_runtime::Handoff> {
         self.rt.handoff(scope)
