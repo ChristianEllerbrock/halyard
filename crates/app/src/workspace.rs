@@ -1406,10 +1406,15 @@ impl Workspace {
                             }),
                     );
                 }
-                menu.separator().item(
-                    PopupMenuItem::new("Connect AIs\u{2026}")
-                        .on_click(|_, _, cx| crate::settings_window::open(cx)),
-                )
+                menu.separator()
+                    .item(
+                        PopupMenuItem::new("Connect AIs\u{2026}").on_click(|_, _, cx| {
+                            crate::settings_window::open_at(
+                                crate::settings_window::Section::Agents,
+                                cx,
+                            )
+                        }),
+                    )
             })
     }
 

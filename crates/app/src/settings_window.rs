@@ -39,7 +39,7 @@ struct OpenSettings(AnyWindowHandle, WeakEntity<SettingsWindow>);
 
 impl Global for OpenSettings {}
 
-/// Show the settings window: bring it to the front if open, otherwise open it.
+/// Show the settings window: bring it to the front if open, otherwise open it on About.
 pub fn open(cx: &mut App) {
     open_with(None, cx);
 }
@@ -66,7 +66,7 @@ fn open_with(section: Option<Section>, cx: &mut App) {
     {
         return;
     }
-    let section = section.unwrap_or(Section::Agents);
+    let section = section.unwrap_or(Section::About);
     let bounds = Bounds::centered(None, size(px(860.), px(640.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
