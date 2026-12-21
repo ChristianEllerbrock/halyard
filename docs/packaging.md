@@ -62,9 +62,9 @@ interface.
 - **Try it:** in a debug build with `HALYARD_BUILD_NUMBER=1`, `HALYARD_UPDATE_URL=http://…`
   points to a server that answers `/latest` like the GitHub API. Released builds ignore it.
 
-- **File name on macOS:** the .dmg of a release is called `…-macos-universal.dmg` although it only
-  runs on Apple chips (Intel was dropped after Build 2): Build 2 and later look for that name. On an
-  Intel Mac the update fails its start test, and the installed build stays.
+- **macOS:** releases are for Apple chips only since Build 3 (`…-macos-arm64.dmg`). Builds 1 and 2
+  look for `…-macos-universal.dmg`, so on a Mac they only offer the release page: install Build 3
+  by hand once.
 
 ## License texts
 
