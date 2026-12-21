@@ -183,6 +183,7 @@ impl Workspace {
         .detach();
         cx.on_app_quit(|this, cx| {
             this.save(cx);
+            this.model.read(cx).shut_down();
             async {}
         })
         .detach();

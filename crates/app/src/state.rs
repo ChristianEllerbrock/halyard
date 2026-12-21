@@ -205,6 +205,11 @@ pub struct GlobalModel(pub Entity<AppModel>);
 impl Global for GlobalModel {}
 
 impl AppModel {
+    /// Halyard quits: stop the running agents and mark their tasks as interrupted.
+    pub fn shut_down(&self) {
+        self.rt.shut_down();
+    }
+
     /// Build the model, load persisted projects/tasks and start the bus bridge.
     pub fn init(cx: &mut App) -> Result<Entity<AppModel>> {
         let tokio = tokio::runtime::Builder::new_multi_thread()
@@ -218,6 +223,9 @@ impl AppModel {
         }
         let store = Arc::new(Store::open(&default_db_path()).context("opening database")?);
         let rt = Runtime::new(store.clone(), EventBus::default(), agents);
+        if let Err(e) = rt.recover(&default_db_path().with_file_name("run")) {
+            tracing::error!("checking for interrupted tasks failed: {e:#}");
+        }
 
         let projects = store.list_projects()?;
         let workspaces = store.list_workspaces()?;

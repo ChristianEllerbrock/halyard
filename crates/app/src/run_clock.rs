@@ -13,6 +13,8 @@ pub struct RunClock {
     start: Option<DateTime<Utc>>,
     /// The latest event of the run in progress.
     last: Option<DateTime<Utc>>,
+    /// The run in progress reported an error.
+    failed: bool,
     runs: u32,
     /// The model the CLI last reported running on.
     model: Option<String>,
@@ -22,6 +24,20 @@ impl RunClock {
     pub fn push(&mut self, e: &AgentEvent) {
         if let AgentEventKind::SessionStarted { model: Some(m), .. } = &e.kind {
             self.model = Some(m.clone());
+        }
+        // A run that failed without a result counts up to its last event before the error: the
+        // error of a run that Halyard's end cut off comes only with the next start.
+        if matches!(e.kind, AgentEventKind::Error { .. }) {
+            self.failed = self.start.is_some();
+            return;
+        }
+        // The next prompt starts a new run. Anything else means that the error did not end
+        // this one (such as a line of output that could not be read).
+        if std::mem::take(&mut self.failed)
+            && matches!(e.kind, AgentEventKind::UserMessage { .. })
+            && let (Some(start), Some(last)) = (self.start.take(), self.last.take())
+        {
+            self.finished += (last - start).num_seconds().max(0);
         }
         let start = *self.start.get_or_insert(e.at);
         self.last = Some(e.at);
@@ -120,5 +136,38 @@ mod tests {
         assert_eq!(fmt_duration(9), "9s");
         assert_eq!(fmt_duration(72), "1m 12s");
         assert_eq!(fmt_duration(7500), "2h 5m");
+    }
+
+    #[test]
+    fn a_cut_off_run_does_not_count_the_time_until_its_retry() {
+        let mut c = RunClock::default();
+        c.push(&ev(0, false));
+        c.push(&ev(10, false));
+        // Halyard starts again an hour later and reports the interruption.
+        c.push(&AgentEvent {
+            kind: AgentEventKind::Error {
+                message: "Interrupted".into(),
+            },
+            ..ev(3600, false)
+        });
+        assert_eq!(c.seconds(false, Utc::now()), 10);
+        c.push(&AgentEvent {
+            kind: AgentEventKind::UserMessage {
+                text: "Again".into(),
+            },
+            ..ev(7200, false)
+        });
+        c.push(&ev(7205, true));
+        assert_eq!((c.runs(), c.seconds(false, Utc::now())), (1, 15));
+        // An error in the middle of a run does not end it.
+        c.push(&ev(8000, false));
+        c.push(&AgentEvent {
+            kind: AgentEventKind::Error {
+                message: "unreadable line".into(),
+            },
+            ..ev(8001, false)
+        });
+        c.push(&ev(8020, true));
+        assert_eq!((c.runs(), c.seconds(false, Utc::now())), (2, 35));
     }
 }

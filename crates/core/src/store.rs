@@ -25,6 +25,15 @@ pub enum StoreError {
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
+/// Who runs, or last ran, a task.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Run {
+    /// The Halyard process that started it.
+    pub owner: String,
+    /// The agent's process and when it started; `None` before it runs.
+    pub agent: Option<(u32, String)>,
+}
+
 pub struct Store {
     conn: Mutex<rusqlite::Connection>,
 }
@@ -93,6 +102,13 @@ CREATE TABLE events (
         PRIMARY KEY (workspace_id, project_id)
      );
      ALTER TABLE tasks ADD COLUMN workspace_id TEXT;",
+    // The latest run of a task: the Halyard process it belongs to, and its agent's process.
+    "CREATE TABLE runs (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        owner TEXT NOT NULL,
+        pid INTEGER,
+        started TEXT
+    );",
 ];
 
 const TASK_COLUMNS: &str = "id, project_id, title, description, agent, mode, state, branch, \
@@ -503,6 +519,41 @@ impl Store {
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![project.to_string()], task_from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Record a task's run; replaces the last one's.
+    pub fn set_run(&self, task: TaskId, run: &Run) -> StoreResult<()> {
+        self.lock().execute(
+            "INSERT INTO runs (task_id, owner, pid, started) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(task_id) DO UPDATE SET
+                owner = excluded.owner, pid = excluded.pid, started = excluded.started",
+            params![
+                task.to_string(),
+                run.owner,
+                run.agent.as_ref().map(|a| a.0),
+                run.agent.as_ref().map(|a| &a.1),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// A task's latest run. It stays recorded after its end: whether it goes on is up to the
+    /// task's state.
+    pub fn run(&self, task: TaskId) -> StoreResult<Option<Run>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT owner, pid, started FROM runs WHERE task_id = ?1",
+                params![task.to_string()],
+                |r| {
+                    let pid: Option<u32> = r.get(1)?;
+                    Ok(Run {
+                        owner: r.get(0)?,
+                        agent: pid.zip(r.get(2)?),
+                    })
+                },
+            )
+            .optional()?)
     }
 
     pub fn append_event(&self, event: &AgentEvent) -> StoreResult<()> {

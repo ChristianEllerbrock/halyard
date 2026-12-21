@@ -823,3 +823,108 @@ fn a_workspace_starts_with_the_note_of_the_project_it_grew_from() {
     assert_eq!(rt.handoff(api.id).unwrap().note, "Next: #3.");
     assert_eq!(rt.handoff(web.id), None);
 }
+
+/// Halyard's end cannot be played within one test process, so the run is handed to an owner
+/// that does not exist.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_cut_off_by_the_end_of_halyard_can_be_retried() {
+    let agent = fake_agent("a", "[ -f once ] || { touch once; sleep 30; }", true);
+    let db = tmpdir("db").join("halyard.db");
+    let locks = db.with_file_name("run");
+    let start = |agent: &AgentSpec| {
+        let store = Arc::new(Store::open(&db).unwrap());
+        Runtime::new(store, EventBus::default(), vec![agent.clone()])
+    };
+    let first = start(&agent);
+    assert!(first.recover(&locks).unwrap().is_empty());
+    let p = first
+        .add_project(Project {
+            id: ProjectId::new(),
+            name: "demo".into(),
+            root: repo(),
+            orchestrator_agent: "claude".into(),
+            created_at: chrono::Utc::now(),
+        })
+        .unwrap();
+    let t = first.create_task(p.id, new_task("a", "x", vec![])).unwrap();
+    first.start_task(t.id).unwrap();
+    let mut run = None;
+    for _ in 0..100 {
+        run = first
+            .store()
+            .run(t.id)
+            .unwrap()
+            .filter(|r| r.agent.is_some());
+        let worktree = first.task(t.id).unwrap().worktree.unwrap();
+        if run.is_some() && worktree.join("once").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut run = run.expect("the agent's process is recorded");
+    let (pid, _) = run.agent.clone().unwrap();
+    let alive = || {
+        let ps = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+        !stat.is_empty() && !stat.starts_with('Z')
+    };
+
+    // Another Halyard leaves a running one's task alone.
+    let second = start(&agent);
+    assert!(second.recover(&locks).unwrap().is_empty());
+    assert_eq!(second.task(t.id).unwrap().state, TaskState::Running);
+    assert!(alive());
+
+    run.owner = "gone".into();
+    second.store().set_run(t.id, &run).unwrap();
+    let cut = second.recover(&locks).unwrap();
+    assert_eq!(cut.iter().map(|t| t.id).collect::<Vec<_>>(), [t.id]);
+    let task = second.task(t.id).unwrap();
+    assert_eq!(task.state, TaskState::Failed);
+    assert_eq!(task.error.as_deref(), Some(orch_runtime::INTERRUPTED));
+    assert!(!alive(), "the agent that outlived Halyard is stopped");
+    assert!(second.recover(&locks).unwrap().is_empty());
+
+    second.retry_task(t.id).unwrap();
+    for _ in 0..200 {
+        if second.task(t.id).unwrap().state != TaskState::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(second.task(t.id).unwrap().state, TaskState::Review);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quitting_stops_the_agents_and_marks_their_tasks() {
+    let (rt, p) = setup(vec![fake_agent("slow", "sleep 30", true)]);
+    let t = rt.create_task(p.id, new_task("slow", "x", vec![])).unwrap();
+    rt.start_task(t.id).unwrap();
+    let mut agent = None;
+    for _ in 0..100 {
+        agent = rt.store().run(t.id).unwrap().and_then(|r| r.agent);
+        if agent.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (pid, _) = agent.expect("the agent's process is recorded");
+    rt.shut_down();
+    let ps = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+    assert!(
+        stat.is_empty() || stat.starts_with('Z'),
+        "still runs: {stat}"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let task = rt.task(t.id).unwrap();
+    assert_eq!(task.state, TaskState::Failed);
+    assert_eq!(task.error.as_deref(), Some(orch_runtime::INTERRUPTED));
+    assert!(!rt.is_running(t.id));
+}

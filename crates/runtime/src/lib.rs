@@ -1,6 +1,8 @@
 //! Task lifecycle: creates worktrees, runs worker agents, records their events and
 //! moves tasks through the state machine. Shared by the MCP server and the UI.
 
+mod owner;
+
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Local, Utc};
 use orch_agents::models::{Models, list_models};
@@ -10,14 +12,14 @@ use orch_core::model::{
     AgentEvent, AgentEventKind, AgentMode, AgentSpec, Difficulty, Project, ProjectId, Scope, Task,
     TaskId, TaskState, Workspace, WorkspaceId,
 };
-use orch_core::store::Store;
+use orch_core::store::{Run, Store};
 use orch_core::task_engine::{self, TaskAction};
 use orch_git::{MergeOutcome, Repo};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::oneshot;
@@ -58,7 +60,13 @@ pub struct Runtime {
     models: Mutex<HashMap<String, Models>>,
     /// Serializes state changes per runtime (simple and sufficient for a desktop app).
     state_lock: Mutex<()>,
+    /// Marks this process as alive; set by [`Runtime::recover`].
+    owner: OnceLock<owner::Owner>,
 }
+
+/// The error of a task whose Halyard ended during its run.
+pub const INTERRUPTED: &str = "Interrupted: Halyard closed while the agent was working. Retry \
+    starts the task again; what the agent changed so far is still in its worktree.";
 
 /// Settings key of an AI's default model.
 fn default_model_key(agent: &str) -> String {
@@ -140,7 +148,84 @@ impl Runtime {
             running: Mutex::new(HashMap::new()),
             models: Mutex::new(HashMap::new()),
             state_lock: Mutex::new(()),
+            owner: OnceLock::new(),
         })
+    }
+
+    /// Call once at start, before any task runs. Tasks still marked as running whose Halyard is
+    /// gone become failed, so they can be retried; an agent that outlived it is stopped first,
+    /// or a retry would put a second one in the same worktree. Tasks of another Halyard that is
+    /// running stay as they are. `dir` holds the lock files that tell the two apart. Returns
+    /// the interrupted tasks.
+    pub fn recover(&self, dir: &Path) -> Result<Vec<Task>> {
+        if self.owner.get().is_none() {
+            let _ = self.owner.set(owner::Owner::claim(dir)?);
+        }
+        let mut interrupted = Vec::new();
+        for project in self.store.list_projects()? {
+            for mut task in self.store.list_tasks(project.id)? {
+                if task.state != TaskState::Running || self.is_running(task.id) {
+                    continue;
+                }
+                // Without a record, the run is from a version that kept none.
+                if let Some(run) = self.store.run(task.id)? {
+                    if owner::is_alive(dir, &run.owner) {
+                        continue;
+                    }
+                    if let Some((pid, started)) = &run.agent {
+                        owner::stop(*pid, started);
+                    }
+                }
+                self.interrupt(&mut task)?;
+                interrupted.push(task);
+            }
+        }
+        owner::sweep(dir);
+        Ok(interrupted)
+    }
+
+    fn interrupt(&self, task: &mut Task) -> Result<()> {
+        let error = INTERRUPTED.to_string();
+        self.transition(task, TaskAction::Fail { error })?;
+        let message = INTERRUPTED.into();
+        self.emit(task.id, AgentEventKind::Error { message })
+    }
+
+    /// Call when Halyard quits: stops the agents of this process, which would otherwise go on
+    /// without anyone recording what they do, and marks their tasks as interrupted. Waits
+    /// until they ended, for a second at most; [`Runtime::recover`] catches the rest.
+    pub fn shut_down(&self) {
+        let runs: Vec<_> = self.running.lock().expect("running lock").drain().collect();
+        let mut agents = Vec::new();
+        for (id, mut run) in runs {
+            // Fails for a task that finished just now: it keeps its result.
+            if let Err(e) = self.task(id).and_then(|mut t| self.interrupt(&mut t)) {
+                tracing::warn!(task = %id, "marking as interrupted failed: {e:#}");
+            }
+            if let Some(cancel) = run.cancel.take() {
+                let _ = cancel.send(());
+            }
+            agents.extend(self.store.run(id).ok().flatten().and_then(|r| r.agent));
+        }
+        let until = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < until {
+            agents.retain(|(pid, started)| owner::started_at(*pid).as_ref() == Some(started));
+            if agents.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Record the run of `task` as this process's, with its agent's process once it runs.
+    fn record_run(&self, task: TaskId, pid: Option<u32>) {
+        let run = Run {
+            owner: self.owner.get().map(|o| o.id.clone()).unwrap_or_default(),
+            agent: pid.and_then(|p| Some((p, owner::started_at(p)?))),
+        };
+        if let Err(e) = self.store.set_run(task, &run) {
+            tracing::warn!(%task, "recording the run failed: {e}");
+        }
     }
 
     pub fn store(&self) -> &Arc<Store> {
@@ -713,6 +798,7 @@ impl Runtime {
             task.branch = Some(branch);
             task.worktree = Some(path);
         }
+        self.record_run(task.id, None);
         self.transition(&mut task, TaskAction::Start)?;
 
         let cwd = task.worktree.clone().expect("worktree set above");
@@ -782,6 +868,7 @@ impl Runtime {
                 return RunOutcome::Failed(format!("could not start '{}': {e}", spec.program));
             }
         };
+        self.record_run(id, child.id());
         let stderr = child.stderr.take().expect("piped stderr");
         let stderr_tail = tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
@@ -885,6 +972,7 @@ impl Runtime {
                 return RunOutcome::Failed(format!("could not start '{}': {e}", spec.program));
             }
         };
+        self.record_run(id, child.id());
 
         let stderr = child.stderr.take().expect("piped stderr");
         let stderr_tail = tokio::spawn(async move {

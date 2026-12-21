@@ -75,6 +75,8 @@ pub async fn run(
     }
     let store = Store::open(&db).context("opening database")?;
     let rt = Runtime::new(Arc::new(store), EventBus::default(), agents.clone());
+    rt.recover(&db.with_file_name("run"))
+        .context("checking for interrupted tasks")?;
 
     let root = repo
         .canonicalize()
