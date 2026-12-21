@@ -1,0 +1,44 @@
+# Halyard
+
+A desktop app that runs several AI coding agents side by side on your repository. You tell an
+orchestrator AI what you want; it splits the work into tasks and hands them to worker agents,
+each in its own git worktree. You follow them on a board, review the changes and decide what
+gets merged.
+
+- **Uses the AI tools you already have:** Claude Code, Grok, Antigravity (`agy`) and GitHub
+  Copilot CLI, with your own accounts. Any of them can be the orchestrator or a worker.
+- **Board, threads and diffs:** see what every agent does, send follow-ups, read the changes.
+- **Merges need your approval** unless you allow automatic ones for a project.
+- **Workspaces:** one orchestrator for several repositories that belong together.
+- **Notes:** write down bugs and ideas; the orchestrator picks them up when they fit.
+
+I build Halyard mainly for my own work and add features as I need them.
+
+## Install
+
+Download the latest build from the Releases page: a `.dmg` for macOS (Apple Silicon and Intel)
+or an `.AppImage` for Linux (x86_64). You also need git and at least one of the AI tools above,
+installed and signed in.
+
+- **macOS** blocks the app at first, because it is not signed with an Apple developer
+  certificate. Open it once, then allow it in System Settings → Privacy & Security.
+- **Linux:** make the file executable (`chmod +x Halyard-*.AppImage`) and start it. It needs a
+  Vulkan driver. The Linux build is new and little tested.
+
+Worker agents run without asking for permission by default. They work in their own worktrees,
+but nothing technically keeps them inside: use Halyard with repositories and agents you trust.
+
+## Build from source
+
+```sh
+scripts/linux-deps.sh   # Debian/Ubuntu only: system libraries
+cargo run --release
+```
+
+`rustup` picks the right Rust version by itself. Packaging, branches and build numbers are
+described in [docs/packaging.md](docs/packaging.md), the user interface in
+[docs/ui-design.md](docs/ui-design.md).
+
+## License
+
+[MIT](LICENSE)
