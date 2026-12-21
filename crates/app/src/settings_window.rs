@@ -98,7 +98,7 @@ impl SettingsWindow {
             section,
             agents: cx.new(|cx| SettingsPanel::new(window, cx)),
             tools: cx.new(|_| ToolsPanel::new()),
-            about: cx.new(|_| AboutPanel),
+            about: cx.new(AboutPanel::new),
         }
     }
 

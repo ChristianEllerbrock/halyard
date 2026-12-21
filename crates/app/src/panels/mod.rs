@@ -19,7 +19,7 @@ mod tools;
 mod workspace_settings;
 mod wrap_up;
 
-pub use about::{AboutPanel, version};
+pub use about::{AboutPanel, build_number, version};
 pub use board::BoardPanel;
 pub use code::CodePanel;
 pub use diff::DiffPanel;

@@ -5,7 +5,7 @@
 - Work happens on `develop` (directly or through feature branches). `main` only gets merges:
   `git switch main && git merge --no-ff develop && git push`.
 - Every push to `main` publishes a release (`.github/workflows/release.yml`): checks, then a
-  universal macOS .dmg and a Linux x86_64 .AppImage, tagged `build-<N>`. Its notes list the
+  universal macOS .dmg and a Linux x86_64 .AppImage and .deb, tagged `build-<N>`. Its notes list the
   commits since the last build.
 - **Build number instead of a version:** N goes up by one with every push to `main`. The
   workflow passes it as `HALYARD_BUILD_NUMBER`; About and `halyard --version` show it with the
@@ -41,9 +41,30 @@ without a build number). The .dmg holds the app and an Applications link to drag
 - **MCP registration:** (claude and copilot need none.) grok and agy are registered with the path of the running binary. After
   moving the app (for example into /Applications), use Settings → AIs → Connect again.
 
+## Updates
+
+`crates/update` finds, downloads and installs new builds; `crates/app/src/updater.rs` is its user
+interface.
+
+- **Check:** 10 s after the start and every 6 hours, `releases/latest` of the GitHub API (the
+  setting `update.check` = `off` stops it). Development builds never check.
+- **What it needs from a release:** the tag `build-<N>`, the file names the packaging scripts
+  give, and the SHA-256 GitHub publishes for each file. Renaming any of these leaves installed
+  builds without updates.
+- **Safety:** https only, only files from this repository's releases, checksum, and the new
+  program must start and print the expected build number before anything is replaced. The
+  packages are not signed with a key of our own: whoever can publish releases in this repository
+  can update every installation.
+- **macOS:** the .app is swapped with the one from the .dmg (the old one comes back if that
+  fails). **AppImage:** the file is replaced. **.deb:** `pkexec apt-get install`, so the system
+  asks for the password. Anywhere else (not writable, started from the .dmg, built from source)
+  the button opens the release page.
+- **Try it:** in a debug build with `HALYARD_BUILD_NUMBER=1`, `HALYARD_UPDATE_URL=http://…`
+  points to a server that answers `/latest` like the GitHub API. Released builds ignore it.
+
 ## License texts
 
-Both packages contain Halyard's `LICENSE` and `THIRD-PARTY-LICENSES.txt`, written while
+All packages contain Halyard's `LICENSE` and `THIRD-PARTY-LICENSES.txt`, written while
 packaging by `scripts/third-party-licenses.py` from the libraries built in for that platform.
 Packaging fails when a library has no license text and declares neither MIT nor Apache-2.0:
 look its license up and teach the script about it.
@@ -52,14 +73,19 @@ Checked on 2026-12-21: everything is MIT, Apache-2.0 or similar, except two libr
 MPL-2.0 (only changes to those libraries must be shared) and, on Linux only, KDE's Wayland
 protocol descriptions under LGPL-2.1 (`wayland-protocols-plasma`, through GPUI).
 
-## Linux (AppImage)
+## Linux (AppImage and .deb)
 
 ```sh
 scripts/package-linux.sh
 ```
 
-Runs on Linux (x86_64 or aarch64) and writes `dist/Halyard-build-<N>-linux-<arch>.AppImage`. Not yet
-built or run on a Linux machine: expect a first round of fixes.
+Runs on Linux (x86_64 or aarch64) and writes `dist/Halyard-build-<N>-linux-<arch>.AppImage`
+and `.deb`. GitHub builds both on Ubuntu 22.04, then installs and starts them (`--version`) on
+22.04 and 24.04. The window has not been tried on a Linux machine yet.
+
+- **.deb:** the same files as in the AppImage, under `/usr`. `dpkg-shlibdeps` finds the packages
+  of the linked libraries; those loaded while running (Vulkan, xkbcommon, Wayland) are listed in
+  the script. Its version is the build number.
 
 - **Build dependencies:** `scripts/linux-deps.sh` installs them on Debian/Ubuntu. At run time GPUI needs Vulkan (Mesa or the GPU
   driver) and an X11 or Wayland session.

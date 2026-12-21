@@ -43,6 +43,7 @@ orch-mcp = { path = "crates/mcp" }
 orch-git = { path = "crates/git" }
 orch-app = { path = "crates/app" }
 orch-runtime = { path = "crates/runtime" }
+orch-update = { path = "crates/update" }
 
 [profile.release]
 opt-level = "z"

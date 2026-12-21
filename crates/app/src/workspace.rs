@@ -10,6 +10,7 @@ use crate::panels::{
 };
 use crate::state::{AppModel, CenterView, Lane, ModelEvent, OpenTarget};
 use crate::tab_menu::CloseTabs;
+use crate::updater::Updater;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Placement;
 use gpui_kit::base::dock::NodeId;
@@ -80,6 +81,8 @@ pub struct Workspace {
     /// "Wrap up, then quit": what is still wrapping up. Halyard quits when the last one
     /// saves its handoff.
     quit_after: Option<BTreeSet<Scope>>,
+    /// Whether that quit is the restart into a new build.
+    quit_to_update: bool,
     error: Option<String>,
     /// The pending layout save (replacing it cancels the previous one).
     save_task: Option<Task<()>>,
@@ -140,6 +143,7 @@ impl Workspace {
             shell: placeholder,
             orchestrator_terms: HashMap::new(),
             quit_after: None,
+            quit_to_update: false,
             error: None,
             save_task: None,
             save_window: None,
@@ -235,6 +239,8 @@ impl Workspace {
             cx.notify();
         })
         .detach();
+        cx.observe(&Updater::global(cx), |_, _, cx| cx.notify())
+            .detach();
         this.sync_project(window, cx);
         this
     }
@@ -1467,8 +1473,65 @@ impl Workspace {
     /// Quit, unless an orchestrator did work since its last wrap-up: then ask
     /// whether to wrap up first. A second Quit while wrap-ups run quits at once.
     fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.quit_after.is_some() {
+        self.ask_quit(false, window, cx);
+    }
+
+    /// "Restart to update": as quitting, but first says so when agents are working.
+    fn request_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let working = self.model.read(cx).working();
+        if working == 0 {
+            self.ask_quit(true, window, cx);
+            return;
+        }
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            let what = if working == 1 {
+                "One task is being worked on. The update stops its agent; Retry on the task \
+                 continues it in the same worktree."
+                    .to_string()
+            } else {
+                format!(
+                    "{working} tasks are being worked on. The update stops their agents; Retry on \
+                     a task continues it in the same worktree."
+                )
+            };
+            alert
+                .title("Update while agents are working?")
+                .child(div().text_sm().child(what))
+                .footer(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("update-later")
+                                .primary()
+                                .label("Later")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(Button::new("update-anyway").label("Update now").on_click(
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let _ = this.update(cx, |this, cx| this.ask_quit(true, window, cx));
+                            },
+                        )),
+                )
+        });
+    }
+
+    fn quit(update: bool, cx: &mut Context<Self>) {
+        if update {
+            Updater::global(cx).update(cx, |u, cx| u.install_and_restart(cx));
+        } else {
             cx.quit();
+        }
+    }
+
+    fn ask_quit(&mut self, update: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quit_after.is_some() {
+            Self::quit(update, cx);
             return;
         }
         let model = self.model.read(cx);
@@ -1478,7 +1541,7 @@ impl Workspace {
             .filter_map(|s| Some((s, model.scope_name(s)?)))
             .collect();
         if due.is_empty() {
-            cx.quit();
+            Self::quit(update, cx);
             return;
         }
         let names = due
@@ -1491,8 +1554,23 @@ impl Workspace {
             let theme = cx.theme().clone();
             let (wrap, quit) = (this.clone(), this.clone());
             let due = due.clone();
+            let (title, then, now, first) = if update {
+                (
+                    "Wrap up before updating?",
+                    "Halyard restarts when it is done.",
+                    "Update now",
+                    "Wrap up, then update",
+                )
+            } else {
+                (
+                    "Wrap up before quitting?",
+                    "Halyard quits when it is done.",
+                    "Quit now",
+                    "Wrap up, then quit",
+                )
+            };
             alert
-                .title("Wrap up before quitting?")
+                .title(title)
                 .child(
                     div()
                         .flex()
@@ -1502,11 +1580,11 @@ impl Workspace {
                         .child(format!(
                             "The orchestrator worked on {names} since the last wrap-up."
                         ))
-                        .child(div().text_color(theme.muted_foreground).child(
+                        .child(div().text_color(theme.muted_foreground).child(format!(
                             "A wrap-up brings the project's docs up to date and saves a \
                                  handoff note that the next orchestrator session starts from. \
-                                 Halyard quits when it is done.",
-                        )),
+                                 {then}"
+                        ))),
                 )
                 .footer(
                     div()
@@ -1519,29 +1597,28 @@ impl Workspace {
                                 .label("Cancel")
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
-                        .child(Button::new("quit-now").label("Quit now").on_click(
-                            move |_, window, cx| {
-                                window.close_dialog(cx);
-                                let _ = quit.update(cx, |_, cx| cx.quit());
-                            },
-                        ))
                         .child(
-                            Button::new("quit-wrap-up")
-                                .primary()
-                                .label("Wrap up, then quit")
+                            Button::new("quit-now")
+                                .label(now)
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
-                                    let due = due.clone();
-                                    let _ = wrap.update(cx, |this, cx| {
-                                        this.quit_after =
-                                            Some(due.iter().map(|(p, _)| *p).collect());
-                                        for (p, _) in &due {
-                                            this.wrap_up(*p, window, cx);
-                                        }
-                                        cx.notify();
-                                    });
+                                    let _ = quit.update(cx, |_, cx| Self::quit(update, cx));
                                 }),
-                        ),
+                        )
+                        .child(Button::new("quit-wrap-up").primary().label(first).on_click(
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let due = due.clone();
+                                let _ = wrap.update(cx, |this, cx| {
+                                    this.quit_to_update = update;
+                                    this.quit_after = Some(due.iter().map(|(p, _)| *p).collect());
+                                    for (p, _) in &due {
+                                        this.wrap_up(*p, window, cx);
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                        )),
                 )
         });
     }
@@ -1552,7 +1629,8 @@ impl Workspace {
         if let Some(waiting) = &mut self.quit_after {
             waiting.remove(&scope);
             if waiting.is_empty() {
-                cx.quit();
+                self.quit_after = None;
+                Self::quit(self.quit_to_update, cx);
             }
         }
     }
@@ -1633,8 +1711,13 @@ impl Workspace {
             })
             .when(!waiting.is_empty(), |el| {
                 el.child(div().text_sm().text_color(theme.warning).child(format!(
-                    "Wrapping up {}\u{2026} Halyard quits when it is done",
-                    waiting.join(", ")
+                    "Wrapping up {}\u{2026} Halyard {} when it is done",
+                    waiting.join(", "),
+                    if self.quit_to_update {
+                        "restarts"
+                    } else {
+                        "quits"
+                    }
                 )))
                 .child(
                     Button::new("quit-now-bar")
@@ -1682,6 +1765,7 @@ impl Workspace {
             .when_some(scope.filter(|_| !started), |el, (scope, _, agent)| {
                 el.child(self.start_button(scope, &agent, cx))
             })
+            .children(crate::updater::toolbar_item(cx))
             .child(
                 Button::new("open-settings")
                     .ghost()
@@ -1735,6 +1819,20 @@ struct MainWorkspace(
     gpui_kit::gpui::AnyWindowHandle,
 );
 impl gpui_kit::gpui::Global for MainWorkspace {}
+
+/// "Restart to update", from any window: ask in the main one, as for Quit.
+pub fn restart_to_update(cx: &mut gpui_kit::gpui::App) {
+    let Some((workspace, handle)) = cx.try_global::<MainWorkspace>().map(|m| (m.0.clone(), m.1))
+    else {
+        return;
+    };
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |_, window, cx| {
+            window.activate_window();
+            workspace.update(cx, |w, cx| w.request_update(window, cx))
+        });
+    });
+}
 
 /// The app menu with About and Quit, and the shortcut to quit. Quit goes through `Workspace::request_quit`,
 /// which may offer a wrap-up first.

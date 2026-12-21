@@ -16,14 +16,21 @@ I build Halyard mainly for my own work and add features as I need them.
 
 ## Install
 
-Download the latest build from the Releases page: a `.dmg` for macOS (Apple Silicon and Intel)
-or an `.AppImage` for Linux (x86_64). You also need git and at least one of the AI tools above,
+Download the latest build from the Releases page: a `.dmg` for macOS (Apple Silicon and Intel),
+a `.deb` for Debian and Ubuntu (22.04 or newer) or an `.AppImage` for other Linux systems (both
+x86_64). You also need git and at least one of the AI tools above,
 installed and signed in.
 
 - **macOS** blocks the app at first, because it is not signed with an Apple developer
   certificate. Open it once, then allow it in System Settings → Privacy & Security.
-- **Linux:** make the file executable (`chmod +x Halyard-*.AppImage`) and start it. It needs a
-  Vulkan driver. The Linux build is new and little tested.
+- **Linux, .deb:** `sudo apt install ./Halyard-*.deb`, then start Halyard from the app menu.
+- **Linux, .AppImage:** make the file executable (`chmod +x Halyard-*.AppImage`) and start it.
+- Linux needs a Vulkan driver. The Linux builds are new and little tested.
+
+**Updates:** Halyard asks GitHub for a newer build when it starts and every 6 hours, and then
+shows "Update to build N" in the title bar. Nothing is downloaded or installed before you click.
+You can turn the check off in Settings → About. Halyard itself sends nothing else anywhere; the AI
+tools it starts talk to their own services.
 
 Worker agents run without asking for permission by default. They work in their own worktrees,
 but nothing technically keeps them inside: use Halyard with repositories and agents you trust.
@@ -45,4 +52,4 @@ described in [docs/packaging.md](docs/packaging.md), the user interface in
 
 The packages contain the license texts of all libraries in Halyard, in
 `THIRD-PARTY-LICENSES.txt` (macOS: `Halyard.app/Contents/Resources`, Linux:
-`usr/share/doc/halyard` inside the AppImage).
+`usr/share/doc/halyard` inside the AppImage, `/usr/share/doc/halyard` with the .deb).

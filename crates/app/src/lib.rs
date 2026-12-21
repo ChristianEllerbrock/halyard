@@ -13,6 +13,7 @@ mod settings_window;
 pub mod state;
 mod stats;
 mod tab_menu;
+mod updater;
 mod window_state;
 mod workspace;
 mod workspace_dialogs;
@@ -43,6 +44,7 @@ pub fn run(open: Option<std::path::PathBuf>) {
                     return;
                 }
             };
+            updater::init(cx);
             // Reopen where the window was left, if that place is still on a display.
             let displays: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
             let window_bounds = window_state::SavedWindow::from_json(
