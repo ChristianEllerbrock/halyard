@@ -1722,7 +1722,7 @@ fn closer<P: Panel>(panel: Entity<P>) -> RemoveTab {
     )
 }
 
-gpui_kit::gpui::actions!(halyard, [Quit]);
+gpui_kit::gpui::actions!(halyard, [About, Quit]);
 
 /// The main window's workspace, for Quit coming from any window (menu, ⌘Q).
 struct MainWorkspace(
@@ -1731,10 +1731,14 @@ struct MainWorkspace(
 );
 impl gpui_kit::gpui::Global for MainWorkspace {}
 
-/// The app menu with Quit, and its shortcut. Quit goes through `Workspace::request_quit`,
+/// The app menu with About and Quit, and the shortcut to quit. Quit goes through `Workspace::request_quit`,
 /// which may offer a wrap-up first.
-pub fn init_quit(cx: &mut gpui_kit::gpui::App) {
+pub fn init_menu(cx: &mut gpui_kit::gpui::App) {
     use gpui_kit::gpui::{KeyBinding, Menu, MenuItem};
+    // Deferred like Quit below: the settings window itself may be the one being updated.
+    cx.on_action(|_: &About, cx| {
+        cx.defer(|cx| crate::settings_window::open_at(crate::settings_window::Section::About, cx));
+    });
     cx.on_action(|_: &Quit, cx| {
         let main = cx.try_global::<MainWorkspace>().map(|m| (m.0.clone(), m.1));
         let Some((workspace, handle)) = main else {
@@ -1761,7 +1765,11 @@ pub fn init_quit(cx: &mut gpui_kit::gpui::App) {
     cx.bind_keys([KeyBinding::new(key, Quit, None)]);
     cx.set_menus([Menu {
         name: "Halyard".into(),
-        items: vec![MenuItem::action("Quit Halyard", Quit)],
+        items: vec![
+            MenuItem::action("About Halyard", About),
+            MenuItem::separator(),
+            MenuItem::action("Quit Halyard", Quit),
+        ],
         disabled: false,
     }]);
 }

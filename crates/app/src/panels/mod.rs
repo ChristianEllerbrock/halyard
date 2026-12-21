@@ -1,5 +1,6 @@
 //! Dock panels.
 
+mod about;
 mod board;
 pub(crate) mod code;
 mod commit_details;
@@ -18,6 +19,7 @@ mod tools;
 mod workspace_settings;
 mod wrap_up;
 
+pub use about::{AboutPanel, version};
 pub use board::BoardPanel;
 pub use code::CodePanel;
 pub use diff::DiffPanel;

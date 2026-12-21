@@ -20,6 +20,7 @@ mod workspace_dialogs;
 use gpui_kit::gpui::{
     App, AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions, px, size,
 };
+pub use panels::version;
 pub use workspace::Workspace;
 
 /// Open the main window and run the app until it quits. `open` is a
@@ -32,7 +33,7 @@ pub fn run(open: Option<std::path::PathBuf>) {
             gpui_kit::init(cx);
             apply_theme(cx);
             panels::init_terminal(cx);
-            workspace::init_quit(cx);
+            workspace::init_menu(cx);
             layout::register(cx);
             let model = match state::AppModel::init(cx) {
                 Ok(m) => m,

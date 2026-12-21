@@ -32,7 +32,7 @@ fn main() -> ExitCode {
     };
     match command {
         Command::Version => {
-            println!("halyard {}", env!("CARGO_PKG_VERSION"));
+            println!("halyard {}", orch_app::version());
             ExitCode::SUCCESS
         }
         Command::Help => {

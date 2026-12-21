@@ -3,14 +3,15 @@
 //! settings live with the project (see `panels/project_settings.rs`), not here.
 
 use crate::format::selection_bg;
-use crate::panels::{SettingsPanel, ToolsPanel};
+use crate::panels::{AboutPanel, SettingsPanel, ToolsPanel};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::TitleBar;
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, AppContext as _, Bounds, Context, Entity, FontWeight, Global, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, WindowBounds, WindowHandle, WindowOptions, div, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FontWeight, Global,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, WindowBounds, WindowOptions,
+    div, px, size,
 };
 
 /// A page of the global settings, listed on the window's left.
@@ -18,21 +19,23 @@ use gpui_kit::gpui::{
 pub enum Section {
     Agents,
     Tools,
+    About,
 }
 
 impl Section {
-    const ALL: [Section; 2] = [Section::Agents, Section::Tools];
+    const ALL: [Section; 3] = [Section::Agents, Section::Tools, Section::About];
 
     fn label(self) -> &'static str {
         match self {
             Section::Agents => "AIs",
             Section::Tools => "Tools",
+            Section::About => "About",
         }
     }
 }
 
-#[derive(Default)]
-struct OpenSettings(Option<WindowHandle<SettingsWindow>>);
+/// The open window and its content (its root view is the kit's, not `SettingsWindow`).
+struct OpenSettings(AnyWindowHandle, WeakEntity<SettingsWindow>);
 
 impl Global for OpenSettings {}
 
@@ -47,12 +50,15 @@ pub fn open_at(section: Section, cx: &mut App) {
 }
 
 fn open_with(section: Option<Section>, cx: &mut App) {
-    if let Some(handle) = cx.try_global::<OpenSettings>().and_then(|g| g.0)
+    let open = cx.try_global::<OpenSettings>().map(|g| (g.0, g.1.clone()));
+    if let Some((handle, view)) = open
         && handle
-            .update(cx, |this, window, cx| {
+            .update(cx, |_, window, cx| {
                 if let Some(section) = section {
-                    this.section = section;
-                    cx.notify();
+                    let _ = view.update(cx, |this, cx| {
+                        this.section = section;
+                        cx.notify();
+                    });
                 }
                 window.activate_window();
             })
@@ -71,8 +77,8 @@ fn open_with(section: Option<Section>, cx: &mut App) {
         cx.new(|cx| SettingsWindow::new(section, window, cx))
     });
     cx.spawn(async move |cx| {
-        if let Ok((handle, _)) = opening.await {
-            cx.update(|cx| cx.set_global(OpenSettings(handle.downcast::<SettingsWindow>())));
+        if let Ok((handle, view)) = opening.await {
+            cx.update(|cx| cx.set_global(OpenSettings(handle, view.downgrade())));
         }
     })
     .detach();
@@ -82,6 +88,7 @@ pub struct SettingsWindow {
     section: Section,
     agents: Entity<SettingsPanel>,
     tools: Entity<ToolsPanel>,
+    about: Entity<AboutPanel>,
 }
 
 impl SettingsWindow {
@@ -91,6 +98,7 @@ impl SettingsWindow {
             section,
             agents: cx.new(|cx| SettingsPanel::new(window, cx)),
             tools: cx.new(|_| ToolsPanel::new()),
+            about: cx.new(|_| AboutPanel),
         }
     }
 
@@ -151,6 +159,7 @@ impl Render for SettingsWindow {
         let content = match self.section {
             Section::Agents => self.agents.clone().into_any_element(),
             Section::Tools => self.tools.clone().into_any_element(),
+            Section::About => self.about.clone().into_any_element(),
         };
         div()
             .size_full()
