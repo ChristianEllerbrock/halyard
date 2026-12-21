@@ -5,7 +5,7 @@
 - Work happens on `develop` (directly or through feature branches). `main` only gets merges:
   `git switch main && git merge --no-ff develop && git push`.
 - Every push to `main` publishes a release (`.github/workflows/release.yml`): checks, then a
-  universal macOS .dmg and a Linux x86_64 .AppImage and .deb, tagged `build-<N>`. Its notes list the
+  macOS .dmg for Apple chips and a Linux x86_64 .AppImage and .deb, tagged `build-<N>`. Its notes list the
   commits since the last build.
 - **Build number instead of a version:** N goes up by one with every push to `main`. The
   workflow passes it as `HALYARD_BUILD_NUMBER`; About and `halyard --version` show it with the
@@ -61,6 +61,10 @@ interface.
   the button opens the release page.
 - **Try it:** in a debug build with `HALYARD_BUILD_NUMBER=1`, `HALYARD_UPDATE_URL=http://…`
   points to a server that answers `/latest` like the GitHub API. Released builds ignore it.
+
+- **macOS:** releases are for Apple chips only since Build 3 (`…-macos-arm64.dmg`). Builds 1 and 2
+  look for `…-macos-universal.dmg`, so on a Mac they only offer the release page: install Build 3
+  by hand once.
 
 ## License texts
 

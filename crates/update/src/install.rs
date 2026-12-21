@@ -76,7 +76,11 @@ impl Install {
     pub(crate) fn package_name(&self, number: u32) -> Option<String> {
         let arch = std::env::consts::ARCH;
         match self {
-            Self::MacApp(_) => Some(format!("Halyard-build-{number}-macos-universal.dmg")),
+            Self::MacApp(_) => {
+                // As `uname -m` says it on a Mac.
+                let arch = if arch == "aarch64" { "arm64" } else { arch };
+                Some(format!("Halyard-build-{number}-macos-{arch}.dmg"))
+            }
             Self::AppImage(_) => Some(format!("Halyard-build-{number}-linux-{arch}.AppImage")),
             Self::Deb => Some(format!("Halyard-build-{number}-linux-{arch}.deb")),
             Self::Manual(_) => None,
@@ -253,6 +257,14 @@ mod tests {
             Install::AppImage(image)
         );
         assert!(matches!(Install::of(exe, None), Install::Manual(_)));
+    }
+
+    #[test]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn names_the_mac_package_like_the_packaging_script() {
+        let app = Install::MacApp("/x/Halyard.app".into());
+        let name = app.package_name(3).unwrap();
+        assert_eq!(name, "Halyard-build-3-macos-arm64.dmg");
     }
 
     #[test]
