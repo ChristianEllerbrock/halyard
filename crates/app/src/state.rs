@@ -9,6 +9,7 @@ use crate::graph_columns::GraphColumns;
 use crate::panels::TerminalPanel;
 use crate::run_clock::RunClock;
 use crate::steps::{Progress, Steps};
+use crate::subagents::Subagents;
 use crate::tab_menu::CloseTabs;
 use anyhow::{Context as _, Result, anyhow};
 use gpui_kit::base::dock::PanelId;
@@ -226,6 +227,7 @@ pub struct AppModel {
     /// How long each task's agent has worked.
     clocks: HashMap<TaskId, RunClock>,
     steps: HashMap<TaskId, Steps>,
+    subagents: HashMap<TaskId, Subagents>,
     /// The Graph tabs' columns (shared, saved in the settings table).
     graph_columns: GraphColumns,
     /// The project whose branch is being switched.
@@ -275,12 +277,14 @@ impl AppModel {
         let mut tasks = HashMap::new();
         let mut clocks: HashMap<TaskId, RunClock> = HashMap::new();
         let mut steps: HashMap<TaskId, Steps> = HashMap::new();
+        let mut subagents: HashMap<TaskId, Subagents> = HashMap::new();
         for p in &projects {
             for t in store.list_tasks(p.id)? {
                 let clock = clocks.entry(t.id).or_default();
                 for e in rt.events(t.id, None).unwrap_or_default() {
                     clock.push(&e);
                     steps.entry(t.id).or_default().push(&e.kind);
+                    subagents.entry(t.id).or_default().push(&e.kind);
                 }
                 tasks.insert(t.id, t);
             }
@@ -325,6 +329,7 @@ impl AppModel {
             terminals: HashMap::new(),
             clocks,
             steps,
+            subagents,
             graph_columns,
             switching: None,
             switch_error: None,
@@ -418,6 +423,7 @@ impl AppModel {
             BusEvent::Agent(e) => {
                 self.clocks.entry(e.task_id).or_default().push(&e);
                 self.steps.entry(e.task_id).or_default().push(&e.kind);
+                self.subagents.entry(e.task_id).or_default().push(&e.kind);
                 cx.emit(ModelEvent::Agent(e))
             }
             BusEvent::MergeRequested { task_id } => cx.emit(ModelEvent::MergeRequested(task_id)),
@@ -501,6 +507,14 @@ impl AppModel {
     /// The step the task's agent last said it is at, if it did in its latest run.
     pub fn progress(&self, task: TaskId) -> Option<&Progress> {
         self.steps.get(&task)?.now()
+    }
+
+    /// What the sub-agents working for the task's agent are for, as far as its CLI tells.
+    pub fn subagents(&self, task: TaskId) -> Vec<&str> {
+        self.subagents
+            .get(&task)
+            .map(|s| s.working())
+            .unwrap_or_default()
     }
 
     /// The model a task runs on, as people know it ("Opus 5.6"): the one it was given, else the
@@ -816,6 +830,7 @@ impl AppModel {
             self.tasks.remove(t);
             self.clocks.remove(t);
             self.steps.remove(t);
+            self.subagents.remove(t);
         }
         self.terminals.remove(&project.into());
         if let Some(s) = self.orchestrators.remove(&project.into()) {

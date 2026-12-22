@@ -66,7 +66,10 @@ impl AgentAdapter for ClaudeAdapter {
 }
 
 #[derive(Default)]
-pub struct ClaudeParser {}
+pub struct ClaudeParser {
+    /// The calls that started a sub-agent; claude reports other background work the same way.
+    subagents: std::collections::HashSet<String>,
+}
 
 fn str_of(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::to_string)
@@ -109,6 +112,25 @@ impl StreamParser for ClaudeParser {
                         session_id,
                         model: str_of(&v, "model"),
                     });
+                }
+            }
+            "system" => {
+                let id = str_of(&v, "tool_use_id").unwrap_or_default();
+                match v.get("subtype").and_then(Value::as_str) {
+                    Some("task_started")
+                        if v.get("task_type").and_then(Value::as_str) == Some("local_agent") =>
+                    {
+                        self.subagents.insert(id.clone());
+                        out.push(AgentEventKind::SubagentStarted { id });
+                    }
+                    Some("task_notification") if self.subagents.remove(&id) => {
+                        out.push(AgentEventKind::SubagentEnded {
+                            id,
+                            success: v.get("status").and_then(Value::as_str) == Some("completed"),
+                            text: str_of(&v, "summary").filter(|t| !t.trim().is_empty()),
+                        });
+                    }
+                    _ => {}
                 }
             }
             "assistant" => {
@@ -165,6 +187,10 @@ impl StreamParser for ClaudeParser {
             }
             _ => {}
         }
-        out
+        // A sub-agent's messages name the call that started it.
+        match str_of(&v, "parent_tool_use_id") {
+            Some(id) => crate::of_subagent(&id, out),
+            None => out,
+        }
     }
 }

@@ -15,6 +15,8 @@ pub enum ToolKind {
     List,
     Fetch,
     Plan,
+    /// Starts a sub-agent.
+    Agent,
     Other,
 }
 
@@ -35,7 +37,7 @@ pub struct ToolInfo {
     pub target: Option<String>,
     /// The file it touches, as the CLI gave it (absolute or relative to the worktree).
     pub path: Option<String>,
-    /// A written file's new content.
+    /// A written file's new content, or what a sub-agent was asked.
     pub content: Option<String>,
     /// An edit's replaced and replacing text.
     pub old: Option<String>,
@@ -91,6 +93,7 @@ pub fn classify(name: &str, input: &Value) -> ToolInfo {
         "webfetch" | "web_fetch" | "websearch" | "web_search" | "read_url_content" => {
             ToolKind::Fetch
         }
+        "agent" | "task" | "spawn_subagent" | "invoke_subagent" => ToolKind::Agent,
         _ if is_plan(name) => ToolKind::Plan,
         _ => ToolKind::Other,
     };
@@ -186,6 +189,11 @@ pub fn classify(name: &str, input: &Value) -> ToolInfo {
                     Some((title, status))
                 })
                 .collect();
+        }
+        ToolKind::Agent => {
+            info.label = "Sub-agent".into();
+            info.content = field(input, &["prompt"]);
+            info.target = field(input, &["description", "name", "prompt"]);
         }
         ToolKind::Other => {
             info.label = name.to_string();
@@ -381,6 +389,12 @@ mod tests {
                 json!({"url": "https://x"}),
                 ToolKind::Fetch,
                 "https://x",
+            ),
+            (
+                "spawn_subagent",
+                json!({"prompt": "Read a.txt and report", "description": "Read a.txt"}),
+                ToolKind::Agent,
+                "Read a.txt",
             ),
         ];
         for (name, input, kind, target) in cases {

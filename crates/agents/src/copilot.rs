@@ -83,6 +83,8 @@ pub struct CopilotParser {
     output_tokens: Option<u64>,
     /// The message of the last `session.error`.
     error: Option<String>,
+    /// The sub-agents by their id, with the call that started each.
+    subagents: std::collections::HashMap<String, String>,
 }
 
 fn str_of(v: &Value, key: &str) -> Option<String> {
@@ -116,20 +118,45 @@ impl StreamParser for CopilotParser {
             }
         };
         let data = v.get("data").unwrap_or(&Value::Null);
+        let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+        let agent = str_of(&v, "agentId");
+        let call = || str_of(data, "toolCallId").unwrap_or_default();
+        match ty {
+            "subagent.started" => {
+                if let Some(agent) = agent {
+                    self.subagents.insert(agent, call());
+                }
+                return vec![AgentEventKind::SubagentStarted { id: call() }];
+            }
+            "subagent.completed" | "subagent.failed" => {
+                return vec![AgentEventKind::SubagentEnded {
+                    id: call(),
+                    success: ty == "subagent.completed",
+                    text: str_of(data, "error"),
+                }];
+            }
+            _ => {}
+        }
+        // What a sub-agent does names it, or the call that started it.
+        let parent = str_of(data, "parentToolCallId")
+            .or_else(|| self.subagents.get(agent.as_deref()?).cloned());
+        let main = agent.is_none() && parent.is_none();
         let mut out = Vec::new();
-        match v.get("type").and_then(Value::as_str).unwrap_or("") {
+        match ty {
+            "session.model_change" if !main => {}
             "session.start" => self.session = str_of(data, "sessionId"),
             // The session we asked for: nothing new to report.
             "session.resume" => self.reported = true,
             "session.model_change" => out.extend(self.report(str_of(data, "newModel"))),
             "assistant.message" => {
-                out.extend(self.report(str_of(data, "model")));
+                if main {
+                    out.extend(self.report(str_of(data, "model")));
+                }
                 if let Some(text) = str_of(data, "reasoningText").filter(|t| !t.trim().is_empty()) {
                     out.push(AgentEventKind::Thinking { text, delta: false });
                 }
                 if let Some(text) = str_of(data, "content").filter(|t| !t.trim().is_empty()) {
-                    // A subagent's messages name the call that started it.
-                    if data.get("parentToolCallId").is_none_or(Value::is_null) {
+                    if main {
                         self.last_text = Some(text.clone());
                     }
                     out.push(AgentEventKind::Text { text, delta: false });
@@ -178,6 +205,9 @@ impl StreamParser for CopilotParser {
             }
             _ => {}
         }
-        out
+        match parent {
+            Some(id) => crate::of_subagent(&id, out),
+            None => out,
+        }
     }
 }

@@ -39,6 +39,8 @@ const TOOL_OUTPUT_MAX: usize = 20_000;
 const OUTPUT_LINES: usize = 14;
 const CONTENT_LINES: usize = 20;
 const DIFF_LINES: usize = 40;
+/// Lines of what a sub-agent was asked, before "Show all".
+const SUBAGENT_PROMPT_LINES: usize = 4;
 /// Lines of a prompt shown before "Show more".
 const PROMPT_LINES: usize = 10;
 
@@ -64,6 +66,8 @@ enum Item {
         open: bool,
         /// Show every line instead of the first few.
         full: bool,
+        /// A sub-agent whose end the CLI reports: its call may end long before it does.
+        reported: bool,
     },
     Result {
         success: bool,
@@ -91,7 +95,7 @@ fn expandable(info: &ToolInfo, output: &Option<String>) -> bool {
         ToolKind::Write => info.content.is_some() || has_output,
         ToolKind::Plan => !info.steps.is_empty(),
         ToolKind::Other => info.raw.is_some() || has_output,
-        ToolKind::Run => true,
+        ToolKind::Run | ToolKind::Agent => true,
         _ => has_output,
     }
 }
@@ -99,10 +103,11 @@ fn expandable(info: &ToolInfo, output: &Option<String>) -> bool {
 pub struct ThreadPanel {
     task: TaskId,
     items: Vec<Item>,
+    /// For each item, the sub-agent's call it belongs to; `None`: the agent's own.
+    parents: Vec<Option<usize>>,
     seen: HashSet<u64>,
     /// Groups of reads/searches the user opened, by their first item.
     open_groups: HashSet<usize>,
-    /// The model the CLI reported for the latest run.
     scroll: ScrollHandle,
     input: Entity<InputState>,
     send_error: Option<String>,
@@ -149,6 +154,7 @@ impl ThreadPanel {
         let mut this = Self {
             task,
             items: Vec::new(),
+            parents: Vec::new(),
             seen: Default::default(),
             open_groups: Default::default(),
             scroll: ScrollHandle::new(),
@@ -257,24 +263,82 @@ impl ThreadPanel {
         if !self.seen.insert(e.seq) {
             return false;
         }
-        match e.kind {
+        self.fold(None, e.kind);
+        true
+    }
+
+    fn add(&mut self, parent: Option<usize>, item: Item) {
+        self.items.push(item);
+        self.parents.push(parent);
+    }
+
+    /// The latest item of the agent, or of the sub-agent at `parent`.
+    fn last_of(&self, parent: Option<usize>) -> Option<usize> {
+        self.parents.iter().rposition(|p| *p == parent)
+    }
+
+    /// The tool call with this id.
+    fn call(&self, call: &str) -> Option<usize> {
+        let is_it = |i: &Item| matches!(i, Item::Tool { id, .. } if id == call);
+        self.items.iter().rposition(is_it)
+    }
+
+    /// Fold what the agent did, or the sub-agent at `parent`.
+    fn fold(&mut self, parent: Option<usize>, kind: AgentEventKind) {
+        let last = self.last_of(parent).map(|ix| &mut self.items[ix]);
+        match kind {
+            AgentEventKind::Subagent { id, event } => {
+                let parent = self.call(&id).or(parent);
+                self.fold(parent, *event);
+            }
+            AgentEventKind::SubagentStarted { id } => {
+                if let Some(ix) = self.call(&id)
+                    && let Item::Tool { reported, .. } = &mut self.items[ix]
+                {
+                    *reported = true;
+                }
+            }
+            AgentEventKind::SubagentEnded { id, success, text } => {
+                let Some(ix) = self.call(&id) else {
+                    return;
+                };
+                if let Item::Tool {
+                    output,
+                    done,
+                    is_error,
+                    ..
+                } = &mut self.items[ix]
+                {
+                    *done = true;
+                    *is_error = !success;
+                    *output = text;
+                }
+            }
             AgentEventKind::SessionStarted { .. } => {}
             AgentEventKind::UserMessage { text } => {
-                self.items.push(Item::User { text, open: false })
+                // A new run: a sub-agent whose end never came is not part of it.
+                for item in &mut self.items {
+                    if let Item::Tool { info, done, .. } = item
+                        && info.kind == ToolKind::Agent
+                    {
+                        *done = true;
+                    }
+                }
+                self.add(parent, Item::User { text, open: false })
             }
-            AgentEventKind::Text { text, delta } => match self.items.last_mut() {
+            AgentEventKind::Text { text, delta } => match last {
                 Some(Item::Assistant(prev)) if delta => prev.push_str(&text),
-                _ => self.items.push(Item::Assistant(text)),
+                _ => self.add(parent, Item::Assistant(text)),
             },
             // Consecutive thinking reads as one block.
-            AgentEventKind::Thinking { text, delta } => match self.items.last_mut() {
+            AgentEventKind::Thinking { text, delta } => match last {
                 Some(Item::Thinking { text: prev, .. }) => {
                     if !delta && !prev.is_empty() && !text.is_empty() {
                         prev.push_str("\n\n");
                     }
                     prev.push_str(&text);
                 }
-                _ => self.items.push(Item::Thinking { text, open: None }),
+                _ => self.add(parent, Item::Thinking { text, open: None }),
             },
             AgentEventKind::ToolStart { id, name, input } => {
                 let info = classify(&name, &input);
@@ -285,15 +349,19 @@ impl ThreadPanel {
                     ToolKind::Plan => true,
                     _ => false,
                 };
-                self.items.push(Item::Tool {
-                    id,
-                    info: Box::new(info),
-                    output: None,
-                    done: false,
-                    is_error: false,
-                    open,
-                    full: false,
-                });
+                self.add(
+                    parent,
+                    Item::Tool {
+                        id,
+                        info: Box::new(info),
+                        output: None,
+                        done: false,
+                        is_error: false,
+                        open,
+                        full: false,
+                        reported: false,
+                    },
+                );
             }
             AgentEventKind::ToolEnd {
                 id,
@@ -301,24 +369,26 @@ impl ThreadPanel {
                 is_error: err,
                 ..
             } => {
-                for it in self.items.iter_mut().rev() {
-                    if let Item::Tool {
-                        id: tid,
+                if let Some(ix) = self.call(&id)
+                    && let Item::Tool {
                         output: out,
                         done,
                         is_error,
                         open,
+                        reported,
                         ..
-                    } = it
-                        && *tid == id
-                    {
-                        *out = output.map(|o| truncate(&clean_output(&o), TOOL_OUTPUT_MAX));
-                        *done = true;
-                        *is_error = err;
-                        if err {
-                            *open = true;
-                        }
-                        break;
+                    } = &mut self.items[ix]
+                {
+                    // What this call returned says only that a sub-agent was started, or
+                    // repeats its report in the words meant for the agent.
+                    if *reported && !err {
+                        return;
+                    }
+                    *out = output.map(|o| truncate(&clean_output(&o), TOOL_OUTPUT_MAX));
+                    *done = true;
+                    *is_error = err;
+                    if err {
+                        *open = true;
                     }
                 }
             }
@@ -331,15 +401,17 @@ impl ThreadPanel {
             } => {
                 let tokens = (input_tokens.is_some() || output_tokens.is_some())
                     .then(|| input_tokens.unwrap_or(0) + output_tokens.unwrap_or(0));
-                self.items.push(Item::Result {
-                    success,
-                    cost_usd,
-                    tokens,
-                });
+                self.add(
+                    parent,
+                    Item::Result {
+                        success,
+                        cost_usd,
+                        tokens,
+                    },
+                );
             }
-            AgentEventKind::Error { message } => self.items.push(Item::Error(message)),
+            AgentEventKind::Error { message } => self.add(parent, Item::Error(message)),
         }
-        true
     }
 
     /// Whether the task's agent is working now.
@@ -352,7 +424,7 @@ impl ThreadPanel {
 
     /// Whether the thinking at `ix` shows its text (see `Item::Thinking`).
     fn thinking_open(&self, ix: usize, open: Option<bool>, cx: &App) -> bool {
-        open.unwrap_or_else(|| ix + 1 == self.items.len() && self.running(cx))
+        open.unwrap_or_else(|| self.last_of(self.parents[ix]) == Some(ix) && self.running(cx))
     }
 
     fn toggle(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -711,6 +783,7 @@ impl ThreadPanel {
         output: Option<&str>,
         is_error: bool,
         full: bool,
+        places: &Places,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -762,6 +835,9 @@ impl ThreadPanel {
                 cx,
             ),
             ToolKind::Plan => Self::plan_block(info, theme),
+            ToolKind::Agent => {
+                self.subagent_body(ix, info, output, is_error, full, places, theme, cx)
+            }
             ToolKind::Other if info.raw.is_some() => {
                 let raw = self.text_block(
                     ix,
@@ -785,6 +861,105 @@ impl ThreadPanel {
             _ => self.text_block(ix, output?, OUTPUT_LINES, full, is_error, theme, cx),
         };
         Some(body)
+    }
+
+    /// The items of the agent, or of the sub-agent at `parent`.
+    fn items_of(&self, parent: Option<usize>) -> Vec<usize> {
+        (0..self.items.len())
+            .filter(|ix| self.parents[*ix] == parent)
+            .collect()
+    }
+
+    /// At the right of a sub-agent's line: the tool it uses now, or how many it used.
+    fn subagent_doing(&self, ix: usize, working: bool) -> Option<String> {
+        let mut tools = self.items_of(Some(ix)).into_iter().filter_map(|i| {
+            let Item::Tool { info, .. } = &self.items[i] else {
+                return None;
+            };
+            Some(info)
+        });
+        if !working {
+            return match tools.count() {
+                0 => None,
+                1 => Some("1 tool call".into()),
+                n => Some(format!("{n} tool calls")),
+            };
+        }
+        let info = tools.next_back()?;
+        let target = info.target.as_deref().unwrap_or_default();
+        let target = match info.path.as_deref() {
+            Some(path) if path == target => path.rsplit('/').next().unwrap_or(path),
+            _ => target,
+        };
+        Some(truncate(format!("{} {target}", info.label).trim(), 40))
+    }
+
+    /// A sub-agent's line opened: what it was asked, what it did, and its report.
+    #[allow(clippy::too_many_arguments)]
+    fn subagent_body(
+        &self,
+        ix: usize,
+        info: &ToolInfo,
+        report: Option<&str>,
+        is_error: bool,
+        full: bool,
+        places: &Places,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let prompt = info
+            .content
+            .as_deref()
+            .map(|p| self.text_block(ix, p, SUBAGENT_PROMPT_LINES, full, false, theme, cx));
+        let items = self.items_of(Some(ix));
+        // Some CLIs send the report as its last message, too.
+        let said = items.last().and_then(|i| match &self.items[*i] {
+            Item::Assistant(text) => Some(text.trim()),
+            _ => None,
+        });
+        let report = report.filter(|r| Some(r.trim()) != said).map(|r| {
+            if is_error {
+                self.text_block(ix, r, OUTPUT_LINES, true, true, theme, cx)
+            } else {
+                TextView::markdown(("report", ix), r.to_string()).into_any_element()
+            }
+        });
+        let list = self.list(&items, places, theme, cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pl_3()
+            .border_l_1()
+            .border_color(theme.border)
+            .children(prompt)
+            .children(list)
+            .children(report)
+            .into_any_element()
+    }
+
+    /// The items at `ixs`, runs of reads and searches folded into one line.
+    fn list(
+        &self,
+        ixs: &[usize],
+        places: &Places,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut els = Vec::new();
+        let mut at = 0;
+        while at < ixs.len() {
+            let quiet = ixs[at..].iter().take_while(|i| self.quiet(**i).is_some());
+            let n = quiet.count();
+            if n >= 2 {
+                els.push(self.group(&ixs[at..at + n], places, theme, cx));
+                at += n;
+                continue;
+            }
+            els.extend(self.item(ixs[at], places, theme, cx));
+            at += 1;
+        }
+        els
     }
 
     /// One tool call: a compact line, and below it what it did when opened.
@@ -812,6 +987,7 @@ impl ThreadPanel {
             ToolKind::List => IconName::FolderSearch,
             ToolKind::Fetch => IconName::Globe,
             ToolKind::Plan => IconName::ListTodo,
+            ToolKind::Agent => IconName::Bot,
             ToolKind::Other => IconName::Wrench,
         };
         let is_path = info.path.is_some() && info.target == info.path;
@@ -826,6 +1002,10 @@ impl ThreadPanel {
         let hover = theme.list_hover;
         let model = AppModel::global(cx);
         let link = theme.link;
+        let is_agent = info.kind == ToolKind::Agent;
+        // One whose end never came is not working on after the task's run.
+        let working = !done && (!is_agent || self.running(cx));
+        let doing = is_agent.then(|| self.subagent_doing(ix, working)).flatten();
         let row = line_row(("tool", ix), theme)
             .when(can_open, |d| {
                 d.cursor_pointer()
@@ -867,7 +1047,16 @@ impl ThreadPanel {
                 })
             })
             .child(div().flex_1())
-            .when(!done, |d| {
+            .when_some(doing, |d, text| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(text),
+                )
+            })
+            .when(working, |d| {
                 d.child(crate::format::spinner(theme.muted_foreground))
             })
             .when(is_error, |d| {
@@ -878,7 +1067,7 @@ impl ThreadPanel {
                 )
             });
         let body = (open && can_open)
-            .then(|| self.tool_body(ix, info, output, is_error, full, theme, cx))
+            .then(|| self.tool_body(ix, info, output, is_error, full, places, theme, cx))
             .flatten();
         div()
             .flex()
@@ -1038,19 +1227,20 @@ impl ThreadPanel {
         }
     }
 
-    /// A run of two or more reads/searches from `first` to `end` as one line.
+    /// Two or more reads/searches in a row as one line.
     fn group(
         &self,
-        first: usize,
-        end: usize,
+        ixs: &[usize],
         places: &Places,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let kinds: Vec<ToolKind> = (first..end).filter_map(|i| self.quiet(i)).collect();
+        let first = ixs[0];
+        let kinds: Vec<ToolKind> = ixs.iter().filter_map(|i| self.quiet(*i)).collect();
         let open = self.open_groups.contains(&first);
-        let running =
-            (first..end).any(|i| matches!(&self.items[i], Item::Tool { done: false, .. }));
+        let running = ixs
+            .iter()
+            .any(|i| matches!(&self.items[*i], Item::Tool { done: false, .. }));
         let hover = theme.list_hover;
         let row = line_row(("group", first), theme)
             .cursor_pointer()
@@ -1070,8 +1260,8 @@ impl ThreadPanel {
         let mut el = div().flex().flex_col().gap_1().child(row);
         if open {
             let mut inner = div().flex().flex_col().gap_1().pl(zpx(22.));
-            for i in first..end {
-                if let Some(item) = self.item(i, places, theme, cx) {
+            for i in ixs {
+                if let Some(item) = self.item(*i, places, theme, cx) {
                     inner = inner.child(item);
                 }
             }
@@ -1204,23 +1394,15 @@ impl Render for ThreadPanel {
             project: task.as_ref().map(|t| t.project_id),
         };
 
-        let mut list = div().w_full().flex().flex_col().gap_2().px_3().py_3();
-        let mut ix = 0;
-        while ix < self.items.len() {
-            let mut end = ix;
-            while self.quiet(end).is_some() {
-                end += 1;
-            }
-            if end - ix >= 2 {
-                list = list.child(self.group(ix, end, &places, &theme, cx));
-                ix = end;
-                continue;
-            }
-            if let Some(el) = self.item(ix, &places, &theme, cx) {
-                list = list.child(el);
-            }
-            ix += 1;
-        }
+        let own = self.items_of(None);
+        let list = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_3()
+            .py_3()
+            .children(self.list(&own, &places, &theme, cx));
 
         let red = theme.danger;
         let footer = div()

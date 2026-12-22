@@ -324,6 +324,23 @@ pub enum AgentEventKind {
         output: Option<String>,
         is_error: bool,
     },
+    /// Something a sub-agent did; `id` is the tool call that started it. Kept apart, so that
+    /// its messages are never taken for the agent's own.
+    Subagent {
+        id: String,
+        event: Box<AgentEventKind>,
+    },
+    /// The CLI reports when the sub-agent of tool call `id` ends: `SubagentEnded` follows. The
+    /// call itself may end at once (a sub-agent in the background).
+    SubagentStarted {
+        id: String,
+    },
+    /// `text` is the sub-agent's report, if the CLI gave one.
+    SubagentEnded {
+        id: String,
+        success: bool,
+        text: Option<String>,
+    },
     /// The run finished. `text` is the final answer.
     Result {
         success: bool,

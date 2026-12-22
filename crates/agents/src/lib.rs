@@ -82,6 +82,15 @@ pub trait AgentAdapter: Send + Sync {
     }
 }
 
+/// `events` as those of the sub-agent that tool call `id` started.
+fn of_subagent(id: &str, events: Vec<AgentEventKind>) -> Vec<AgentEventKind> {
+    let wrap = |event| AgentEventKind::Subagent {
+        id: id.to_string(),
+        event: Box::new(event),
+    };
+    events.into_iter().map(wrap).collect()
+}
+
 /// `spec` for a question that needs no changes: no blanket approval, and only tools that read
 /// files. In a run without a terminal every CLI refuses what would need an approval.
 pub fn read_only(spec: &AgentSpec) -> AgentSpec {
