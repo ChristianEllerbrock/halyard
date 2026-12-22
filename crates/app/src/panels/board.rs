@@ -402,6 +402,12 @@ impl BoardPanel {
             meta.push(fmt_tokens(t));
         }
 
+        // How long the agent of a working task has worked: the same clock as in the sidebar.
+        let worked = (lane == Lane::Working)
+            .then(|| self.model.read(cx).run_time(id))
+            .flatten()
+            .map(|(secs, _)| crate::run_clock::fmt_exact(secs));
+
         let body = div()
             .flex()
             .flex_col()
@@ -463,7 +469,7 @@ impl BoardPanel {
                         ),
                 )
             })
-            .when(!meta.is_empty(), |el| {
+            .when(!meta.is_empty() || worked.is_some(), |el| {
                 el.child(
                     div()
                         .flex()
@@ -472,7 +478,14 @@ impl BoardPanel {
                         .pl(zpx(28.))
                         .text_xs()
                         .text_color(muted)
-                        .children(meta),
+                        .children(meta)
+                        .children(worked.map(|time| {
+                            div()
+                                .flex_none()
+                                .ml_auto()
+                                .text_color(theme.foreground)
+                                .child(time)
+                        })),
                 )
             })
             // Tasks linked across repositories: how far their merges are.

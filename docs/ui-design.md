@@ -27,7 +27,7 @@ These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (ag
   - **Done** = Done or Cancelled. A footer bar ("Done" with a count, Archive icon) toggles the Done lane, which shows the 10 most recent.
 - Each lane header has a colored dot (muted, blue, red, amber, green), the title and the count.
 - **Cards** show one unit of work, in a rounded, bordered card:
-  - Body: an agent avatar (one letter on a color picked from the agent name), the number pill, the title (two lines at most, ending in "…" when cut), the branch in mono font, and a meta row with the model and the cost or tokens.
+  - Body: an agent avatar (one letter on a color picked from the agent name), the number pill, the title (two lines at most, ending in "…" when cut), the branch in mono font, and a meta row with the model and the cost or tokens. While the task is worked on, that row shows on its right how long the agent has worked, to the second ("1h 5m 12s"; the same clock as in the sidebar: all runs of the task added up).
   - Footer: a status line colored by the lane, with an icon, and the time ("now", "5m ago", "2h ago", "3d ago"). For Working tasks the status is the **live activity** ("Editing main.rs", "Running cargo test", "Planning") and the time is the last activity. Other lanes show "Awaiting review", "Merge requested", "Merged", the first line of the error, and so on.
   - Ready-to-merge cards carry a green Merge button and a Decline button.
   - Failed cards have a red tint and border; Ready-to-merge cards have a green border. A selected card uses the standard selection highlight and has no hover effect.

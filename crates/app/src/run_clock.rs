@@ -88,6 +88,16 @@ pub fn fmt_duration(secs: i64) -> String {
     }
 }
 
+/// As [`fmt_duration`], but with the seconds after an hour too: "2h 5m 7s".
+pub fn fmt_exact(secs: i64) -> String {
+    let s = secs.max(0);
+    if s < 3600 {
+        fmt_duration(s)
+    } else {
+        format!("{}h {}m {}s", s / 3600, (s % 3600) / 60, s % 60)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +146,8 @@ mod tests {
         assert_eq!(fmt_duration(9), "9s");
         assert_eq!(fmt_duration(72), "1m 12s");
         assert_eq!(fmt_duration(7500), "2h 5m");
+        assert_eq!(fmt_exact(72), "1m 12s");
+        assert_eq!(fmt_exact(7507), "2h 5m 7s");
     }
 
     #[test]
