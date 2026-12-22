@@ -5,7 +5,7 @@ mod fetch;
 mod history;
 mod staging;
 
-pub use branches::{Branches, SwitchTo};
+pub use branches::{Branches, ResetMode, ResetUndo, SwitchTo};
 pub use fetch::{FetchError, FetchInfo};
 pub use history::{CommitDetails, FileChange, GraphCommit, RefKind, RefLabel};
 pub use staging::WorkingState;

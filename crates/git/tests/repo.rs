@@ -1,6 +1,6 @@
 //! Integration tests against real temporary git repositories.
 
-use orch_git::{GitError, MergeOutcome, Repo, SwitchTo};
+use orch_git::{GitError, MergeOutcome, Repo, ResetMode, SwitchTo};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -766,4 +766,106 @@ fn fetch_moves_only_the_remote_branches() {
     );
     assert!(matches!(repo.fetch(), Err(orch_git::FetchError::Other(_))));
     assert_eq!(repo.fetch_info().unwrap().last, None);
+}
+
+#[test]
+fn resets_the_current_branch_in_three_ways() {
+    let (dir, repo) = temp_repo();
+    let git = |args: &[&str]| sh(&dir.0, args);
+    let branch = repo.current_branch().unwrap();
+    fs::write(dir.0.join("f.txt"), "one\n").unwrap();
+    let first = repo.commit_all(repo.root(), "one").unwrap().unwrap();
+    fs::write(dir.0.join("f.txt"), "two\n").unwrap();
+    let second = repo.commit_all(repo.root(), "two").unwrap().unwrap();
+    assert_eq!(repo.commits_after(&first).unwrap(), 1);
+    let state = || {
+        let status = repo.status(repo.root()).unwrap();
+        let text = fs::read_to_string(dir.0.join("f.txt")).unwrap();
+        (status.first().map(|s| (s.index, s.worktree)), text)
+    };
+
+    repo.reset(&branch, &first, ResetMode::Soft).unwrap();
+    assert_eq!(state(), (Some(('M', ' ')), "two\n".into()));
+    repo.reset(&branch, &first, ResetMode::Mixed).unwrap();
+    assert_eq!(state(), (Some((' ', 'M')), "two\n".into()));
+    repo.reset(&branch, &first, ResetMode::Hard).unwrap();
+    assert_eq!(state(), (None, "one\n".into()));
+    // Forward again works, too.
+    repo.reset(&branch, &second, ResetMode::Hard).unwrap();
+    assert_eq!(state(), (None, "two\n".into()));
+
+    // Another branch was checked out since the menu was opened.
+    git(&["switch", "-q", "-c", "other"]);
+    assert!(repo.reset(&branch, &first, ResetMode::Hard).is_err());
+    assert_eq!(state(), (None, "two\n".into()));
+}
+
+#[test]
+fn a_reset_can_be_undone() {
+    let (dir, repo) = temp_repo();
+    let f = dir.0.join("f.txt");
+    let first = repo.head_commit().unwrap();
+    fs::write(&f, "one\n").unwrap();
+    let second = repo.commit_all(repo.root(), "one").unwrap().unwrap();
+    // One change staged, a newer one not.
+    fs::write(&f, "staged\n").unwrap();
+    sh(&dir.0, &["add", "f.txt"]);
+    fs::write(&f, "mine\n").unwrap();
+    let state = || {
+        let status = repo.status(repo.root()).unwrap();
+        let codes: Vec<_> = status.iter().map(|s| (s.index, s.worktree)).collect();
+        (
+            repo.head_commit().unwrap(),
+            codes,
+            fs::read_to_string(&f).ok(),
+        )
+    };
+    let before = state();
+    assert_eq!(before.1, [('M', 'M')]);
+    for mode in [ResetMode::Soft, ResetMode::Mixed, ResetMode::Hard] {
+        let undo = repo.reset("main", &first, mode).unwrap().unwrap();
+        assert_ne!(state(), before);
+        repo.undo_reset(&undo).unwrap();
+        assert_eq!(state(), before, "{mode:?}");
+    }
+
+    // A discarded new file whose name is taken by now: nothing changes, and it works later.
+    let g = dir.0.join("g.txt");
+    fs::write(&g, "g\n").unwrap();
+    sh(&dir.0, &["add", "g.txt"]);
+    let before = state();
+    let undo = repo
+        .reset("main", &first, ResetMode::Hard)
+        .unwrap()
+        .unwrap();
+    fs::write(&g, "other\n").unwrap();
+    assert!(repo.undo_reset(&undo).is_err());
+    assert_eq!(repo.head_commit().unwrap(), first);
+    assert_eq!(fs::read_to_string(&g).unwrap(), "other\n");
+    fs::remove_file(&g).unwrap();
+    repo.undo_reset(&undo).unwrap();
+    assert_eq!(state(), before);
+    sh(&dir.0, &["rm", "-qf", "g.txt"]);
+
+    // Newer changes are not overwritten.
+    let undo = repo
+        .reset("main", &first, ResetMode::Hard)
+        .unwrap()
+        .unwrap();
+    fs::write(&f, "new file\n").unwrap();
+    assert!(repo.undo_reset(&undo).is_err());
+    assert_eq!(fs::read_to_string(&f).unwrap(), "new file\n");
+    fs::remove_file(&f).unwrap();
+    fs::write(dir.0.join("a.txt"), "newer\n").unwrap();
+    assert!(repo.undo_reset(&undo).is_err());
+    // Nor is a branch that moved on.
+    repo.commit_all(repo.root(), "newer").unwrap();
+    assert!(repo.undo_reset(&undo).is_err());
+
+    // Nothing to undo.
+    let head = repo.head_commit().unwrap();
+    for mode in [ResetMode::Soft, ResetMode::Mixed, ResetMode::Hard] {
+        assert_eq!(repo.reset("main", &head, mode).unwrap(), None);
+    }
+    assert_ne!(head, second);
 }

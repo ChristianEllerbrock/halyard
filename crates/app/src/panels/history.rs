@@ -633,7 +633,14 @@ impl Render for HistoryPanel {
             Load::Ready if self.rows.is_empty() => Some(("No commits yet", theme.muted_foreground)),
             Load::Ready => None,
         };
-        let root = root.children(crate::fetch::bar(self.project, &self.fetch, cx));
+        let reset = self.commits.iter().find_map(|c| {
+            let current = |r: &&RefLabel| r.kind == RefKind::Local { current: true };
+            let branch = c.refs.iter().find(current)?;
+            self.model
+                .read(cx)
+                .last_reset(self.project, &branch.name, &c.id)
+        });
+        let root = root.children(crate::fetch::bar(self.project, &self.fetch, reset, cx));
         if let Some((text, color)) = status {
             return root.child(div().p_4().text_sm().text_color(color).child(text));
         }
@@ -761,6 +768,12 @@ impl Render for HistoryPanel {
                             .gap_1();
                         let refs: &[RefLabel] = commit.as_ref().map_or(&[], |c| &c.refs);
                         let targets = checkouts(refs, &this.commits);
+                        let current = this
+                            .commits
+                            .iter()
+                            .flat_map(|c| &c.refs)
+                            .find(|r| r.kind == RefKind::Local { current: true })
+                            .map(|r| r.name.clone());
                         let pill = |r: &RefLabel| RefPill {
                             label: r.clone(),
                             task: matches!(r.kind, RefKind::Local { .. })
@@ -942,8 +955,14 @@ impl Render for HistoryPanel {
                         let Some(c) = commit else {
                             return line.into_any_element();
                         };
+                        let reset = current.map(|branch| crate::reset::Target {
+                            project,
+                            branch,
+                            commit: c.id.clone(),
+                            short: c.short.clone(),
+                        });
                         let about = (c.id, c.short, c.subject);
-                        line.context_menu(move |mut menu, _, _| {
+                        line.context_menu(move |mut menu, window, cx| {
                             let about = about.clone();
                             menu = menu.item(
                                 PopupMenuItem::new("Explain")
@@ -966,6 +985,15 @@ impl Render for HistoryPanel {
                                                 m.switch_branch(project, to, cx)
                                             });
                                         }),
+                                );
+                            }
+                            if let Some(reset) = reset.clone() {
+                                menu = menu.separator().submenu_with_icon(
+                                    Some(IconName::RotateCcw.into()),
+                                    format!("Reset {} to this commit", reset.branch),
+                                    window,
+                                    cx,
+                                    move |menu, _, _| crate::reset::menu(menu, &reset),
                                 );
                             }
                             menu

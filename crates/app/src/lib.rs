@@ -12,6 +12,7 @@ mod layout;
 mod links;
 mod note_dialog;
 mod panels;
+mod reset;
 mod run_clock;
 mod settings_dialog;
 pub mod state;
@@ -130,12 +131,14 @@ gpui_kit::assets::icon_assets!(
         LoaderCircle,
         PanelTop,
         Pencil,
+        RotateCcw,
         Rows2,
         Send,
         Sparkles,
         SquareKanban,
         StickyNote,
         Trash,
+        Undo2,
         ChartColumn,
         Wrench
     ]

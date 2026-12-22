@@ -6,6 +6,7 @@ What changed for the people who use Halyard, newest build first. New entries go 
 ## Next build
 
 - **Explain a commit:** right-click it in the Graph and choose Explain. The AI you chose as orchestrator describes in a dialog what the commit changes and why.
+- **Reset a branch:** right-click a commit in the Graph to reset the branch you are on to it: soft, mixed or hard. Hard asks first and says what would be lost. "Undo reset" above the Graph takes it back, with discarded changes.
 - **Footer:** how many tasks are working or need you, with their cost and tokens, now stands at the bottom left instead of in the title bar.
 - **Shell:** every project has its own shell, which starts in the project's folder instead of your home folder and keeps running while you look at another project.
 

@@ -12,7 +12,7 @@ use gpui_kit::gpui::{
     div,
 };
 use orch_core::model::ProjectId;
-use orch_git::{FetchError, FetchInfo, Repo};
+use orch_git::{FetchError, FetchInfo, Repo, ResetUndo};
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 
@@ -190,11 +190,33 @@ fn explain(error: &FetchError) -> String {
 }
 
 /// The bar above a Graph: the Fetch button, and when the last fetch was or why it failed.
-/// Nothing for a repository without remotes.
-pub fn bar(project: ProjectId, info: &FetchInfo, cx: &App) -> Option<impl IntoElement + use<>> {
-    if !info.has_remotes {
+/// On the right "Undo reset" for the last reset, if it can be undone. Nothing for a repository
+/// without either.
+pub fn bar(
+    project: ProjectId,
+    info: &FetchInfo,
+    reset: Option<&ResetUndo>,
+    cx: &App,
+) -> Option<impl IntoElement + use<>> {
+    if !info.has_remotes && reset.is_none() {
         return None;
     }
+    let undo = reset.map(|r| {
+        let short: String = r.from.chars().take(7).collect();
+        Button::new("undo-reset")
+            .ghost()
+            .xsmall()
+            .icon(IconName::Undo2)
+            .label("Undo reset")
+            .tooltip(format!(
+                "Put {} back to {short}, as before the reset",
+                r.branch
+            ))
+            .disabled(AppModel::global(cx).read(cx).switching().is_some())
+            .on_click(move |_, _, cx| {
+                AppModel::global(cx).update(cx, |m, cx| m.undo_reset(project, cx))
+            })
+    });
     let theme = cx.theme();
     let fetcher = Fetcher::global(cx);
     let fetcher = fetcher.read(cx);
@@ -227,7 +249,7 @@ pub fn bar(project: ProjectId, info: &FetchInfo, cx: &App) -> Option<impl IntoEl
             .border_b_1()
             .border_color(theme.border)
             .text_xs()
-            .child(
+            .children(info.has_remotes.then(|| {
                 Button::new("fetch")
                     .ghost()
                     .xsmall()
@@ -237,9 +259,17 @@ pub fn bar(project: ProjectId, info: &FetchInfo, cx: &App) -> Option<impl IntoEl
                     .disabled(running)
                     .on_click(move |_, _, cx| {
                         Fetcher::global(cx).update(cx, |f, cx| f.fetch(project, cx))
-                    }),
+                    })
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(color)
+                    .child(text),
             )
-            .child(div().min_w_0().truncate().text_color(color).child(text)),
+            .children(undo),
     )
 }
 

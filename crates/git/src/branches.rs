@@ -1,6 +1,6 @@
 //! The branches of a repository and switching its main working tree between them.
 
-use crate::{Repo, Result, git};
+use crate::{GitError, Repo, Result, git};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Branches {
@@ -69,4 +69,114 @@ impl Repo {
         git(self.root(), &args)?;
         Ok(())
     }
+
+    /// Move `branch` to `commit`. Refuses when it is no longer the branch checked out: that one
+    /// would be moved instead. Gives what `undo_reset` needs; `None` when nothing changed, or
+    /// when git can't keep the state before (files with merge conflicts).
+    pub fn reset(&self, branch: &str, commit: &str, mode: ResetMode) -> Result<Option<ResetUndo>> {
+        self.check_branch(branch)?;
+        let from = self.head_commit()?;
+        let line = |args: &[&str]| git(self.root(), args).map(|s| s.trim().to_string());
+        // Taken before the reset; both only add objects and touch no file.
+        let (flag, kept) = match mode {
+            ResetMode::Soft => ("--soft", Ok(String::new())),
+            ResetMode::Mixed => ("--mixed", line(&["write-tree"])),
+            ResetMode::Hard => ("--hard", line(&["stash", "create"])),
+        };
+        git(self.root(), &["reset", "-q", flag, commit, "--"])?;
+        let to = self.head_commit()?;
+        let Ok(kept) = kept else { return Ok(None) };
+        let same = from == to
+            && match mode {
+                ResetMode::Mixed => line(&["write-tree"]).is_ok_and(|now| now == kept),
+                _ => kept.is_empty(),
+            };
+        Ok((!same).then(|| ResetUndo {
+            branch: branch.to_string(),
+            from,
+            to,
+            mode,
+            kept,
+        }))
+    }
+
+    /// Put the branch, and what the reset changed besides, back. Refuses when the branch moved on
+    /// since, or when it would run into newer uncommitted changes.
+    pub fn undo_reset(&self, undo: &ResetUndo) -> Result<()> {
+        self.check_branch(&undo.branch)?;
+        if self.head_commit()? != undo.to {
+            return Err(GitError::Refused(format!(
+                "\"{}\" has moved on since the reset.",
+                undo.branch
+            )));
+        }
+        let run = |args: &[&str]| git(self.root(), args).map(|_| ());
+        match undo.mode {
+            ResetMode::Soft => run(&["reset", "-q", "--soft", &undo.from, "--"]),
+            ResetMode::Mixed => {
+                run(&["reset", "-q", "--soft", &undo.from, "--"])?;
+                run(&["read-tree", &undo.kept])
+            }
+            ResetMode::Hard => {
+                let changed = self.status(self.root())?;
+                if changed.iter().any(|f| f.index != '?') {
+                    return Err(GitError::Refused(
+                        "There are new uncommitted changes since the reset. Commit or discard \
+                         them first."
+                            .into(),
+                    ));
+                }
+                // Unlike --hard, this never overwrites a file git does not know.
+                run(&["reset", "-q", "--keep", &undo.from, "--"])?;
+                if undo.kept.is_empty() {
+                    return Ok(());
+                }
+                run(&["stash", "apply", "-q", "--index", &undo.kept]).inspect_err(|_| {
+                    // E.g. a new file is in the way: as before, so that it can be tried again.
+                    let _ = run(&["reset", "-q", "--keep", &undo.to, "--"]);
+                })
+            }
+        }
+    }
+
+    fn check_branch(&self, branch: &str) -> Result<()> {
+        let current = self.current_branch()?;
+        if current != branch {
+            return Err(GitError::Refused(format!(
+                "The branch checked out is \"{current}\" now, not \"{branch}\"."
+            )));
+        }
+        Ok(())
+    }
+
+    /// How many commits the branch checked out loses when it is reset to `commit`.
+    pub fn commits_after(&self, commit: &str) -> Result<usize> {
+        let range = format!("{commit}..HEAD");
+        let n = git(self.root(), &["rev-list", "--count", &range, "--"])?;
+        n.trim().parse().map_err(|_| GitError::Parse(n))
+    }
+}
+
+/// How to take a reset back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetUndo {
+    pub branch: String,
+    /// The commits the branch was on before and after the reset.
+    pub from: String,
+    pub to: String,
+    mode: ResetMode,
+    /// Mixed: the tree of the index before. Hard: the uncommitted changes as a stash commit that
+    /// is not in the stash list; empty if there were none.
+    kept: String,
+}
+
+/// What a reset does with the changes after the commit and those not committed yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetMode {
+    /// They stay, staged.
+    Soft,
+    /// They stay in the files, unstaged.
+    Mixed,
+    /// They are gone.
+    Hard,
 }

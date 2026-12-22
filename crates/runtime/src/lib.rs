@@ -18,7 +18,7 @@ use orch_core::model::{
 };
 use orch_core::store::{Run, Store};
 use orch_core::task_engine::{self, TaskAction};
-use orch_git::{Branches, MergeOutcome, Repo, SwitchTo};
+use orch_git::{Branches, MergeOutcome, Repo, ResetMode, ResetUndo, SwitchTo};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -1348,6 +1348,40 @@ impl Runtime {
         Ok(())
     }
 
+    /// Move the branch checked out in the project folder to a commit.
+    pub fn reset_branch(
+        &self,
+        project: ProjectId,
+        branch: &str,
+        commit: &str,
+        mode: ResetMode,
+    ) -> Result<Option<ResetUndo>> {
+        let repo = Repo::open(&self.project(project)?.root)?;
+        let _tree = self.tree_lock.lock().expect("tree lock");
+        Ok(repo.reset(branch, commit, mode)?)
+    }
+
+    pub fn undo_reset(&self, project: ProjectId, undo: &ResetUndo) -> Result<()> {
+        let repo = Repo::open(&self.project(project)?.root)?;
+        let _tree = self.tree_lock.lock().expect("tree lock");
+        repo.undo_reset(undo)?;
+        Ok(())
+    }
+
+    pub fn hard_reset_loss(&self, project: ProjectId, commit: &str) -> Result<ResetLoss> {
+        let repo = Repo::open(&self.project(project)?.root)?;
+        let mut files = repo.status(repo.root())?;
+        files.retain(|f| f.index != '?');
+        let conflict = |f: &orch_git::FileStatus| {
+            f.index == 'U' || f.worktree == 'U' || (f.index == f.worktree && "AD".contains(f.index))
+        };
+        Ok(ResetLoss {
+            commits: repo.commits_after(commit)?,
+            undoable: !files.iter().any(conflict),
+            files: files.into_iter().map(|f| f.path).collect(),
+        })
+    }
+
     /// Refuses when the project folder is on another branch than the task belongs to: a
     /// merge goes into the branch that is checked out.
     pub fn check_merge_branch(&self, task: &Task) -> Result<()> {
@@ -1789,6 +1823,17 @@ fn blocking_files(uncommitted: &[String], changed: &[String]) -> Vec<String> {
         .filter(|f| changed.contains(f))
         .cloned()
         .collect()
+}
+
+/// What a hard reset takes away.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetLoss {
+    /// How many commits the branch loses.
+    pub commits: usize,
+    /// Files with uncommitted changes. New files git does not know yet are not among them.
+    pub files: Vec<String>,
+    /// Not with merge conflicts: git can't put those aside.
+    pub undoable: bool,
 }
 
 /// "a, b, c and N more"
