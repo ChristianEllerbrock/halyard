@@ -115,6 +115,8 @@ pub(crate) fn activity_line(kind: &AgentEventKind) -> Option<String> {
                 ToolKind::List => "Listing",
                 ToolKind::Fetch => "Fetching",
                 ToolKind::Plan => "Planning",
+                // What it is for is in the row above.
+                ToolKind::Agent => "Delegating",
                 ToolKind::Other => info.label.as_str(),
             };
             let object = match info.kind {
@@ -123,7 +125,7 @@ pub(crate) fn activity_line(kind: &AgentEventKind) -> Option<String> {
                     .as_deref()
                     .or(info.target.as_deref())
                     .map(|p| file_name(p).to_string()),
-                ToolKind::Plan | ToolKind::Other => None,
+                ToolKind::Plan | ToolKind::Agent | ToolKind::Other => None,
                 _ => info.target.as_deref().map(|t| truncate(t, 40)),
             };
             Some(match object {
@@ -179,6 +181,37 @@ fn lane_icon(lane: Lane) -> IconName {
 }
 
 /// "Step 3 of 6 · Run the tests" over a bar: the finished steps full, the current one faded.
+fn subagents_row(id: TaskId, titles: &[&str], theme: &Theme) -> impl IntoElement + use<> {
+    let text = match titles {
+        [one] if !one.is_empty() => format!("Sub-agent: {one}"),
+        [_] => "1 sub-agent".to_string(),
+        many => format!("{} sub-agents", many.len()),
+    };
+    // What each is for; narrow lanes cut the text of a single one off, too.
+    let whole = SharedString::from(titles.join("\n"));
+    div()
+        .id(SharedString::from(format!("subagents-{id}")))
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(whole.clone()).build(window, cx)
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .pl(zpx(28.))
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child(Icon::new(IconName::Bot).xsmall())
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(text),
+        )
+}
+
 fn progress_row(id: TaskId, p: &Progress, theme: &Theme) -> impl IntoElement + use<> {
     let share = |steps: usize| relative(steps as f32 / p.total as f32);
     let active = usize::from(p.done < p.total);
@@ -457,6 +490,11 @@ impl BoardPanel {
             .flatten()
             .map(|p| progress_row(id, p, theme));
 
+        let subagents = (lane == Lane::Working)
+            .then(|| self.model.read(cx).subagents(id))
+            .filter(|s| !s.is_empty())
+            .map(|s| subagents_row(id, &s, theme));
+
         let body = div()
             .flex()
             .flex_col()
@@ -538,6 +576,7 @@ impl BoardPanel {
                 )
             })
             .children(progress)
+            .children(subagents)
             // Tasks linked across repositories: how far their merges are.
             .when_some(linked, |el, (merged, total)| {
                 el.child(

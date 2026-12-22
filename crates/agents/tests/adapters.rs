@@ -42,6 +42,9 @@ fn summary(events: &[K]) -> Vec<&'static str> {
             K::Thinking { .. } => "thinking",
             K::ToolStart { .. } => "tool_start",
             K::ToolEnd { .. } => "tool_end",
+            K::Subagent { .. } => "subagent",
+            K::SubagentStarted { .. } => "subagent_started",
+            K::SubagentEnded { .. } => "subagent_ended",
             K::Result { .. } => "result",
             K::Error { .. } => "error",
         })
@@ -448,4 +451,112 @@ fn copilot_commands() {
     let i = a.interactive_command(&req());
     assert!(has_pair(&i.args, "-i", "You orchestrate.\n\ndo X"));
     assert!(!i.args.contains(&"-p".into()) && !i.args.contains(&"--no-ask-user".into()));
+}
+
+/// The tools a sub-agent used, by the call that started it.
+fn subagent_tools(events: &[K]) -> Vec<(&str, &str)> {
+    let mut tools = Vec::new();
+    for e in events {
+        if let K::Subagent { id, event } = e
+            && let K::ToolStart { name, .. } = &**event
+        {
+            tools.push((id.as_str(), name.as_str()));
+        }
+    }
+    tools
+}
+
+fn ids(events: &[K], of: fn(&K) -> Option<&String>) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(of)
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+}
+
+fn starts<'a>(events: &'a [K], tool: &str) -> Vec<&'a str> {
+    let id = |e: &'a K| match e {
+        K::ToolStart { id, name, .. } if name == tool => Some(id.as_str()),
+        _ => None,
+    };
+    events.iter().filter_map(id).collect()
+}
+
+fn started(e: &K) -> Option<&String> {
+    match e {
+        K::SubagentStarted { id } => Some(id),
+        _ => None,
+    }
+}
+
+fn ended(e: &K) -> Option<&String> {
+    match e {
+        K::SubagentEnded {
+            id, success: true, ..
+        } => Some(id),
+        _ => None,
+    }
+}
+
+#[test]
+fn claude_subagents_are_kept_apart() {
+    let a = adapter_for(spec(AgentKind::Claude, "claude"));
+    let ev = parse_fixture(&*a, "claude_subagents.jsonl");
+    let calls = starts(&ev, "Agent");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(ids(&ev, started), calls);
+    assert_eq!(ids(&ev, ended), calls);
+    assert_eq!(
+        subagent_tools(&ev),
+        [(calls[0], "Read"), (calls[1], "Read")]
+    );
+    // The agent itself read nothing.
+    assert!(starts(&ev, "Read").is_empty());
+    let reports: Vec<_> = ev
+        .iter()
+        .filter_map(|e| match e {
+            K::SubagentEnded { text, .. } => text.as_deref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reports, ["alpha", "beta"]);
+}
+
+#[test]
+fn copilot_subagents_are_kept_apart() {
+    let a = adapter_for(spec(AgentKind::Copilot, "copilot"));
+    let ev = parse_fixture(&*a, "copilot_subagents.jsonl");
+    let calls = starts(&ev, "task");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(ids(&ev, started), calls);
+    assert_eq!(ids(&ev, ended), calls);
+    assert_eq!(
+        subagent_tools(&ev),
+        [(calls[0], "view"), (calls[1], "view")]
+    );
+    assert!(starts(&ev, "view").is_empty());
+    // Neither its model nor its answer is taken for the agent's.
+    let models: Vec<_> = ev
+        .iter()
+        .filter_map(|e| match e {
+            K::SessionStarted { model, .. } => model.as_deref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(models, ["claude-sonnet-5.5"]);
+    let (ok, text) = final_result(&ev);
+    assert!(ok && text.unwrap().starts_with("The two words are"));
+}
+
+#[test]
+fn agy_subagents_show_their_start() {
+    let a = adapter_for(spec(AgentKind::Agy, "agy"));
+    let ev = parse_fixture(&*a, "agy_subagents.jsonl");
+    assert_eq!(starts(&ev, "invoke_subagent"), ["step-2-0", "step-3-0"]);
+    assert_eq!(
+        summary(&ev),
+        ["tool_start", "tool_end", "tool_start", "tool_end"]
+    );
+    assert!(matches!(&ev[0], K::ToolStart { input, .. }
+        if input["description"] == "File A Reader" && input["prompt"].is_string()));
 }

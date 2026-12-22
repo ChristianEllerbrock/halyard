@@ -118,6 +118,34 @@ impl StreamParser for AgyParser {
                             out.push(AgentEventKind::Text { text, delta: true });
                         }
                     }
+                    // Only their start is reported; they run on in the background.
+                    "subagent" => {
+                        let idx = body.get("step_index").and_then(Value::as_i64).unwrap_or(0);
+                        let agents = body.pointer("/subagent_info/subagents");
+                        let agents = agents.and_then(Value::as_array);
+                        for (n, a) in agents.into_iter().flatten().enumerate() {
+                            let id = format!("step-{idx}-{n}");
+                            if self.started.insert(id.clone()) {
+                                out.push(AgentEventKind::ToolStart {
+                                    id: id.clone(),
+                                    name: str_of(body, "tool_name").unwrap_or_default(),
+                                    input: serde_json::json!({
+                                        "description": a.get("role"),
+                                        "subagent_type": a.get("type_name"),
+                                        "prompt": a.get("initial_prompt"),
+                                    }),
+                                });
+                            }
+                            if state != "ACTIVE" {
+                                out.push(AgentEventKind::ToolEnd {
+                                    id,
+                                    name: None,
+                                    output: None,
+                                    is_error: state != "DONE",
+                                });
+                            }
+                        }
+                    }
                     "tool" => {
                         let idx = body.get("step_index").and_then(Value::as_i64).unwrap_or(0);
                         let id = format!("step-{idx}");

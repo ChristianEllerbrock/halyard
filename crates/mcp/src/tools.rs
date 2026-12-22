@@ -603,9 +603,12 @@ impl OrchestratorTools {
                         _ => lines.push(text.clone()),
                     }
                 }
-                AgentEventKind::Thinking { .. } | AgentEventKind::SessionStarted { .. } => {
-                    continue;
-                }
+                // A sub-agent's report is the result of the call that started it.
+                AgentEventKind::Thinking { .. }
+                | AgentEventKind::SessionStarted { .. }
+                | AgentEventKind::Subagent { .. }
+                | AgentEventKind::SubagentStarted { .. }
+                | AgentEventKind::SubagentEnded { .. } => continue,
                 AgentEventKind::ToolStart { name, input, .. } => {
                     let input = input.to_string();
                     lines.push(format!(

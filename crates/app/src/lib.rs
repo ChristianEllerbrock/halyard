@@ -21,6 +21,7 @@ mod settings_dialog;
 pub mod state;
 mod stats;
 mod steps;
+mod subagents;
 mod tab_history;
 mod tab_menu;
 mod tag_dialog;
