@@ -98,6 +98,8 @@ The graph itself has only dots in the color of their branch line: smaller ones f
 
 Double-click a branch label, or right-click a row with branches ("Check out develop"), to check a branch out; both use the same switch as the sidebar's branch menu (`AppModel::switch_branch`). Not offered: the current branch, task branches, and a remote branch that has a local one. A refused switch says why above the table, too.
 
+**Explain** (right-click a commit; `explain.rs`, `Runtime::explain_commit`): a dialog with an explanation by the AI chosen as orchestrator for the project or workspace shown, on its default model. It is a separate run, so it works without a running orchestrator and never types into one. The AI gets the message and the diff (100 KB at most) and may only read files (`orch_agents::read_only`). The footer names the AI and the model it reported (agy reports none: the default model set for it, else "its default model"). Closing the dialog stops the run; a finished explanation is kept until Halyard quits, and "Explain again" asks anew.
+
 **Fetching** (`fetch.rs`, `orch_git::Repo::fetch`): a repository with remotes has a bar above the table with "Fetch" and when the last fetch was, by any program (git's `FETCH_HEAD`). The selected project is also fetched by itself when nobody did for 5 minutes; the settings' Git page changes that to 1, 10 or off (`git.fetch_minutes`). A fetch moves only remote branches (and adds their tags) and never asks for a login. The bar says why one failed; after a refused login there is no automatic try until a fetch works again, so that no account gets locked.
 
 ## Commit details (Inspector)

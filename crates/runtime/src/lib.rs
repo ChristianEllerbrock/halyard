@@ -2,7 +2,10 @@
 //! moves tasks through the state machine. Shared by the MCP server and the UI.
 
 pub mod credentials;
+mod explain;
 mod owner;
+
+pub use explain::Explanation;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Local, Utc};

@@ -82,6 +82,38 @@ pub trait AgentAdapter: Send + Sync {
     }
 }
 
+/// `spec` for a question that needs no changes: no blanket approval, and only tools that read
+/// files. In a run without a terminal every CLI refuses what would need an approval.
+pub fn read_only(spec: &AgentSpec) -> AgentSpec {
+    let mut spec = spec.clone();
+    spec.auto_approve = false;
+    let args: &[&str] = match spec.kind {
+        AgentKind::Claude => &[
+            "--tools",
+            "Read,Grep,Glob",
+            "--strict-mcp-config",
+            // Not in the user's list of sessions to resume.
+            "--no-session-persistence",
+        ],
+        AgentKind::Grok => &[
+            "--tools",
+            "read_file,grep,list_dir",
+            "--deny",
+            "MCPTool(*)",
+            "--no-subagents",
+        ],
+        AgentKind::Agy => &["--mode", "plan", "--sandbox"],
+        AgentKind::Copilot => &[
+            "--deny-tool=write",
+            "--deny-tool=shell",
+            "--deny-tool=url",
+            "--disable-builtin-mcps",
+        ],
+    };
+    spec.extra_args.extend(args.iter().map(|a| a.to_string()));
+    spec
+}
+
 /// Build the adapter matching `spec.kind`.
 pub fn adapter_for(spec: AgentSpec) -> Box<dyn AgentAdapter> {
     match spec.kind {
@@ -89,5 +121,31 @@ pub fn adapter_for(spec: AgentSpec) -> Box<dyn AgentAdapter> {
         AgentKind::Grok => Box::new(grok::GrokAdapter::new(spec)),
         AgentKind::Agy => Box::new(agy::AgyAdapter::new(spec)),
         AgentKind::Copilot => Box::new(copilot::CopilotAdapter::new(spec)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_only_run_is_never_approved_blindly() {
+        for mut spec in config::builtin_agents() {
+            spec.auto_approve = true;
+            let req = RunRequest {
+                prompt: "why?".into(),
+                ..Default::default()
+            };
+            let all = adapter_for(spec.clone()).headless_command(&req).args;
+            let args = adapter_for(read_only(&spec)).headless_command(&req).args;
+            let blind = [
+                "bypassPermissions",
+                "--always-approve",
+                "--dangerously-skip-permissions",
+                "--allow-all",
+            ];
+            let has = |args: &[String]| args.iter().any(|a| blind.contains(&a.as_str()));
+            assert!(has(&all) && !has(&args), "{}: {args:?}", spec.name);
+        }
     }
 }

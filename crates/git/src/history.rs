@@ -240,6 +240,27 @@ impl Repo {
         Ok(out)
     }
 
+    /// Everything a commit changed, against its first parent: a summary by file, then the diff.
+    pub fn commit_patch(&self, rev: &str) -> Result<String> {
+        let parents = git(&self.root, &["rev-list", "--parents", "-n", "1", rev, "--"])?;
+        let mut ids = parents.split_whitespace();
+        let commit = ids.next().unwrap_or(rev);
+        let base = ids.next().unwrap_or(EMPTY_TREE);
+        git(
+            &self.root,
+            &[
+                "diff",
+                "-M",
+                "--no-color",
+                "--stat=160",
+                "-p",
+                base,
+                commit,
+                "--",
+            ],
+        )
+    }
+
     /// Metadata and changed files of one commit.
     pub fn commit_details(&self, rev: &str) -> Result<CommitDetails> {
         let out = git(

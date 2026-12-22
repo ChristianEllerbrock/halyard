@@ -939,10 +939,22 @@ impl Render for HistoryPanel {
                                 window.focus(&this.focus_handle, cx);
                                 this.select(ix, cx);
                             }));
-                        if targets.is_empty() {
+                        let Some(c) = commit else {
                             return line.into_any_element();
-                        }
+                        };
+                        let about = (c.id, c.short, c.subject);
                         line.context_menu(move |mut menu, _, _| {
+                            let about = about.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new("Explain")
+                                    .icon(IconName::Sparkles)
+                                    .on_click(move |_, window, cx| {
+                                        crate::explain::open(project, about.clone(), window, cx)
+                                    }),
+                            );
+                            if !targets.is_empty() {
+                                menu = menu.separator();
+                            }
                             for (name, to) in &targets {
                                 let to = to.clone();
                                 menu = menu.item(

@@ -1188,6 +1188,45 @@ impl AppModel {
         }
     }
 
+    /// Start an explanation of a commit by the AI chosen as orchestrator, in a run of its own.
+    /// Gives the AI's name, the answer so far whenever it grows, and the whole answer.
+    /// Dropping the last stops the AI.
+    #[allow(clippy::type_complexity)]
+    pub fn explain_commit(
+        &self,
+        project: ProjectId,
+        rev: String,
+    ) -> Result<(
+        String,
+        mpsc::UnboundedReceiver<String>,
+        impl Future<Output = Result<orch_runtime::Explanation>> + use<>,
+    )> {
+        let scope = self
+            .scope()
+            .filter(|s| self.scope_projects(*s).contains(&project))
+            .unwrap_or(Scope::Project(project));
+        let agent = self
+            .scope_agent(scope)
+            .ok_or_else(|| anyhow!("unknown project"))?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let run = self
+            .rt
+            .clone()
+            .explain_commit(project, agent.clone(), rev, move |text| {
+                let _ = tx.send(text);
+            });
+        let mut job = tokio::task::JoinSet::new();
+        job.spawn_on(run, self.tokio.handle());
+        let answer = async move {
+            match job.join_next().await {
+                Some(Ok(res)) => res,
+                Some(Err(e)) => Err(anyhow!("{e}")),
+                None => Err(anyhow!("it was stopped")),
+            }
+        };
+        Ok((agent, rx, answer))
+    }
+
     /// Choose which agent runs as the scope's orchestrator (takes effect on the next start).
     pub fn set_orchestrator_agent(
         &mut self,

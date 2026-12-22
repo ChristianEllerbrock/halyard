@@ -3,6 +3,7 @@
 mod arrange;
 mod avatars;
 mod credentials_dialog;
+mod explain;
 mod fetch;
 mod format;
 mod graph;
@@ -99,7 +100,7 @@ fn apply_theme(cx: &mut App) {
 }
 
 // Icons we use that the kit's default bundle leaves out (it embeds only what its own
-// components draw). Add a name here when an icon renders blank.
+// components draw). One that is missing here renders blank; the test below finds it.
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
@@ -131,6 +132,7 @@ gpui_kit::assets::icon_assets!(
         Pencil,
         Rows2,
         Send,
+        Sparkles,
         SquareKanban,
         StickyNote,
         Trash,
@@ -156,5 +158,57 @@ impl gpui_kit::gpui::AssetSource for AppAssets {
         paths.sort();
         paths.dedup();
         Ok(paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AppAssets;
+    use gpui_kit::gpui::AssetSource as _;
+    use std::path::Path;
+
+    /// The name of every icon in the sources of this crate, with its file.
+    fn used_icons(dir: &Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                used_icons(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let source = std::fs::read_to_string(&path).unwrap();
+                for rest in source.split("IconName::").skip(1) {
+                    let name: String = rest.chars().take_while(|c| c.is_alphanumeric()).collect();
+                    if name.starts_with(|c: char| c.is_uppercase()) {
+                        out.push((name, path.display().to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    /// `ArrowDownZA` is drawn from `icons/arrow-down-z-a.svg`.
+    fn asset(name: &str) -> String {
+        let mut file = String::new();
+        for c in name.chars() {
+            if !file.is_empty() && (c.is_uppercase() || c.is_ascii_digit()) {
+                file.push('-');
+            }
+            file.extend(c.to_lowercase());
+        }
+        format!("icons/{file}.svg")
+    }
+
+    #[test]
+    fn every_icon_we_use_is_in_the_app() {
+        let mut used = Vec::new();
+        used_icons(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut used,
+        );
+        assert!(used.len() > 50, "the search for icons is broken");
+        used.retain(|(name, _)| !matches!(AppAssets.load(&asset(name)), Ok(Some(_))));
+        assert!(
+            used.is_empty(),
+            "these icons would render blank; add them to `ExtraIcons`: {used:#?}"
+        );
     }
 }
