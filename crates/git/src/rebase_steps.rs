@@ -1,5 +1,6 @@
 //! Interactive rebase: the commits after another one reordered, reworded, squashed or dropped.
 
+use crate::rebase::KEEP_BRANCHES;
 use crate::{GitError, Repo, ResetUndo, Result, git, git_env};
 use std::collections::HashSet;
 use std::path::Path;
@@ -173,10 +174,11 @@ impl Repo {
         std::fs::write(&file, todo)?;
         let editor = format!("cp {}", quoted(&file));
         let args = [
+            KEEP_BRANCHES[0],
+            KEEP_BRANCHES[1],
             "rebase",
             "--interactive",
             "--quiet",
-            "--no-update-refs",
             "--no-rebase-merges",
             "--no-autosquash",
             // Dropping one that became empty would amend the commit before it instead.

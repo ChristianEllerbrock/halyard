@@ -117,20 +117,22 @@ fn ask_delete(target: Target, tag: String, window: &mut Window, cx: &mut App) {
                     });
                     return true;
                 }
-                delete_here(project, tag.clone(), error.clone(), window, cx);
+                let job = AppModel::global(cx).read(cx);
+                let job = job.delete_tag(project, tag.clone());
+                close_after(job, project, error.clone(), window, cx);
                 false // closed once the tag is gone
             })
     });
 }
 
-fn delete_here(
+/// Close the dialog once `job` has deleted something in `project`, or say in it why not.
+pub(crate) fn close_after(
+    job: impl Future<Output = Result<(), String>> + 'static,
     project: ProjectId,
-    tag: String,
     error: Rc<RefCell<Option<String>>>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let job = AppModel::global(cx).read(cx).delete_tag(project, tag);
     window
         .spawn(cx, async move |cx| {
             let res = job.await;

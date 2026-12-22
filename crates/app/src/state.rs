@@ -1625,6 +1625,38 @@ impl AppModel {
         }
     }
 
+    /// See `Runtime::branch_loss`; on a worker thread.
+    pub fn branch_loss(
+        &self,
+        project: ProjectId,
+        local: Option<String>,
+        remote: Option<String>,
+    ) -> impl Future<Output = Result<orch_git::BranchLoss>> + use<> {
+        let rt = self.rt.clone();
+        let job = self
+            .tokio
+            .spawn_blocking(move || rt.branch_loss(project, local.as_deref(), remote.as_deref()));
+        async move { job.await.map_err(|e| anyhow!("{e}"))? }
+    }
+
+    /// Delete a branch here only, on a worker thread.
+    pub fn delete_branch(
+        &self,
+        project: ProjectId,
+        name: String,
+    ) -> impl Future<Output = Result<(), String>> + use<> {
+        let rt = self.rt.clone();
+        let job = self
+            .tokio
+            .spawn_blocking(move || rt.delete_branch(project, &name));
+        async move {
+            match job.await {
+                Ok(res) => res.map_err(|e| switch_error(&e)),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+    }
+
     /// Delete a tag here only, on a worker thread.
     pub fn delete_tag(
         &self,

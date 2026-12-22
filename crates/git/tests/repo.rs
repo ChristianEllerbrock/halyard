@@ -1,7 +1,8 @@
 //! Integration tests against real temporary git repositories.
 
 use orch_git::{
-    GitError, MergeOutcome, NewCommit, RebaseRange, Repo, ResetMode, SwitchTo, WorkingState,
+    BranchLoss, GitError, MergeOutcome, NewCommit, RebaseRange, Repo, ResetMode, SwitchTo,
+    WorkingState,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1428,4 +1429,87 @@ fn interactive_rebase_onto_another_line_leaves_merges_out() {
     for f in ["side.txt", "m.txt", "f.txt", "more.txt"] {
         assert!(repo.root().join(f).exists(), "{f}");
     }
+}
+
+#[test]
+fn deletes_branches_here_and_on_the_remote() {
+    let (_t, repo, theirs) = with_remote();
+    let has = |full: &str| {
+        let args = ["show-ref", "--verify", "--quiet", full];
+        let mut git = Command::new("git");
+        git.current_dir(repo.root()).args(args);
+        git.status().unwrap().success()
+    };
+    let there = |branch: &str| {
+        let args = ["ls-remote", "--exit-code", "origin", branch];
+        let mut git = Command::new("git");
+        git.current_dir(repo.root()).args(args);
+        git.output().unwrap().status.success()
+    };
+    let branch = |name: &str, push: bool| {
+        sh(repo.root(), &["switch", "-q", "-c", name, "main"]);
+        commit_file(&repo, &format!("{name}.txt"), "1\n");
+        if push {
+            repo.push(name).unwrap();
+        }
+    };
+    let loss = |here, both| BranchLoss { here, both };
+    for (name, push) in [
+        ("one", false),
+        ("two", true),
+        ("three", true),
+        ("four", true),
+    ] {
+        branch(name, push);
+    }
+    // One more commit here than there.
+    commit_file(&repo, "four.txt", "2\n");
+
+    // Checked out: refused before the remote is touched.
+    match repo.delete_remote_branch("origin", "four", true) {
+        Err(orch_git::FetchError::Other(e)) => assert!(e.contains("checked out"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(there("four"));
+    sh(repo.root(), &["switch", "-q", "main"]);
+
+    assert_eq!(repo.branch_loss(Some("one"), None).unwrap(), loss(1, 1));
+    let both = |name: &str| {
+        let remote = format!("origin/{name}");
+        repo.branch_loss(Some(name), Some(&remote)).unwrap()
+    };
+    assert_eq!(both("two"), loss(0, 1));
+    assert_eq!(both("four"), loss(1, 2));
+    let only_there = |r: &str| repo.branch_loss(None, Some(r)).unwrap();
+    assert_eq!(only_there("origin/two"), loss(0, 0), "the local one has it");
+    sh(repo.root(), &["tag", "keep", "one"]);
+    assert_eq!(repo.branch_loss(Some("one"), None).unwrap(), loss(0, 0));
+
+    // Here only, then the remote one that is left.
+    repo.delete_branch("two", true).unwrap();
+    repo.fetch().unwrap();
+    assert!(!has("refs/heads/two") && has("refs/remotes/origin/two") && there("two"));
+    assert_eq!(only_there("origin/two"), loss(0, 1));
+    repo.delete_remote_branch("origin", "two", false).unwrap();
+    assert!(!has("refs/remotes/origin/two") && !there("two"));
+
+    // Both at once; also when somebody deleted it there before.
+    repo.delete_remote_branch("origin", "four", true).unwrap();
+    assert!(!has("refs/heads/four") && !has("refs/remotes/origin/four") && !there("four"));
+    branch("five", true);
+    sh(repo.root(), &["switch", "-q", "main"]);
+    sh(theirs.root(), &["push", "-q", "origin", ":five"]);
+    repo.delete_remote_branch("origin", "five", true).unwrap();
+    assert!(!has("refs/heads/five") && !has("refs/remotes/origin/five"));
+
+    // Somebody pushed to it since the last fetch: nothing is deleted.
+    theirs.fetch().unwrap();
+    sh(theirs.root(), &["switch", "-q", "three"]);
+    commit_file(&theirs, "three.txt", "eve\n");
+    theirs.push("three").unwrap();
+    match repo.delete_remote_branch("origin", "three", true) {
+        Err(orch_git::FetchError::Other(e)) => assert!(e.contains("new commits"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(has("refs/heads/three") && there("three"));
 }

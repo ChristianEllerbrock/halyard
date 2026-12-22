@@ -2,6 +2,7 @@
 
 mod arrange;
 mod avatars;
+mod branch_dialog;
 mod credentials_dialog;
 mod explain;
 mod fetch;

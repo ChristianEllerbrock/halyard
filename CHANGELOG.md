@@ -3,6 +3,11 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
+## Build 13 (2026-12-22)
+
+- **Delete a branch:** right-click its commit in the Graph. Tick "Also delete it on origin" to remove it there, too. The dialog says how many commits would be lost.
+- **Rebase with an older git:** rebasing no longer uses an option that git before 2.38 lacks, such as the one in Ubuntu 22.04.
+
 ## Build 12 (2026-12-22)
 
 - **Interactive rebase:** right-click a commit in the Graph to rearrange the commits after it: pick, reword, squash or drop each one, and drag them into another order. "Undo rebase" takes it back.

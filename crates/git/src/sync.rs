@@ -143,26 +143,68 @@ impl Repo {
         let full = format!("refs/tags/{name}");
         let id = git(self.root(), &["rev-parse", "--verify", "--quiet", &full])
             .map_err(|_| FetchError::Other("there is no such tag here any more.".into()))?;
-        let lease = format!("--force-with-lease={full}:{}", id.trim());
-        let gone = format!(":{full}");
-        let args = ["push", "--quiet", "--no-follow-tags", &lease, remote, &gone];
-        if let Err(stderr) = remote_git(self.root(), &args, LIMIT)? {
-            if !stderr.contains("(stale info)") {
-                return Err(why_not_pushed(&stderr));
-            }
-            // Another tag of that name is there, or none.
-            let args = ["ls-remote", "--exit-code", "--refs", remote, &full];
-            match remote_git(self.root(), &args, LIMIT)? {
-                Ok(()) => {
-                    return Err(FetchError::Other(
-                        "the remote has another tag with this name.".into(),
-                    ));
-                }
-                Err(stderr) if stderr.trim().is_empty() => {}
-                Err(stderr) => return Err(why(&stderr)),
-            }
+        if !self.delete_there(remote, &full, id.trim())? {
+            return Err(FetchError::Other(
+                "the remote has another tag with this name.".into(),
+            ));
         }
         self.delete_tag(name).map_err(other)
+    }
+
+    /// Delete a branch on the remote, then its local one if `local`. Both stay when the remote
+    /// refuses, and when the branch there has commits that were not fetched. Blocks until done.
+    pub fn delete_remote_branch(
+        &self,
+        remote: &str,
+        branch: &str,
+        local: bool,
+    ) -> std::result::Result<(), FetchError> {
+        let other = |e: GitError| FetchError::Other(e.to_string());
+        if local {
+            self.check_not_in_use(branch).map_err(other)?;
+        }
+        let known = format!("refs/remotes/{remote}/{branch}");
+        // Without it the branch is gone there already, as of the last fetch.
+        if let Ok(id) = git(self.root(), &["rev-parse", "--verify", "--quiet", &known]) {
+            if !self.delete_there(remote, &format!("refs/heads/{branch}"), id.trim())? {
+                return Err(FetchError::Other(
+                    "the branch has new commits on the remote. Fetch and look at them first."
+                        .into(),
+                ));
+            }
+            // The push does that itself, unless the branch was not there.
+            git(self.root(), &["update-ref", "-d", &known]).map_err(other)?;
+        }
+        if local {
+            self.delete_branch(branch, true).map_err(other)?;
+        }
+        Ok(())
+    }
+
+    /// Delete `full` (`refs/…`) on the remote if it is `id` there. `false` if it is something else;
+    /// `true` also when the remote does not have it.
+    fn delete_there(
+        &self,
+        remote: &str,
+        full: &str,
+        id: &str,
+    ) -> std::result::Result<bool, FetchError> {
+        let lease = format!("--force-with-lease={full}:{id}");
+        let gone = format!(":{full}");
+        let args = ["push", "--quiet", "--no-follow-tags", &lease, remote, &gone];
+        let Err(stderr) = remote_git(self.root(), &args, LIMIT)? else {
+            return Ok(true);
+        };
+        if !stderr.contains("(stale info)") {
+            return Err(why_not_pushed(&stderr));
+        }
+        // Something else is there, or nothing.
+        let args = ["ls-remote", "--exit-code", "--refs", remote, full];
+        match remote_git(self.root(), &args, LIMIT)? {
+            Ok(()) => Ok(false),
+            Err(stderr) if stderr.trim().is_empty() => Ok(true),
+            Err(stderr) => Err(why(&stderr)),
+        }
     }
 
     fn sync_of(&self, branch: &str) -> std::result::Result<Sync, FetchError> {

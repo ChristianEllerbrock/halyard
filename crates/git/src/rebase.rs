@@ -2,6 +2,10 @@
 
 use crate::{GitError, Repo, ResetUndo, Result, git};
 
+/// Other branches stay where they are, whatever git is set to: an undo would not move them back.
+/// Not `--no-update-refs`, which git before 2.38 does not know.
+pub(crate) const KEEP_BRANCHES: [&str; 2] = ["-c", "rebase.updateRefs=false"];
+
 /// The commits a rebase replaces with new ones.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Rewrite {
@@ -40,9 +44,7 @@ impl Repo {
                 "\"{branch}\" already contains this commit."
             )));
         }
-        // Other branches stay where they are, whatever git is set to: an undo would not move
-        // them back.
-        let args = ["rebase", "--quiet", "--no-update-refs", commit];
+        let args = [&KEEP_BRANCHES[..], &["rebase", "--quiet", commit]].concat();
         if let Err(e) = git(self.root(), &args) {
             let files = self.abort(&["rebase", "--abort"]);
             if files.is_empty() {

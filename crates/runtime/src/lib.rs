@@ -19,7 +19,8 @@ use orch_core::model::{
 use orch_core::store::{Run, Store};
 use orch_core::task_engine::{self, TaskAction};
 use orch_git::{
-    Branches, MergeOutcome, NewCommit, RebaseRange, Repo, ResetMode, ResetUndo, Rewrite, SwitchTo,
+    BranchLoss, Branches, MergeOutcome, NewCommit, RebaseRange, Repo, ResetMode, ResetUndo,
+    Rewrite, SwitchTo,
 };
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1415,6 +1416,22 @@ impl Runtime {
     ) -> Result<()> {
         let repo = Repo::open(&self.project(project)?.root)?;
         repo.create_tag(name, commit, message)?;
+        Ok(())
+    }
+
+    /// What deleting a branch would lose; see `Repo::branch_loss`.
+    pub fn branch_loss(
+        &self,
+        project: ProjectId,
+        local: Option<&str>,
+        remote: Option<&str>,
+    ) -> Result<BranchLoss> {
+        Ok(Repo::open(&self.project(project)?.root)?.branch_loss(local, remote)?)
+    }
+
+    /// Delete a branch here only, whether it is merged or not.
+    pub fn delete_branch(&self, project: ProjectId, name: &str) -> Result<()> {
+        Repo::open(&self.project(project)?.root)?.delete_branch(name, true)?;
         Ok(())
     }
 

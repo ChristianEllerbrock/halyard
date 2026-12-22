@@ -39,6 +39,12 @@ pub enum Job {
         remote: String,
         tag: String,
     },
+    /// On the remote, and here if there is a `local` one.
+    DeleteBranch {
+        remote: String,
+        branch: String,
+        local: bool,
+    },
 }
 
 impl Job {
@@ -49,17 +55,28 @@ impl Job {
             Job::Push(branch) => repo.push(branch),
             Job::PushTag { remote, tag } => repo.push_tag(remote, tag),
             Job::DeleteTag { remote, tag } => repo.delete_pushed_tag(remote, tag),
+            Job::DeleteBranch {
+                remote,
+                branch,
+                local,
+            } => repo.delete_remote_branch(remote, branch, *local),
         }
     }
 
-    fn is_tag(&self) -> bool {
-        matches!(self, Job::PushTag { .. } | Job::DeleteTag { .. })
+    /// One for a tag or branch, from a commit's menu; the others are buttons of the bar.
+    fn is_from_menu(&self) -> bool {
+        matches!(
+            self,
+            Job::PushTag { .. } | Job::DeleteTag { .. } | Job::DeleteBranch { .. }
+        )
     }
 
     /// Whether the message of `failed` stays after this job went well: a tag that was pushed or deleted says
     /// nothing about another push, and it may have been waiting for that one.
     fn leaves(&self, failed: &Job) -> bool {
-        self.is_tag() && (failed.is_tag() || matches!(failed, Job::Push(_))) && self != failed
+        self.is_from_menu()
+            && (failed.is_from_menu() || matches!(failed, Job::Push(_)))
+            && self != failed
     }
 }
 
@@ -69,9 +86,9 @@ struct State {
     /// When the last job from here ended, and why it failed if it did.
     ended: Option<SystemTime>,
     error: Option<(Job, FetchError)>,
-    /// Tags to push or delete once the running job is done.
+    /// Those from a menu, once the running job is done.
     waiting: VecDeque<Job>,
-    /// What the last job did with a tag. Nothing else in the Graph shows that it worked.
+    /// What the last job did with a tag or branch. Nothing else in the Graph shows that it worked.
     done: Option<String>,
 }
 
@@ -190,7 +207,7 @@ impl Fetcher {
         .detach();
     }
 
-    /// One job at a time for each project. While one runs, a tag to push or delete waits for it (it may be
+    /// One job at a time for each project. While one runs, a job from a menu waits for it (it may be
     /// the automatic fetch); anything else is dropped, its button is off then.
     pub fn start(&mut self, project: ProjectId, job: Job, cx: &mut Context<Self>) {
         let Some(root) = AppModel::global(cx).read(cx).project_root(project) else {
@@ -198,7 +215,7 @@ impl Fetcher {
         };
         let state = self.projects.entry(project).or_default();
         if state.running.is_some() {
-            if job.is_tag() {
+            if job.is_from_menu() {
                 state.waiting.push_back(job);
             }
             return;
@@ -235,6 +252,17 @@ impl Fetcher {
                     (Job::DeleteTag { remote, tag }, Ok(())) => {
                         Some(format!("Tag {tag} deleted, also on {remote}"))
                     }
+                    (
+                        Job::DeleteBranch {
+                            remote,
+                            branch,
+                            local,
+                        },
+                        Ok(()),
+                    ) => Some(match local {
+                        true => format!("Branch {branch} deleted, also on {remote}"),
+                        false => format!("Branch {branch} deleted on {remote}"),
+                    }),
                     _ => None,
                 };
                 let before = state.error.take();
@@ -271,11 +299,12 @@ fn explain(job: &Job, error: &FetchError) -> String {
         Job::Push(_) => ("Not pushed", "Push"),
         Job::PushTag { tag, .. } => (&*format!("Tag {tag} not pushed"), "Push"),
         Job::DeleteTag { tag, .. } => (&*format!("Tag {tag} not deleted"), "Push"),
+        Job::DeleteBranch { branch, .. } => (&*format!("Branch {branch} not deleted"), "Push"),
     };
     match error {
-        FetchError::Login if job.is_tag() => format!(
+        FetchError::Login if job.is_from_menu() => format!(
             "{not}: the remote refused the login, or git has none for it. Push once in a terminal, \
-             then right-click the tag's commit to try again."
+             then right-click the commit to try again."
         ),
         FetchError::Login => format!(
             "{not}: the remote refused the login, or git has none for it. {button} once in a \
@@ -396,6 +425,7 @@ pub fn bar(
                 Job::Push(_) => "Pushing\u{2026}",
                 Job::PushTag { tag, .. } => &format!("Pushing tag {tag}\u{2026}"),
                 Job::DeleteTag { tag, .. } => &format!("Deleting tag {tag}\u{2026}"),
+                Job::DeleteBranch { branch, .. } => &format!("Deleting branch {branch}\u{2026}"),
             };
             (text.to_string(), theme.muted_foreground)
         }
@@ -553,5 +583,11 @@ mod tests {
         };
         assert!(delete.leaves(&Job::Push("main".into())));
         assert!(!delete.leaves(&delete.clone()));
+        let branch = Job::DeleteBranch {
+            remote: "origin".into(),
+            branch: "old".into(),
+            local: true,
+        };
+        assert!(branch.leaves(&delete) && branch.leaves(&Job::Push("main".into())));
     }
 }
