@@ -1,13 +1,13 @@
 //! New builds of Halyard: looks for them, downloads one when asked and restarts into it. The
-//! title bar and the About page show the state. The work itself is in the `orch-update` crate.
+//! footer and the About page show the state. The work itself is in the `orch-update` crate.
 
 use crate::panels::build_number;
 use crate::state::AppModel;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, Global, IntoElement as _,
-    ParentElement as _, Styled as _, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, Global, IntoElement, ParentElement as _,
+    Styled as _, div, px,
 };
 use orch_update::{Install, Release, Source};
 use std::path::PathBuf;
@@ -190,11 +190,12 @@ impl Updater {
                 orch_update::RELEASES_PAGE,
                 release.number
             )),
-            State::Ready(..) => crate::workspace::restart_to_update(cx),
+            State::Ready(..) => crate::workspace::restart_to_update(true, cx),
             _ => {}
         }
     }
 
+    /// Download `release`, then restart into it.
     fn download(&mut self, release: Release, cx: &mut Context<Self>) {
         let Some(package) = release.package.clone() else {
             return;
@@ -213,7 +214,10 @@ impl Updater {
             let done = job.await;
             let _ = this.update(cx, |this, cx| {
                 match done {
-                    Ok(file) => this.state = State::Ready(release, file),
+                    Ok(file) => {
+                        this.state = State::Ready(release, file);
+                        crate::workspace::restart_to_update(false, cx);
+                    }
                     Err(e) => {
                         this.error = Some(format!("{e:#}"));
                         this.state = State::Available(release);
@@ -280,7 +284,7 @@ impl Updater {
             State::Available(r) if r.package.is_none() => {
                 (format!("Build {} available", r.number), true)
             }
-            State::Available(r) => (format!("Update to build {}", r.number), true),
+            State::Available(r) => (format!("Update to build {} & restart", r.number), true),
             State::Downloading(r) => {
                 let size = r.package.as_ref().map_or(0, |p| p.size).max(1);
                 let percent = self.received.load(Ordering::Relaxed) * 100 / size;
@@ -300,42 +304,51 @@ pub fn button(cx: &App) -> Option<AnyElement> {
     let (label, clickable) = Updater::global(cx).read(cx).label()?;
     Some(if clickable {
         Button::new("update")
-            .small()
+            .xsmall()
             .primary()
             .label(label)
             .on_click(|_, _, cx| Updater::global(cx).update(cx, |u, cx| u.act(cx)))
             .into_any_element()
     } else {
         div()
-            .text_sm()
             .text_color(cx.theme().muted_foreground)
             .child(label)
             .into_any_element()
     })
 }
 
-/// The title bar's update button, with what went wrong next to it.
-pub fn toolbar_item(cx: &App) -> Option<AnyElement> {
-    let button = button(cx)?;
-    let updater = Updater::global(cx);
-    let error = updater.read(cx).error();
-    Some(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .children(error.map(|e| {
-                div()
-                    .max_w(px(320.))
-                    .truncate()
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(format!("Update failed: {e}"))
-            }))
-            .child(button)
-            .into_any_element(),
-    )
+/// The main window's footer: on the right the running build, and next to it the update button
+/// with what went wrong.
+pub fn footer(cx: &App) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let button = button(cx);
+    let error = Updater::global(cx)
+        .read(cx)
+        .error()
+        .filter(|_| button.is_some())
+        .map(|e| format!("Update failed: {e}"));
+    let build = match build_number() {
+        Some(n) => format!("Build {n}"),
+        None => "Development build".to_string(),
+    };
+    div()
+        .flex_none()
+        .h(px(26.))
+        .w_full()
+        .px_3()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .gap_3()
+        .bg(theme.title_bar)
+        .border_t_1()
+        .border_color(theme.border)
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .children(error.map(|e| div().min_w_0().truncate().text_color(theme.danger).child(e)))
+        .children(button.map(|b| div().flex_none().child(b)))
+        .child(div().flex_none().child(build))
 }
 
 #[cfg(test)]
@@ -384,7 +397,7 @@ mod tests {
         let say = |text: &str, on| Some((text.to_string(), on));
         assert_eq!(
             label(State::Available(release(8))),
-            say("Update to build 8", true)
+            say("Update to build 8 & restart", true)
         );
         let manual = Release {
             package: None,

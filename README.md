@@ -28,7 +28,7 @@ installed and signed in.
 - Linux needs a Vulkan driver.
 
 **Updates:** Halyard asks GitHub for a newer build when it starts and every 6 hours, and then
-shows "Update to build N" in the title bar. Nothing is downloaded or installed before you click.
+shows "Update to build N & restart" in the footer. Nothing is downloaded or installed before you click.
 You can turn the check off in Settings → About. Halyard itself sends nothing else anywhere; the AI
 tools it starts talk to their own services.
 
