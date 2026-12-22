@@ -753,6 +753,7 @@ impl CommitDetailsView {
                     .group_hover(row_group.clone(), |s| s.visible())
                     .child(b)
             }))
+            .children(line_counts(f, &theme))
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 if let Some(t) = target.clone() {
                     this.toggle_file(t, ev, cx);
@@ -879,7 +880,27 @@ fn commit_message(summary: &str, description: &str) -> Option<String> {
     })
 }
 
-/// "folder/name" with the folder muted. A long folder is shortened, but keeps what stands `between`.
+/// "+254 −0" at the end of a file's row; nothing for a binary file, which has no lines.
+fn line_counts(f: &FileChange, theme: &Theme) -> Option<gpui_kit::gpui::Div> {
+    let (added, removed) = (f.added?, f.removed?);
+    Some(
+        div()
+            .flex_none()
+            .flex()
+            .gap_1()
+            .pr_1()
+            .text_xs()
+            .child(div().text_color(theme.green).child(format!("+{added}")))
+            .child(
+                div()
+                    .text_color(theme.red)
+                    .child(format!("\u{2212}{removed}")),
+            ),
+    )
+}
+
+/// "folder/name" with the folder muted. A long folder is shortened, but keeps what stands `between`;
+/// the name only once little is left of the folder.
 fn folder_and_name(
     folder: String,
     between: &'static str,
@@ -894,10 +915,19 @@ fn folder_and_name(
         .overflow_hidden()
         .whitespace_nowrap()
         .when(!folder.is_empty(), |d| {
-            d.child(div().min_w_0().truncate().text_color(muted).child(folder))
+            // A long one keeps a stub, "s\u{2026}/", so that no bare "/" stands before the name.
+            let stub = if folder.chars().count() > 3 { 22. } else { 0. };
+            let mut short = div()
+                .min_w(zpx(stub))
+                .truncate()
+                .text_color(muted)
+                .child(folder);
+            // Gives way long before the name does.
+            short.style().flex_shrink = Some(1000.);
+            d.child(short)
                 .child(div().flex_none().text_color(muted).child(between))
         })
-        .child(div().flex_none().child(name))
+        .child(div().min_w_0().truncate().child(name))
 }
 
 fn status_icon(status: char) -> IconName {
