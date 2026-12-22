@@ -3,7 +3,8 @@
 //!
 //! Rows are drawn top to bottom. Each row is split at its middle (where the commit's dot
 //! sits): `up` edges run from the top of the row to the middle, `down` edges from the middle
-//! to the bottom. An edge `from → to` is in lane columns; equal columns are a straight line.
+//! to the bottom. An edge `from → to` is in lane columns; equal columns are a straight line,
+//! others have one end at the dot: `to` in the upper half, `from` in the lower.
 
 /// A line segment in one half of a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,37 +81,14 @@ pub fn layout<'a>(commits: impl IntoIterator<Item = (&'a str, &'a [String])>) ->
             lanes[i] = None;
         }
 
-        // Lower half: the first parent continues in this column; other parents join a lane
-        // already waiting for them or open a new one.
+        // Lower half: the first parent continues in this column, also when another lane waits
+        // for it already: a branch keeps its line down to the commit it started from, and the
+        // lines meet there. Other parents join a lane waiting for them or open a new one.
         if let Some(first) = parents.first() {
-            match lane_of(&lanes, first) {
-                // A lane to the left already waits for the first parent: bend into it.
-                Some(j) if j < col => row.down.push(Edge {
-                    from: col,
-                    to: j,
-                    color: lanes[j].as_ref().expect("lane").color,
-                }),
-                // A lane to the right waits for it: that lane bends into this column, so
-                // the leftmost line (usually the main branch) stays straight.
-                Some(j) => {
-                    let other = lanes[j].take().expect("lane");
-                    row.down.push(Edge {
-                        from: j,
-                        to: col,
-                        color: other.color,
-                    });
-                    lanes[col] = Some(Lane {
-                        next: first.clone(),
-                        color,
-                    });
-                }
-                None => {
-                    lanes[col] = Some(Lane {
-                        next: first.clone(),
-                        color,
-                    });
-                }
-            }
+            lanes[col] = Some(Lane {
+                next: first.clone(),
+                color,
+            });
         }
         // Lanes opened in this row start at the dot, so they get no straight segment.
         let mut opened = Vec::new();
@@ -233,10 +211,7 @@ mod tests {
                 assert!(e.to == e.from || e.to == row.col, "{row:?}");
             }
             for e in &row.down {
-                assert!(
-                    e.to == e.from || e.from == row.col || e.to == row.col,
-                    "{row:?}"
-                );
+                assert!(e.to == e.from || e.from == row.col, "{row:?}");
             }
         }
     }
@@ -294,11 +269,10 @@ mod tests {
         // f's parent a is not yet waited for: f's lane continues to a
         assert_eq!(rows[1].down, vec![e(0, 0, 0), e(1, 1, 1)]);
         assert_eq!(rows[2].col, 0);
-        // b's parent a is already awaited by lane 1: that lane bends into b's column
-        assert_eq!(rows[2].down, vec![e(0, 0, 0), e(1, 0, 1)]);
-        // a stays on the main line
+        // both lines run on to their parent a, on the main line, and meet there
+        assert_eq!(rows[2].down, vec![e(0, 0, 0), e(1, 1, 1)]);
         assert_eq!(rows[3].col, 0);
-        assert_eq!(rows[3].up, vec![e(0, 0, 0)]);
+        assert_eq!(rows[3].up, vec![e(0, 0, 0), e(1, 0, 1)]);
     }
 
     #[test]
@@ -307,10 +281,10 @@ mod tests {
         let rows = run(&[("x", &["a"]), ("y", &["a"]), ("a", &[])]);
         assert_eq!((rows[0].col, rows[1].col), (0, 1));
         assert_ne!(rows[0].color, rows[1].color);
-        // y bends into the lane to its left that already waits for a
-        assert_eq!(rows[1].down, vec![e(0, 0, 0), e(1, 0, 0)]);
+        // y keeps its line and color down to a
+        assert_eq!(rows[1].down, vec![e(0, 0, 0), e(1, 1, 1)]);
         assert_eq!(rows[2].col, 0);
-        assert_eq!(rows[2].up, vec![e(0, 0, 0)]);
+        assert_eq!(rows[2].up, vec![e(0, 0, 0), e(1, 0, 1)]);
         assert_eq!(rows[1].width, 2);
     }
 
@@ -325,7 +299,8 @@ mod tests {
             ("z", &[]),
         ]);
         assert_eq!(rows[3].col, 0);
-        assert_eq!(rows[3].width, 1, "lane 1 was freed and trimmed");
+        assert_eq!(rows[3].width, 2, "lane 1 ends in a");
+        assert_eq!(rows[4].width, 1, "and was freed and trimmed");
         assert_eq!(rows[4].col, 0);
         assert_eq!(rows[4].up, vec![e(0, 0, 0)]);
     }

@@ -3,6 +3,7 @@
 mod arrange;
 mod avatars;
 mod credentials_dialog;
+mod fetch;
 mod format;
 mod graph;
 mod graph_columns;
@@ -50,6 +51,7 @@ pub fn run(open: Option<std::path::PathBuf>) {
             zoom::init(cx);
             updater::init(cx);
             avatars::init(cx);
+            fetch::init(cx);
             // Reopen where the window was left, if that place is still on a display.
             let displays: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
             let window_bounds = window_state::SavedWindow::from_json(

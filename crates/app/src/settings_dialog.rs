@@ -2,7 +2,9 @@
 //! project. Opening it again only switches the page of the open one. Project settings live with the project (see `panels/project_settings.rs`), not here.
 
 use crate::format::selection_bg;
-use crate::panels::{AboutPanel, AppearancePanel, SettingsPanel, ToolsPanel};
+use crate::panels::{
+    AboutPanel, AppearancePanel, ChangelogPanel, GitPanel, SettingsPanel, ToolsPanel,
+};
 use crate::zoom::zpx;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::WindowExt as _;
@@ -19,15 +21,19 @@ use gpui_kit::gpui::{
 pub enum Section {
     Appearance,
     Agents,
+    Git,
     Tools,
+    Changelog,
     About,
 }
 
 impl Section {
-    const ALL: [Section; 4] = [
+    const ALL: [Section; 6] = [
         Section::Appearance,
         Section::Agents,
+        Section::Git,
         Section::Tools,
+        Section::Changelog,
         Section::About,
     ];
 
@@ -35,7 +41,9 @@ impl Section {
         match self {
             Section::Appearance => "Appearance",
             Section::Agents => "AIs",
+            Section::Git => "Git",
             Section::Tools => "Tools",
+            Section::Changelog => "What's new",
             Section::About => "About",
         }
     }
@@ -102,7 +110,9 @@ pub struct SettingsView {
     section: Section,
     appearance: Entity<AppearancePanel>,
     agents: Entity<SettingsPanel>,
+    git: Entity<GitPanel>,
     tools: Entity<ToolsPanel>,
+    changelog: Entity<ChangelogPanel>,
     about: Entity<AboutPanel>,
 }
 
@@ -112,7 +122,9 @@ impl SettingsView {
             section,
             appearance: cx.new(|_| AppearancePanel::default()),
             agents: cx.new(|cx| SettingsPanel::new(window, cx)),
+            git: cx.new(|_| GitPanel::default()),
             tools: cx.new(|_| ToolsPanel::new()),
+            changelog: cx.new(|_| ChangelogPanel::default()),
             about: cx.new(AboutPanel::new),
         }
     }
@@ -131,16 +143,7 @@ impl SettingsView {
             .p_2()
             .flex()
             .flex_col()
-            .gap_0p5()
-            .child(
-                div()
-                    .px_2()
-                    .pt_1()
-                    .pb_1()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("ALL PROJECTS"),
-            );
+            .gap_0p5();
         for section in Section::ALL {
             let selected = section == self.section;
             let hover = theme.list_hover;
@@ -176,7 +179,9 @@ impl Render for SettingsView {
         let content = match self.section {
             Section::Appearance => self.appearance.clone().into_any_element(),
             Section::Agents => self.agents.clone().into_any_element(),
+            Section::Git => self.git.clone().into_any_element(),
             Section::Tools => self.tools.clone().into_any_element(),
+            Section::Changelog => self.changelog.clone().into_any_element(),
             Section::About => self.about.clone().into_any_element(),
         };
         div()

@@ -2,6 +2,7 @@
 
 use super::projects::{is_task_branch, switch_error_note};
 use crate::avatars::Avatars;
+use crate::fetch::Fetcher;
 use crate::format::{
     agent_color, initials, lane_color, person_color, person_key, relative_time, selection_bg,
     status_color,
@@ -17,17 +18,18 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::Theme;
 use gpui_kit::component::dock::Panel;
+use gpui_kit::component::hover_card::HoverCard;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, AppContext as _, ClickEvent, Context, DragMoveEvent, Entity, EventEmitter, FocusHandle,
-    Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, PathBuilder, Render, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Task, UniformListScrollHandle,
-    Window, canvas, div, img, point, px, uniform_list,
+    Anchor, App, AppContext as _, ClickEvent, Context, Div, DragMoveEvent, ElementId, Entity,
+    EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, PathBuilder, Pixels, Render, ScrollStrategy, SharedString,
+    Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _,
+    Task, UniformListScrollHandle, Window, canvas, div, img, point, px, uniform_list,
 };
 use orch_core::model::{ProjectId, TaskId};
-use orch_git::{FileChange, GraphCommit, RefKind, RefLabel, Repo, SwitchTo};
+use orch_git::{FetchInfo, FileChange, GraphCommit, RefKind, RefLabel, Repo, SwitchTo};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
@@ -36,6 +38,8 @@ const ROW_H: f32 = 28.;
 const LANE_W: f32 = 18.;
 /// Size of the picture before a commit message.
 const AVATAR: f32 = 20.;
+/// How much of the branch color is behind a branch or tag that is not checked out.
+const REF_TINT: f32 = 0.35;
 const MAX_LANES: usize = 12;
 const MAX_COMMITS: usize = 1000;
 const WIP_ID: &str = "WIP";
@@ -139,6 +143,7 @@ pub struct HistoryPanel {
     /// Layout of `with_wip(commits, !wip.is_empty())`.
     rows: Vec<Row>,
     fingerprint: Option<u64>,
+    fetch: FetchInfo,
     generation: u64,
     _load: Option<Task<()>>,
     /// In the center tabs. A Graph docked at a side is not "what the middle shows", so it
@@ -189,6 +194,7 @@ impl HistoryPanel {
         self.wip.clear();
         self.rows.clear();
         self.fingerprint = None;
+        self.fetch = FetchInfo::default();
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.reload(cx);
         cx.notify();
@@ -197,6 +203,8 @@ impl HistoryPanel {
     pub fn new(project: ProjectId, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = AppModel::global(cx);
         cx.observe(&Avatars::global(cx), |_, _, cx| cx.notify())
+            .detach();
+        cx.observe(&Fetcher::global(cx), |_, _, cx| cx.notify())
             .detach();
         cx.subscribe(&model, |this, _, ev: &ModelEvent, cx| match ev {
             ModelEvent::SelectionChanged => {
@@ -229,6 +237,7 @@ impl HistoryPanel {
             wip: Vec::new(),
             rows: Vec::new(),
             fingerprint: None,
+            fetch: FetchInfo::default(),
             generation: 0,
             _load: None,
             _poll: poll,
@@ -252,7 +261,8 @@ impl HistoryPanel {
                     let repo = Repo::open(&root).map_err(|e| e.to_string())?;
                     let commits = repo.graph_log(MAX_COMMITS).map_err(|e| e.to_string())?;
                     let wip = repo.working_changes().map_err(|e| e.to_string())?;
-                    Ok::<_, String>((commits, wip))
+                    let fetch = repo.fetch_info().map_err(|e| e.to_string())?;
+                    Ok::<_, String>((commits, wip, fetch))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -261,7 +271,8 @@ impl HistoryPanel {
                 }
                 match res {
                     Err(e) => this.load = Load::Error(e),
-                    Ok((commits, wip)) => {
+                    Ok((commits, wip, fetch)) => {
+                        this.fetch = fetch;
                         let fp = fingerprint(&commits, &wip);
                         if this.fingerprint != Some(fp) || !matches!(this.load, Load::Ready) {
                             let list = with_wip(&commits, !wip.is_empty());
@@ -315,7 +326,7 @@ impl HistoryPanel {
         let Some(rev) = self.rev_at(ix) else { return };
         let project = self.project;
         self.model.update(cx, |m, cx| {
-            m.select_commit(Some(CommitSelection { project, rev }), cx)
+            m.show_commit(CommitSelection { project, rev }, cx)
         });
     }
 
@@ -402,6 +413,111 @@ fn lane_x(col: usize) -> f32 {
     col as f32 * LANE_W + LANE_W / 2. + 4.
 }
 
+/// A branch or tag of a commit, on the color of its branch line.
+#[derive(Clone)]
+struct RefPill {
+    label: RefLabel,
+    /// The task of a task branch, and what the pill says instead of the branch's name.
+    task: Option<(TaskId, String)>,
+    /// What a double-click checks out.
+    to: Option<SwitchTo>,
+    color: Hsla,
+    project: ProjectId,
+}
+
+impl RefPill {
+    fn render(self, id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
+        let project = self.project;
+        let current = matches!(
+            self.label.kind,
+            RefKind::Local { current: true } | RefKind::DetachedHead
+        );
+        let text = match (&self.task, &self.label.kind) {
+            (Some((_, title)), _) => title.clone(),
+            (None, RefKind::DetachedHead) => "HEAD".into(),
+            (None, _) => self.label.name.clone(),
+        };
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap_1()
+            .h(zpx(20.))
+            .px(zpx(6.))
+            .min_w_0()
+            .rounded_md()
+            .text_xs()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            // What is checked out stands out: the full color.
+            .map(|d| match current {
+                true => d.bg(self.color).text_color(theme.background),
+                false => d
+                    .bg(self.color.opacity(REF_TINT))
+                    .text_color(theme.foreground),
+            })
+            .map(|d| match self.label.kind {
+                RefKind::Local { current: true } => {
+                    d.child(Icon::new(IconName::Check).xsmall().flex_none())
+                }
+                RefKind::Tag => d.child("\u{25c6}"),
+                _ => d,
+            })
+            .child(div().truncate().child(text))
+            .map(|d| match (self.task, self.to) {
+                (Some((task, _)), _) => d.cursor_pointer().on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    AppModel::global(cx).update(cx, |m, cx| m.select_task(Some(task), cx));
+                }),
+                // Double-click checks the branch out, as in GitKraken.
+                (None, Some(to)) => d.on_click(move |ev: &ClickEvent, _, cx| {
+                    if ev.click_count() == 2 {
+                        let to = to.clone();
+                        AppModel::global(cx).update(cx, |m, cx| m.switch_branch(project, to, cx));
+                    }
+                }),
+                (None, None) => d,
+            })
+    }
+}
+
+/// "+2" after a commit's first branch or tag; hovering lists the others with their full names.
+fn more_refs(commit: &str, more: Vec<RefPill>, color: Hsla, theme: &Theme) -> impl IntoElement {
+    let count = div()
+        .flex()
+        .items_center()
+        .h(zpx(20.))
+        .px(zpx(4.))
+        .rounded_md()
+        .text_xs()
+        .text_color(theme.foreground)
+        .bg(color.opacity(REF_TINT))
+        .child(format!("+{}", more.len()));
+    HoverCard::new(SharedString::from(format!("refs-{commit}")))
+        .anchor(Anchor::TopLeft)
+        .open_delay(Duration::from_millis(150))
+        .close_delay(Duration::from_millis(200))
+        .trigger_style(StyleRefinement::default().flex_none())
+        .trigger(count)
+        .p(zpx(6.))
+        .content(move |_, _, cx| {
+            let theme = cx.theme().clone();
+            div()
+                .id("more-refs")
+                .max_h(zpx(320.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_1()
+                .children(
+                    more.iter()
+                        .enumerate()
+                        .map(|(i, r)| r.clone().render(("more-ref", i), &theme).flex_none()),
+                )
+        })
+}
+
 /// Who made a commit: the agent's letter as on the Board, or the person's picture, else
 /// their initials.
 fn avatar(
@@ -461,26 +577,35 @@ fn paint_edges(
             let top = bounds.origin.y;
             let mid = top + bounds.size.height / 2.;
             let bottom = top + bounds.size.height;
-            let mut stroke = |from: usize, to: usize, y0, y1, color: Hsla| {
+            // From a lane at the row's edge to the dot's column at its middle. A bend leaves
+            // the dot sideways and rounds off into the lane.
+            let mut stroke = |lane: usize, edge: Pixels, dot: usize, color: Hsla| {
                 let mut b = PathBuilder::stroke(zpx(2.));
-                let p0 = point(ox + zpx(lane_x(from)), y0);
-                let p1 = point(ox + zpx(lane_x(to)), y1);
+                let p0 = point(ox + zpx(lane_x(dot)), mid);
+                let p1 = point(ox + zpx(lane_x(lane)), edge);
                 b.move_to(p0);
-                if from == to {
+                if lane == dot {
                     b.line_to(p1);
                 } else {
-                    let ym = y0 + (y1 - y0) / 2.;
-                    b.cubic_bezier_to(p1, point(p0.x, ym), point(p1.x, ym));
+                    let (dx, dy) = (p1.x - p0.x, p1.y - p0.y);
+                    b.cubic_bezier_to(
+                        p1,
+                        point(p0.x + dx * 0.6, p0.y + dy * 0.25),
+                        point(p1.x, p0.y + dy * 0.3),
+                    );
                 }
                 if let Ok(path) = b.build() {
                     window.paint_path(path, color);
                 }
             };
-            for (from, to, color) in &up {
-                stroke(*from, *to, top, mid, *color);
-            }
-            for (from, to, color) in &down {
-                stroke(*from, *to, mid, bottom, color.opacity(down_alpha));
+            // Bends first, so that the straight lines stay whole where they cross.
+            for bend in [true, false] {
+                for (from, to, color) in up.iter().filter(|e| (e.0 != e.1) == bend) {
+                    stroke(*from, top, *to, *color);
+                }
+                for (from, to, color) in down.iter().filter(|e| (e.0 != e.1) == bend) {
+                    stroke(*to, bottom, *from, color.opacity(down_alpha));
+                }
             }
         },
     )
@@ -508,6 +633,7 @@ impl Render for HistoryPanel {
             Load::Ready if self.rows.is_empty() => Some(("No commits yet", theme.muted_foreground)),
             Load::Ready => None,
         };
+        let root = root.children(crate::fetch::bar(self.project, &self.fetch, cx));
         if let Some((text, color)) = status {
             return root.child(div().p_4().text_sm().text_color(color).child(text));
         }
@@ -635,91 +761,24 @@ impl Render for HistoryPanel {
                             .gap_1();
                         let refs: &[RefLabel] = commit.as_ref().map_or(&[], |c| &c.refs);
                         let targets = checkouts(refs, &this.commits);
-                        if let Some(first) = refs.first() {
-                            let mut task_id: Option<TaskId> = None;
-                            let mut label = first.name.clone();
-                            if let (RefKind::Local { .. }, Some(t)) =
-                                (&first.kind, model.task_for_branch(project, &first.name))
-                            {
-                                task_id = Some(t.id);
-                                label = format!("{} \u{b7} {}", t.agent, t.title);
-                            }
-                            let pill = div()
-                                .id(("ref", ix))
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .h(zpx(20.))
-                                .px(zpx(6.))
-                                .min_w_0()
-                                .rounded_md()
-                                .border_1()
-                                .text_xs()
-                                .overflow_hidden()
-                                .whitespace_nowrap();
-                            let pill = match &first.kind {
-                                RefKind::Local { current: true } => pill
-                                    .bg(theme.accent)
-                                    .border_color(theme.accent)
-                                    .text_color(theme.accent_foreground)
-                                    .child(Icon::new(IconName::Check).xsmall()),
-                                RefKind::Local { current: false } => pill
-                                    .bg(theme.secondary)
-                                    .border_color(theme.secondary)
-                                    .text_color(theme.foreground),
-                                RefKind::Remote => pill
-                                    .border_color(theme.border)
-                                    .text_color(theme.muted_foreground),
-                                RefKind::Tag => pill
-                                    .border_color(theme.border)
-                                    .text_color(theme.muted_foreground)
-                                    .child("\u{25c6}"),
-                                RefKind::DetachedHead => {
-                                    label = "HEAD".into();
-                                    pill.bg(theme.secondary)
-                                        .border_color(theme.secondary)
-                                        .text_color(theme.foreground)
-                                }
-                            };
-                            let pill = pill.child(div().truncate().child(label));
-                            let pill = match task_id {
-                                Some(id) => pill.cursor_pointer().on_click(cx.listener(
-                                    move |this, _: &ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        this.model.update(cx, |m, cx| m.select_task(Some(id), cx));
-                                    },
-                                )),
-                                // Double-click checks the branch out, as in GitKraken.
-                                None => match targets.iter().find(|(n, _)| *n == first.name) {
-                                    Some((_, to)) => {
-                                        let to = to.clone();
-                                        pill.on_click(cx.listener(
-                                            move |this, ev: &ClickEvent, _, cx| {
-                                                if ev.click_count() == 2 {
-                                                    let to = to.clone();
-                                                    this.model.update(cx, |m, cx| {
-                                                        m.switch_branch(project, to, cx)
-                                                    });
-                                                }
-                                            },
-                                        ))
-                                    }
-                                    None => pill,
-                                },
-                            };
-                            pills = pills.child(pill);
-                            if refs.len() > 1 {
-                                pills = pills.child(
-                                    div()
-                                        .flex_none()
-                                        .px(zpx(4.))
-                                        .rounded_md()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .child(format!("+{}", refs.len() - 1)),
-                                );
+                        let pill = |r: &RefLabel| RefPill {
+                            label: r.clone(),
+                            task: matches!(r.kind, RefKind::Local { .. })
+                                .then(|| model.task_for_branch(project, &r.name))
+                                .flatten()
+                                .map(|t| (t.id, format!("{} \u{b7} {}", t.agent, t.title))),
+                            to: targets
+                                .iter()
+                                .find(|(n, _)| *n == r.name)
+                                .map(|(_, to)| to.clone()),
+                            color,
+                            project,
+                        };
+                        if let Some((first, more)) = refs.split_first() {
+                            pills = pills.child(pill(first).render(("ref", ix), &theme));
+                            if let Some(c) = commit.as_ref().filter(|_| !more.is_empty()) {
+                                let more: Vec<RefPill> = more.iter().map(pill).collect();
+                                pills = pills.child(more_refs(&c.id, more, color, &theme));
                             }
                         }
 

@@ -34,11 +34,6 @@ jobs:
           merge-multiple: true
       - name: Publish the release
         run: |
-          last=$(git tag --list 'build-*' --sort=-v:refname | head -1)
-          if [ -n "$last" ]; then
-            git log --no-merges --format='- %s' "$last..$GITHUB_SHA" > notes.md
-          else
-            echo "The first build." > notes.md
-          fi
+          scripts/release-notes.sh > notes.md
           gh release create "build-$N" packages/* --target "$GITHUB_SHA" \
             --title "Build $N" --notes-file notes.md
