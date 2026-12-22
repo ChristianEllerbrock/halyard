@@ -90,7 +90,7 @@ pub fn button() -> impl IntoElement {
         .label(format!("{}%", percent()))
         .tooltip("Zoom")
         .dropdown_menu_with_anchor(Anchor::BottomRight, |menu, _, _| {
-            LEVELS.iter().fold(menu, |menu, &level| {
+            LEVELS.iter().rev().fold(menu, |menu, &level| {
                 menu.item(
                     PopupMenuItem::new(format!("{level}%"))
                         .checked(level == percent())
