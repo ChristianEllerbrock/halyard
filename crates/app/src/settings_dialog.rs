@@ -143,16 +143,7 @@ impl SettingsView {
             .p_2()
             .flex()
             .flex_col()
-            .gap_0p5()
-            .child(
-                div()
-                    .px_2()
-                    .pt_1()
-                    .pb_1()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("ALL PROJECTS"),
-            );
+            .gap_0p5();
         for section in Section::ALL {
             let selected = section == self.section;
             let hover = theme.list_hover;
