@@ -1399,6 +1399,12 @@ impl Runtime {
         Ok(())
     }
 
+    /// Delete a tag here only; see `Repo::delete_tag`.
+    pub fn delete_tag(&self, project: ProjectId, name: &str) -> Result<()> {
+        Repo::open(&self.project(project)?.root)?.delete_tag(name)?;
+        Ok(())
+    }
+
     /// Discard every uncommitted change in the project folder.
     pub fn discard_changes(&self, project: ProjectId) -> Result<Option<ResetUndo>> {
         let repo = Repo::open(&self.project(project)?.root)?;

@@ -1,5 +1,6 @@
-//! "Create tag" in the Graph's right-click menu, with its dialog, and "Push tag v1.0 to origin".
-//! The push itself is a job of `fetch.rs`, so the bar above the Graph shows how it went.
+//! "Create tag" in the Graph's right-click menu, "Push tag v1.0 to origin" and "Delete tag v1.0",
+//! with their dialogs. What talks to the remote is a job of `fetch.rs`, so the bar above the Graph
+//! shows how it went.
 
 use crate::fetch::{Fetcher, Job};
 use crate::state::AppModel;
@@ -7,6 +8,7 @@ use crate::zoom::zpx;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
@@ -15,7 +17,7 @@ use gpui_kit::gpui::{
     App, AppContext as _, Focusable as _, ParentElement as _, Styled as _, Window, div,
 };
 use orch_core::model::ProjectId;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// The commit to tag, and the remote its tags can be pushed to.
@@ -35,10 +37,8 @@ pub fn menu(mut menu: PopupMenu, target: &Target, tags: &[String]) -> PopupMenu 
             .icon(IconName::Tag)
             .on_click(move |_, window, cx| ask(t.clone(), window, cx)),
     );
-    let Some(remote) = &target.remote else {
-        return menu;
-    };
     for tag in tags {
+        let Some(remote) = &target.remote else { break };
         let (project, remote, tag) = (target.project, remote.clone(), tag.clone());
         menu = menu.item(
             PopupMenuItem::new(format!("Push tag {tag} to {remote}"))
@@ -46,7 +46,104 @@ pub fn menu(mut menu: PopupMenu, target: &Target, tags: &[String]) -> PopupMenu 
                 .on_click(move |_, _, cx| push(project, remote.clone(), tag.clone(), cx)),
         );
     }
+    for tag in tags {
+        let (target, tag) = (target.clone(), tag.clone());
+        menu = menu.item(
+            PopupMenuItem::new(format!("Delete tag {tag}\u{2026}"))
+                .icon(IconName::Trash)
+                .on_click(move |_, window, cx| ask_delete(target.clone(), tag.clone(), window, cx)),
+        );
+    }
     menu
+}
+
+/// What deleting a tag means, for the dialog; `also` when it goes on the remote, too.
+fn consequence(remote: Option<&str>, also: bool) -> String {
+    match remote {
+        None => "Only the tag goes, with its message if it has one. The commit stays.".into(),
+        Some(remote) if also => format!(
+            "The tag is deleted here and on {remote}. Others who have fetched it keep their copy. \
+             The commit stays."
+        ),
+        Some(remote) => format!(
+            "The tag is deleted only here. If {remote} has it, the next fetch brings it back. \
+             The commit stays."
+        ),
+    }
+}
+
+/// "Delete tag v1.0?" It is not deleted on the remote unless that is ticked.
+fn ask_delete(target: Target, tag: String, window: &mut Window, cx: &mut App) {
+    let also = Rc::new(Cell::new(false));
+    let error = Rc::new(RefCell::new(None::<String>));
+    window.open_alert_dialog(cx, move |alert, _, cx| {
+        let theme = cx.theme().clone();
+        let remote = target.remote.clone();
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .text_sm()
+            .when_some(remote.clone(), |d, remote| {
+                let also = also.clone();
+                d.child(
+                    Checkbox::new("tag-delete-remote")
+                        .checked(also.get())
+                        .label(format!("Also delete it on {remote}"))
+                        .on_click(move |on, window, _| {
+                            also.set(*on);
+                            window.refresh();
+                        }),
+                )
+            })
+            .child(consequence(remote.as_deref(), also.get()))
+            .when_some(error.borrow().clone(), |d, e| {
+                d.child(div().text_color(theme.danger).child(e))
+            });
+        let (project, tag) = (target.project, tag.clone());
+        let (also, error) = (also.clone(), error.clone());
+        alert
+            .title(format!("Delete tag {tag}?"))
+            .width(zpx(480.))
+            .child(body)
+            .show_cancel(true)
+            .ok_text("Delete")
+            .ok_variant(ButtonVariant::Danger)
+            .on_ok(move |_, window, cx| {
+                if let Some(remote) = remote.clone().filter(|_| also.get()) {
+                    let tag = tag.clone();
+                    Fetcher::global(cx).update(cx, |f, cx| {
+                        f.start(project, Job::DeleteTag { remote, tag }, cx)
+                    });
+                    return true;
+                }
+                delete_here(project, tag.clone(), error.clone(), window, cx);
+                false // closed once the tag is gone
+            })
+    });
+}
+
+fn delete_here(
+    project: ProjectId,
+    tag: String,
+    error: Rc<RefCell<Option<String>>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let job = AppModel::global(cx).read(cx).delete_tag(project, tag);
+    window
+        .spawn(cx, async move |cx| {
+            let res = job.await;
+            let _ = cx.update(|window, cx| {
+                match res {
+                    Ok(()) => window.close_dialog(cx),
+                    Err(e) => *error.borrow_mut() = Some(e),
+                }
+                window.refresh();
+                AppModel::global(cx).update(cx, |m, cx| m.repo_changed(project, cx));
+            });
+        })
+        .detach();
 }
 
 fn push(project: ProjectId, remote: String, tag: String, cx: &mut App) {

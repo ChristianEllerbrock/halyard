@@ -1596,6 +1596,24 @@ impl AppModel {
         }
     }
 
+    /// Delete a tag here only, on a worker thread.
+    pub fn delete_tag(
+        &self,
+        project: ProjectId,
+        name: String,
+    ) -> impl Future<Output = Result<(), String>> + use<> {
+        let rt = self.rt.clone();
+        let job = self
+            .tokio
+            .spawn_blocking(move || rt.delete_tag(project, &name));
+        async move {
+            match job.await {
+                Ok(res) => res.map_err(|e| switch_error(&e)),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+    }
+
     /// See `Runtime::hard_reset_loss`; on a worker thread.
     pub fn hard_reset_loss(
         &self,

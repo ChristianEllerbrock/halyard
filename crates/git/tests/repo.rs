@@ -1260,4 +1260,30 @@ fn creates_and_pushes_tags() {
         Err(orch_git::FetchError::Other(e)) => assert!(e.contains("another tag"), "{e}"),
         other => panic!("{other:?}"),
     }
+
+    // Deleted here only: the next fetch brings it back, as the dialog says.
+    let tags = |repo: &Repo| out(repo, &["tag"]).replace('\n', " ");
+    let there = || out(&repo, &["ls-remote", "--tags", "--refs", "origin"]);
+    repo.delete_tag("v1.0").unwrap();
+    assert_eq!(tags(&repo), "plain");
+    assert!(repo.delete_tag("v1.0").is_err());
+    repo.fetch().unwrap();
+    assert_eq!(tags(&repo), "plain v1.0");
+
+    // Eve's own tag of that name does not delete the one there.
+    match theirs.delete_pushed_tag("origin", "v1.0") {
+        Err(orch_git::FetchError::Other(e)) => assert!(e.contains("another tag"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(tags(&theirs), "v1.0");
+    assert!(there().contains("refs/tags/v1.0"));
+
+    // On both sides; also when the remote does not have it (any more).
+    repo.delete_pushed_tag("origin", "v1.0").unwrap();
+    repo.create_tag("local", &first, "").unwrap();
+    repo.delete_pushed_tag("origin", "local").unwrap();
+    repo.fetch().unwrap();
+    assert_eq!(tags(&repo), "plain");
+    assert!(there().ends_with("refs/tags/plain"));
+    assert!(repo.delete_pushed_tag("origin", "local").is_err());
 }

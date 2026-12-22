@@ -20,6 +20,12 @@ impl Repo {
         Ok(())
     }
 
+    /// Delete a tag here only. If a remote has it, the next fetch brings it back.
+    pub fn delete_tag(&self, name: &str) -> Result<()> {
+        git(self.root(), &["tag", "-d", "--", name])?;
+        Ok(())
+    }
+
     /// Whether a new "tag" or "branch" (`what`) can have this name.
     pub(crate) fn check_new_name(&self, what: &str, prefix: &str, name: &str) -> Result<()> {
         let run = |args: &[&str]| git(self.root(), args);
