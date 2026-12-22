@@ -342,7 +342,11 @@ async fn follow_up_resumes_session() {
         &path,
         orig.replacen(
             "PROMPT=\"\"",
-            &format!("echo \"$@\" >> {}\nPROMPT=\"\"", log.display()),
+            // One line per call, whatever is in the arguments.
+            &format!(
+                "echo \"$@\" | tr '\\n' ' ' >> {0}\necho >> {0}\nPROMPT=\"\"",
+                log.display()
+            ),
             1,
         ),
     )
@@ -368,6 +372,10 @@ async fn follow_up_resumes_session() {
     let calls = fs::read_to_string(&log).unwrap();
     let second = calls.lines().nth(1).expect("second invocation");
     assert!(second.contains("--resume sess-echoargs"), "{second}");
+    // Every run is asked to tell its steps.
+    for call in calls.lines() {
+        assert!(call.contains("Step 2/5: Run the tests"), "{call}");
+    }
     assert_eq!(
         rt.task(t.id).unwrap().cost_usd,
         Some(1.0),

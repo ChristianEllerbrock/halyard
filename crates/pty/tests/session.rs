@@ -254,3 +254,25 @@ fn a_selection_stays_on_its_text() {
     s.select_to(at(0, 2, true));
     assert!(s.selected_text().is_some_and(|t| t.ends_with("new")));
 }
+
+#[test]
+fn pastes_as_one_block_where_the_program_wants_it() {
+    let paste = |modes: &str| {
+        let s = TerminalSession::spawn(
+            &sh(&format!("stty -echo; printf '{modes}ready\\n'; cat -v")),
+            SIZE,
+        )
+        .unwrap();
+        wait_until(&s, "the program", |s| s.text().contains("ready"));
+        // The end of a block inside the text must not end the block.
+        s.paste("one\r\ntwo\x1b[201~\nthree");
+        s.write("\n");
+        wait_until(&s, "the text", |s| s.text().contains("three"));
+        s.text()
+    };
+    assert_eq!(
+        paste("\\033[?2004h"),
+        "ready\n^[[200~one\ntwo[201~\nthree^[[201~"
+    );
+    assert_eq!(paste(""), "ready\none\ntwo^[[201~\nthree");
+}

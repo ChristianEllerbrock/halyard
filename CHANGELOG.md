@@ -3,6 +3,11 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
+## Build 15 (2026-12-22)
+
+- **Progress of a running task:** its card on the Board shows the step the agent is at, such as "Step 3 of 6 · Run the tests", with a small bar. Agents are now asked to split longer work into steps and to say when they begin one. Small tasks may show none.
+- **Paste into the terminals:** Cmd+V (Linux: Ctrl+Shift+V) pastes text into the orchestrator's terminal and the Shell. Several lines arrive as one block in programs that support it, such as Claude Code and zsh.
+
 ## Build 14 (2026-12-22)
 
 - **Copy from the terminals:** select text in the orchestrator's terminal or the Shell with the mouse and copy it with Cmd+C (Linux: Ctrl+Shift+C). A double click selects a word, a triple click a line, and Shift+click extends the selection.

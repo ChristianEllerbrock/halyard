@@ -116,6 +116,14 @@ const HANDOFF: &str = "handoff";
 const HANDOFF_AT: &str = "handoff_at";
 const WRAP_UP: &str = "wrap_up";
 
+/// Asks a task's agent to say which step it is at, for the progress on its card (the app
+/// reads the lines). Not all CLIs have a to-do list in this mode, but all can write a line.
+/// It names no app: grok went looking for that app's tools.
+pub const STEP_RULES: &str = "\
+The user watches how far you are. If the work takes more than two steps, split it into 3 to 7 short steps first. Whenever you begin a step, and before you do its work, write it as a line of its own in your reply: its number, the total and a few words. For example:\n\
+Step 2/5: Run the tests\n\
+Do this for every step, one at a time as you get there. Raise the total if more work turns up. These lines are plain text and need no tool. Do not mention them otherwise.";
+
 /// What "Wrap up" asks the orchestrator, unless the project has its own text.
 pub const DEFAULT_WRAP_UP: &str = "Wrap up this session: the user is about to close Halyard. \
 1) Check that the work done in this session is reflected in the project's documentation \
@@ -996,7 +1004,7 @@ impl Runtime {
             cwd,
             resume_session: resume,
             mcp_config: None,
-            system_prompt: None,
+            system_prompt: Some(STEP_RULES.into()),
             model: task.model.clone(),
             extra_dirs: self.siblings(&task).into_iter().map(|p| p.root).collect(),
         };
@@ -1074,9 +1082,14 @@ impl Runtime {
         });
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        // The protocol has no place for instructions of our own.
+        let text = match &req.system_prompt {
+            Some(rules) => format!("{rules}\n\n{}", req.prompt),
+            None => req.prompt.clone(),
+        };
         let prompt = orch_agents::acp::Prompt {
             cwd: &req.cwd,
-            text: &req.prompt,
+            text: &text,
             resume: req.resume_session.as_deref(),
             model: req.model.as_deref(),
             auto_approve: adapter.spec().auto_approve,

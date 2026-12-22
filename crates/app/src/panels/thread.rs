@@ -11,6 +11,7 @@ use crate::panels::tool_view::{
     DiffLine, ToolInfo, ToolKind, classify, clean_output, diff_lines, group_summary, head, relative,
 };
 use crate::state::{AppModel, CenterView, ModelEvent, OpenTarget};
+use crate::steps;
 use crate::zoom::zpx;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
@@ -682,8 +683,8 @@ impl ThreadPanel {
         let mut list = div().flex().flex_col().gap_0p5().pl_1().text_sm();
         for (title, status) in &info.steps {
             let (mark, color, done) = match status.as_str() {
-                "completed" | "done" => ("\u{2713}", theme.green, true),
-                "in_progress" | "active" => ("\u{25cf}", theme.yellow, false),
+                s if steps::is_done(s) => ("\u{2713}", theme.green, true),
+                s if steps::is_active(s) => ("\u{25cf}", theme.yellow, false),
                 _ => ("\u{25cb}", theme.muted_foreground, false),
             };
             list = list.child(

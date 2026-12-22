@@ -26,7 +26,13 @@ const CONTEXT: &str = "Terminal";
 
 gpui_kit::gpui::actions!(
     terminal,
-    [SendTab, SendBackTab, SendInterrupt, CopySelection]
+    [
+        SendTab,
+        SendBackTab,
+        SendInterrupt,
+        CopySelection,
+        PasteText
+    ]
 );
 
 pub fn init(cx: &mut App) {
@@ -35,11 +41,15 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("tab", SendTab, Some(CONTEXT)),
         KeyBinding::new("shift-tab", SendBackTab, Some(CONTEXT)),
         KeyBinding::new("ctrl-c", SendInterrupt, Some(CONTEXT)),
-        // Ctrl-C belongs to the program, so Copy takes Shift where there is no Cmd key.
+        // Ctrl-C belongs to the program, so Copy and Paste take Shift where there is no Cmd key.
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-c", CopySelection, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-v", PasteText, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-c", CopySelection, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-v", PasteText, Some(CONTEXT)),
     ]);
 }
 
@@ -432,6 +442,16 @@ impl TerminalPanel {
         self.select_to_pointer(cx);
     }
 
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        if let (Some(text), Some(s)) = (text.filter(|t| !t.is_empty()), &self.program.session) {
+            s.clear_selection();
+            s.scroll(ScrollTo::Bottom);
+            s.paste(&text);
+            cx.notify();
+        }
+    }
+
     fn copy(&mut self, cx: &mut Context<Self>) {
         let session = self.program.session.as_ref();
         if let Some(text) = session.and_then(|s| s.selected_text()) {
@@ -719,6 +739,7 @@ impl Render for TerminalPanel {
             .on_key_down(cx.listener(Self::on_key))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy(cx)))
+            .on_action(cx.listener(|this, _: &PasteText, _, cx| this.paste(cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .size_full()
             .relative()

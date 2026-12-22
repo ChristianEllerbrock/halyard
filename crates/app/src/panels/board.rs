@@ -4,6 +4,7 @@
 use crate::format::fmt_tokens;
 use crate::panels::tool_view::{self, ToolKind};
 use crate::state::{AppModel, CenterView, Lane, ModelEvent, OpenTarget};
+use crate::steps::Progress;
 use crate::zoom::zpx;
 use chrono::{DateTime, Utc};
 use gpui_kit::assets::IconName;
@@ -16,7 +17,7 @@ use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, font, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, font, px, relative,
 };
 use orch_core::model::{AgentEventKind, NoteKind, Task, TaskId, TaskState};
 use orch_core::task_engine::dependency_met;
@@ -134,7 +135,8 @@ pub(crate) fn activity_line(kind: &AgentEventKind) -> Option<String> {
             .lines()
             .rev()
             .map(str::trim)
-            .find(|l| !l.is_empty())
+            // The card shows the step on its own.
+            .find(|l| !l.is_empty() && crate::steps::parse_line(l).is_none())
             .map(|l| truncate(l, 60)),
         AgentEventKind::Error { message } => Some(message.clone()),
         _ => None,
@@ -174,6 +176,48 @@ fn lane_icon(lane: Lane) -> IconName {
         Lane::ReadyToMerge => IconName::GitMerge,
         Lane::Done => IconName::CircleCheck,
     }
+}
+
+/// "Step 3 of 6 · Run the tests" over a bar: the finished steps full, the current one faded.
+fn progress_row(id: TaskId, p: &Progress, theme: &Theme) -> impl IntoElement + use<> {
+    let share = |steps: usize| relative(steps as f32 / p.total as f32);
+    let active = usize::from(p.done < p.total);
+    let mut text = format!("Step {} of {}", p.step, p.total);
+    if !p.title.is_empty() {
+        text.push_str(&format!(" \u{b7} {}", p.title));
+    }
+    let whole = SharedString::from(text.clone());
+    div()
+        .id(SharedString::from(format!("steps-{id}")))
+        // Narrow lanes cut the text off.
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(whole.clone()).build(window, cx)
+        })
+        .flex()
+        .flex_col()
+        .gap_1()
+        .pl(zpx(28.))
+        .text_xs()
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(text),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .w_full()
+                .h(zpx(4.))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(theme.muted_foreground.opacity(0.25))
+                .child(div().h_full().w(share(p.done)).bg(theme.info))
+                .child(div().h_full().w(share(active)).bg(theme.info.opacity(0.45))),
+        )
 }
 
 impl gpui_kit::base::dock::Panel for BoardPanel {
@@ -408,6 +452,11 @@ impl BoardPanel {
             .flatten()
             .map(|(secs, _)| crate::run_clock::fmt_exact(secs));
 
+        let progress = (lane == Lane::Working)
+            .then(|| self.model.read(cx).progress(id))
+            .flatten()
+            .map(|p| progress_row(id, p, theme));
+
         let body = div()
             .flex()
             .flex_col()
@@ -488,6 +537,7 @@ impl BoardPanel {
                         })),
                 )
             })
+            .children(progress)
             // Tasks linked across repositories: how far their merges are.
             .when_some(linked, |el, (merged, total)| {
                 el.child(
