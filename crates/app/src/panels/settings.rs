@@ -1,4 +1,4 @@
-//! The AIs page of the settings window: configured agents (can they be the
+//! The AIs page of the settings dialog: configured agents (can they be the
 //! orchestrator? connect/disconnect them).
 //! The orchestrator agent is chosen on the toolbar's Start orchestrator button.
 

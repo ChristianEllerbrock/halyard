@@ -1,4 +1,4 @@
-//! The Tools page of the settings window: the orchestrator's MCP tools, grouped by what
+//! The Tools page of the settings dialog: the orchestrator's MCP tools, grouped by what
 //! they do, as the AI sees them (from `orch_mcp::catalog`).
 
 use gpui_kit::component::ActiveTheme as _;

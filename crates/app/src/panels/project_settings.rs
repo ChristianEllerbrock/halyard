@@ -297,9 +297,10 @@ impl Render for ProjectSettingsPanel {
                                     .xsmall()
                                     .ghost()
                                     .label("See the orchestrator's tools")
-                                    .on_click(|_, _, cx| {
-                                        crate::settings_window::open_at(
-                                            crate::settings_window::Section::Tools,
+                                    .on_click(|_, window, cx| {
+                                        crate::settings_dialog::open_at(
+                                            crate::settings_dialog::Section::Tools,
+                                            window,
                                             cx,
                                         )
                                     }),

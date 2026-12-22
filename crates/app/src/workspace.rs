@@ -1414,9 +1414,10 @@ impl Workspace {
                 }
                 menu.separator()
                     .item(
-                        PopupMenuItem::new("Connect AIs\u{2026}").on_click(|_, _, cx| {
-                            crate::settings_window::open_at(
-                                crate::settings_window::Section::Agents,
+                        PopupMenuItem::new("Connect AIs\u{2026}").on_click(|_, window, cx| {
+                            crate::settings_dialog::open_at(
+                                crate::settings_dialog::Section::Agents,
+                                window,
                                 cx,
                             )
                         }),
@@ -1473,11 +1474,14 @@ impl Workspace {
     /// Quit, unless an orchestrator did work since its last wrap-up: then ask
     /// whether to wrap up first. A second Quit while wrap-ups run quits at once.
     fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The title bar shows how a wrap-up goes; the settings would cover it.
+        crate::settings_dialog::close(window, cx);
         self.ask_quit(false, window, cx);
     }
 
     /// "Restart to update": as quitting, but first says so when agents are working.
     fn request_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::settings_dialog::close(window, cx);
         let working = self.model.read(cx).working();
         if working == 0 {
             self.ask_quit(true, window, cx);
@@ -1772,7 +1776,7 @@ impl Workspace {
                     .small()
                     .icon(IconName::Settings)
                     .tooltip("Settings")
-                    .on_click(|_, _, cx| crate::settings_window::open(cx)),
+                    .on_click(|_, window, cx| crate::settings_dialog::open(window, cx)),
             );
         TitleBar::new()
             .bg(theme.title_bar)
@@ -1838,9 +1842,17 @@ pub fn restart_to_update(cx: &mut gpui_kit::gpui::App) {
 /// which may offer a wrap-up first.
 pub fn init_menu(cx: &mut gpui_kit::gpui::App) {
     use gpui_kit::gpui::{KeyBinding, Menu, MenuItem};
-    // Deferred like Quit below: the settings window itself may be the one being updated.
     cx.on_action(|_: &About, cx| {
-        cx.defer(|cx| crate::settings_window::open_at(crate::settings_window::Section::About, cx));
+        let Some(handle) = cx.try_global::<MainWorkspace>().map(|m| m.1) else {
+            return;
+        };
+        // Deferred for the same reason as Quit below.
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                window.activate_window();
+                crate::settings_dialog::open(window, cx);
+            });
+        });
     });
     cx.on_action(|_: &Quit, cx| {
         let main = cx.try_global::<MainWorkspace>().map(|m| (m.0.clone(), m.1));
