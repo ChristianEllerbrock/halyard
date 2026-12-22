@@ -3,6 +3,12 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
+## Build 12 (2026-12-22)
+
+- **Interactive rebase:** right-click a commit in the Graph to rearrange the commits after it: pick, reword, squash or drop each one, and drag them into another order. "Undo rebase" takes it back.
+- **Lines to the labels:** in the Graph a line leads from each branch or tag to its commit, in full color for the one checked out and faded for the others.
+- **Delete a tag:** right-click its commit in the Graph. Tick "Also delete it on origin" to remove it there, too; otherwise the next fetch brings back a tag that origin has.
+
 ## Build 11 (2026-12-22)
 
 - **Local and remote branches in one label:** when a branch and its remote one are on the same commit, the Graph shows the name once. A laptop icon means the branch is on this computer, a cloud that it is on the remote.

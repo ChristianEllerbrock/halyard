@@ -8,7 +8,7 @@
 
 use crate::panels::{
     BoardPanel, CodePanel, DiffPanel, HistoryPanel, InspectorPanel, ProjectSettingsPanel,
-    ProjectsPanel, StatsPanel, TerminalPanel, ThreadPanel, WorkspaceSettingsPanel,
+    ProjectsPanel, RebasePanel, StatsPanel, TerminalPanel, ThreadPanel, WorkspaceSettingsPanel,
 };
 use crate::state::{AppModel, OpenTarget};
 use gpui_kit::base::dock::{
@@ -55,6 +55,12 @@ pub struct ThreadInfo {
 #[derive(Serialize, Deserialize)]
 pub struct ProjectInfo {
     pub project: ProjectId,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct RebaseInfo {
+    pub project: ProjectId,
+    pub commit: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -123,6 +129,7 @@ pub fn restorable(state: &PanelState, model: &AppModel) -> bool {
         "workspace_settings" => {
             info::<WorkspaceInfo>(state).is_some_and(|i| model.workspace(i.workspace).is_some())
         }
+        "rebase" => info::<RebaseInfo>(state).is_some_and(|i| has_project(i.project)),
         "stats" => info::<ProjectInfo>(state).is_some_and(|i| has_project(i.project)),
         "code" => info::<FileInfo>(state).is_some_and(|i| has_project(i.project)),
         "diff" => info::<DiffInfo>(state).is_some_and(|i| match i.target {
@@ -130,6 +137,7 @@ pub fn restorable(state: &PanelState, model: &AppModel) -> bool {
             | OpenTarget::WorkingDiff { project, .. }
             | OpenTarget::CommitDiff { project, .. }
             | OpenTarget::History { project }
+            | OpenTarget::Rebase { project, .. }
             | OpenTarget::ProjectSettings { project }
             | OpenTarget::Stats { project } => has_project(project),
             OpenTarget::TaskDiff { task } => has_task(task),
@@ -330,6 +338,12 @@ pub fn register(cx: &mut App) {
             .map(|i| i.project)
             .unwrap_or_default();
         panel_handle(cx.new(|cx| StatsPanel::new(project, window, cx)))
+    });
+    register_panel(cx, "rebase", |ctx, _, cx| {
+        let (project, commit) = info::<RebaseInfo>(ctx.state())
+            .map(|i| (i.project, i.commit))
+            .unwrap_or_default();
+        panel_handle(cx.new(|cx| RebasePanel::new(project, commit, cx)))
     });
     register_panel(cx, "code", |ctx, window, cx| {
         let FileInfo {

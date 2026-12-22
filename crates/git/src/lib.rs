@@ -4,6 +4,7 @@ mod branches;
 mod fetch;
 mod history;
 mod rebase;
+mod rebase_steps;
 mod staging;
 mod sync;
 mod tags;
@@ -12,6 +13,7 @@ pub use branches::{Branches, ResetMode, ResetUndo, SwitchTo};
 pub use fetch::{FetchError, FetchInfo};
 pub use history::{CommitDetails, Comparison, FileChange, GraphCommit, RefKind, RefLabel};
 pub use rebase::Rewrite;
+pub use rebase_steps::{NewCommit, PlannedCommit, RebaseRange};
 pub use staging::{LastCommit, WorkingState};
 pub use sync::{PushTo, Sync};
 
@@ -81,10 +83,15 @@ pub struct Repo {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    git_env(dir, args, &[])
+}
+
+fn git_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(args)
+        .envs(env.iter().copied())
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         .output()?;

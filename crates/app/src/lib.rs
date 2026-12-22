@@ -13,6 +13,7 @@ mod links;
 mod note_dialog;
 mod panels;
 mod rebase;
+mod rebase_plan;
 mod reset;
 mod run_clock;
 mod settings_dialog;
@@ -133,6 +134,7 @@ gpui_kit::assets::icon_assets!(
         GitGraph,
         GitMerge,
         GitPullRequestArrow,
+        ListOrdered,
         Laptop,
         Layers,
         List,

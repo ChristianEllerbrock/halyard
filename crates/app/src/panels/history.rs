@@ -624,6 +624,21 @@ fn lane_x(col: usize) -> f32 {
     col as f32 * LANE_W + LANE_W / 2. + 4.
 }
 
+/// A piece of the line from a commit's labels to its dot, in the middle of the row: faded, unless
+/// it is the commit checked out.
+fn ref_line(color: Hsla, checked_out: bool) -> Div {
+    let (h, color) = match checked_out {
+        true => (2., color),
+        false => (1., color.opacity(REF_TINT)),
+    };
+    div()
+        .absolute()
+        .left_0()
+        .top(zpx((ROW_H - h) / 2.))
+        .h(zpx(h))
+        .bg(color)
+}
+
 /// A branch or tag of a commit, on the color of its branch line.
 #[derive(Clone)]
 struct RefPill {
@@ -997,14 +1012,21 @@ impl Render for HistoryPanel {
                         let cols = this.model.read(cx).graph_columns().clone();
                         let mut pills = div()
                             .w(zpx(cols.width(Column::Refs, gw)))
+                            .h_full()
                             .flex_none()
                             .overflow_hidden()
-                            .px(zpx(6.))
+                            .pl(zpx(6.))
                             .flex()
                             .items_center()
                             .gap_1();
                         let refs: &[RefLabel] = commit.as_ref().map_or(&[], |c| &c.refs);
                         let targets = checkouts(refs, &this.commits);
+                        let checked_out = refs.iter().any(|r| {
+                            matches!(
+                                r.kind,
+                                RefKind::Local { current: true } | RefKind::DetachedHead
+                            )
+                        });
                         let tag_remote = this.fetch.tag_remote.clone();
                         let current = this
                             .commits
@@ -1032,6 +1054,16 @@ impl Render for HistoryPanel {
                                 let more: Vec<RefPill> = more.iter().map(pill).collect();
                                 pills = pills.child(more_refs(&c.id, more, color, &theme));
                             }
+                            // From the last label on; the Graph column goes on to the dot.
+                            pills = pills.child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .h_full()
+                                    .min_w(zpx(10.))
+                                    .ml(zpx(-4.))
+                                    .child(ref_line(color, checked_out).w_full()),
+                            );
                         }
 
                         // Graph column.
@@ -1048,22 +1080,15 @@ impl Render for HistoryPanel {
                             .w(zpx(cols.width(Column::Graph, gw)))
                             .h_full()
                             .overflow_hidden()
+                            // Below the lanes it crosses.
+                            .when(!refs.is_empty(), |d| {
+                                d.child(ref_line(color, checked_out).w(zpx(lane_x(row.col))))
+                            })
                             .child(paint_edges(
                                 conv(&row.up),
                                 conv(&row.down),
                                 if is_wip { 0.5 } else { 1. },
                             ));
-                        if !refs.is_empty() {
-                            graph_col = graph_col.child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top(zpx(ROW_H / 2. - 0.5))
-                                    .h(px(1.))
-                                    .w(zpx(lane_x(row.col)))
-                                    .bg(color),
-                            );
-                        }
                         // The dots tell the branch only; who made a commit is before its message.
                         let circle = |size: f32| {
                             div()
@@ -1073,12 +1098,6 @@ impl Render for HistoryPanel {
                                 .size(zpx(size))
                                 .rounded_full()
                         };
-                        let checked_out = refs.iter().any(|r| {
-                            matches!(
-                                r.kind,
-                                RefKind::Local { current: true } | RefKind::DetachedHead
-                            )
-                        });
                         graph_col = if is_wip {
                             graph_col
                                 .child(circle(14.).border_2().border_color(theme.muted_foreground))
@@ -1250,6 +1269,8 @@ impl Render for HistoryPanel {
                             commit: c.id.clone(),
                             short: c.short.clone(),
                         });
+                        // Nothing comes after the commit the branch is on.
+                        let is_head = checked_out;
                         // A commit the branch has already is no new base for it.
                         let can_rebase = !this.contained.contains(&c.id);
                         let tag = crate::tag_dialog::Target {
@@ -1329,6 +1350,25 @@ impl Render for HistoryPanel {
                                             .icon(IconName::GitPullRequestArrow)
                                             .on_click(move |_, window, cx| {
                                                 crate::rebase::start(to.clone(), window, cx)
+                                            }),
+                                        );
+                                }
+                                if !is_head {
+                                    let target = OpenTarget::Rebase {
+                                        project,
+                                        commit: reset.commit.clone(),
+                                    };
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(format!(
+                                                "Interactive rebase of {} onto this commit\u{2026}",
+                                                reset.branch
+                                            ))
+                                            .icon(IconName::ListOrdered)
+                                            .on_click(move |_, _, cx| {
+                                                let target = target.clone();
+                                                AppModel::global(cx)
+                                                    .update(cx, |m, cx| m.open(target, cx));
                                             }),
                                         );
                                 }

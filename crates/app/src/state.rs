@@ -151,6 +151,8 @@ pub enum OpenTarget {
     },
     /// The project's commit graph across all branches.
     History { project: ProjectId },
+    /// Interactive rebase of the branch checked out onto a commit.
+    Rebase { project: ProjectId, commit: String },
     /// A task's changes: its branch while in review, the merge once merged.
     TaskDiff { task: TaskId },
     /// The project's settings page.
@@ -1484,6 +1486,33 @@ impl AppModel {
         });
     }
 
+    /// See `Runtime::rebase_range`; on a worker thread.
+    pub fn rebase_range(
+        &self,
+        project: ProjectId,
+        onto: String,
+    ) -> impl Future<Output = Result<orch_git::RebaseRange>> + use<> {
+        let rt = self.rt.clone();
+        let job = self
+            .tokio
+            .spawn_blocking(move || rt.rebase_range(project, &onto));
+        async move { job.await.map_err(|e| anyhow!("{e}"))? }
+    }
+
+    /// Run an interactive rebase on a worker thread. Undone like a reset.
+    pub fn rebase_steps(
+        &mut self,
+        project: ProjectId,
+        range: orch_git::RebaseRange,
+        new: Vec<orch_git::NewCommit>,
+        cx: &mut Context<Self>,
+    ) {
+        let run = move |rt: &Runtime| rt.rebase_steps(project, &range, &new);
+        self.move_head(project, "Not rebased.", cx, run, move |this, undo| {
+            this.resets.entry(project).or_default().push(undo);
+        });
+    }
+
     /// See `Runtime::rewrite`; on a worker thread.
     pub fn rewrite(
         &self,
@@ -1588,6 +1617,24 @@ impl AppModel {
         let job = self
             .tokio
             .spawn_blocking(move || rt.create_tag(project, &name, &commit, &message));
+        async move {
+            match job.await {
+                Ok(res) => res.map_err(|e| switch_error(&e)),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+    }
+
+    /// Delete a tag here only, on a worker thread.
+    pub fn delete_tag(
+        &self,
+        project: ProjectId,
+        name: String,
+    ) -> impl Future<Output = Result<(), String>> + use<> {
+        let rt = self.rt.clone();
+        let job = self
+            .tokio
+            .spawn_blocking(move || rt.delete_tag(project, &name));
         async move {
             match job.await {
                 Ok(res) => res.map_err(|e| switch_error(&e)),

@@ -30,7 +30,15 @@ pub enum Job {
     Fetch,
     Pull(String),
     Push(String),
-    PushTag { remote: String, tag: String },
+    PushTag {
+        remote: String,
+        tag: String,
+    },
+    /// On the remote and here.
+    DeleteTag {
+        remote: String,
+        tag: String,
+    },
 }
 
 impl Job {
@@ -40,15 +48,18 @@ impl Job {
             Job::Pull(branch) => repo.fetch_upstream(branch),
             Job::Push(branch) => repo.push(branch),
             Job::PushTag { remote, tag } => repo.push_tag(remote, tag),
+            Job::DeleteTag { remote, tag } => repo.delete_pushed_tag(remote, tag),
         }
     }
 
-    /// Whether the message of `failed` stays after this job went well: a tag that was pushed says
+    fn is_tag(&self) -> bool {
+        matches!(self, Job::PushTag { .. } | Job::DeleteTag { .. })
+    }
+
+    /// Whether the message of `failed` stays after this job went well: a tag that was pushed or deleted says
     /// nothing about another push, and it may have been waiting for that one.
     fn leaves(&self, failed: &Job) -> bool {
-        matches!(self, Job::PushTag { .. })
-            && matches!(failed, Job::Push(_) | Job::PushTag { .. })
-            && self != failed
+        self.is_tag() && (failed.is_tag() || matches!(failed, Job::Push(_))) && self != failed
     }
 }
 
@@ -58,10 +69,10 @@ struct State {
     /// When the last job from here ended, and why it failed if it did.
     ended: Option<SystemTime>,
     error: Option<(Job, FetchError)>,
-    /// Tags to push once the running job is done.
+    /// Tags to push or delete once the running job is done.
     waiting: VecDeque<Job>,
-    /// The tag the last job pushed. Nothing else in the Graph shows that it worked.
-    pushed: Option<String>,
+    /// What the last job did with a tag. Nothing else in the Graph shows that it worked.
+    done: Option<String>,
 }
 
 impl State {
@@ -179,7 +190,7 @@ impl Fetcher {
         .detach();
     }
 
-    /// One job at a time for each project. While one runs, a tag to push waits for it (it may be
+    /// One job at a time for each project. While one runs, a tag to push or delete waits for it (it may be
     /// the automatic fetch); anything else is dropped, its button is off then.
     pub fn start(&mut self, project: ProjectId, job: Job, cx: &mut Context<Self>) {
         let Some(root) = AppModel::global(cx).read(cx).project_root(project) else {
@@ -187,13 +198,13 @@ impl Fetcher {
         };
         let state = self.projects.entry(project).or_default();
         if state.running.is_some() {
-            if matches!(job, Job::PushTag { .. }) {
+            if job.is_tag() {
                 state.waiting.push_back(job);
             }
             return;
         }
         state.running = Some(job.clone());
-        state.pushed = None;
+        state.done = None;
         cx.notify();
         // It can take minutes: a thread of its own, not one of the few for background work.
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -217,9 +228,15 @@ impl Fetcher {
                     (Job::Pull(branch), Ok(())) => Some(branch.clone()),
                     _ => None,
                 };
-                if let (Job::PushTag { remote, tag }, Ok(())) = (&job, &res) {
-                    state.pushed = Some(format!("Tag {tag} pushed to {remote}"));
-                }
+                state.done = match (&job, &res) {
+                    (Job::PushTag { remote, tag }, Ok(())) => {
+                        Some(format!("Tag {tag} pushed to {remote}"))
+                    }
+                    (Job::DeleteTag { remote, tag }, Ok(())) => {
+                        Some(format!("Tag {tag} deleted, also on {remote}"))
+                    }
+                    _ => None,
+                };
                 let before = state.error.take();
                 state.error = match res {
                     Err(e) => Some((job.clone(), e)),
@@ -253,11 +270,12 @@ fn explain(job: &Job, error: &FetchError) -> String {
         Job::Pull(_) => ("Not pulled", "Pull"),
         Job::Push(_) => ("Not pushed", "Push"),
         Job::PushTag { tag, .. } => (&*format!("Tag {tag} not pushed"), "Push"),
+        Job::DeleteTag { tag, .. } => (&*format!("Tag {tag} not deleted"), "Push"),
     };
     match error {
-        FetchError::Login if matches!(job, Job::PushTag { .. }) => format!(
+        FetchError::Login if job.is_tag() => format!(
             "{not}: the remote refused the login, or git has none for it. Push once in a terminal, \
-             then right-click the tag's commit to push the tag."
+             then right-click the tag's commit to try again."
         ),
         FetchError::Login => format!(
             "{not}: the remote refused the login, or git has none for it. {button} once in a \
@@ -377,12 +395,13 @@ pub fn bar(
                 Job::Pull(_) => "Pulling\u{2026}",
                 Job::Push(_) => "Pushing\u{2026}",
                 Job::PushTag { tag, .. } => &format!("Pushing tag {tag}\u{2026}"),
+                Job::DeleteTag { tag, .. } => &format!("Deleting tag {tag}\u{2026}"),
             };
             (text.to_string(), theme.muted_foreground)
         }
         (_, Some((job, e @ FetchError::Offline)), _) => (explain(job, e), theme.muted_foreground),
         (_, Some((job, e)), _) => (explain(job, e), theme.warning),
-        (_, None, _) if let Some(text) = state.and_then(|s| s.pushed.clone()) => {
+        (_, None, _) if let Some(text) = state.and_then(|s| s.done.clone()) => {
             (text, theme.muted_foreground)
         }
         (_, None, Some(t)) => {
@@ -528,5 +547,11 @@ mod tests {
         assert!(!tag("v1").leaves(&tag("v1")), "the second try worked");
         assert!(!tag("v1").leaves(&Job::Fetch));
         assert!(!Job::Fetch.leaves(&tag("v1")));
+        let delete = Job::DeleteTag {
+            remote: "origin".into(),
+            tag: "v1".into(),
+        };
+        assert!(delete.leaves(&Job::Push("main".into())));
+        assert!(!delete.leaves(&delete.clone()));
     }
 }

@@ -1,6 +1,8 @@
 //! Integration tests against real temporary git repositories.
 
-use orch_git::{GitError, MergeOutcome, Repo, ResetMode, SwitchTo, WorkingState};
+use orch_git::{
+    GitError, MergeOutcome, NewCommit, RebaseRange, Repo, ResetMode, SwitchTo, WorkingState,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1259,5 +1261,171 @@ fn creates_and_pushes_tags() {
     match theirs.push_tag("origin", "v1.0") {
         Err(orch_git::FetchError::Other(e)) => assert!(e.contains("another tag"), "{e}"),
         other => panic!("{other:?}"),
+    }
+
+    // Deleted here only: the next fetch brings it back, as the dialog says.
+    let tags = |repo: &Repo| out(repo, &["tag"]).replace('\n', " ");
+    let there = || out(&repo, &["ls-remote", "--tags", "--refs", "origin"]);
+    repo.delete_tag("v1.0").unwrap();
+    assert_eq!(tags(&repo), "plain");
+    assert!(repo.delete_tag("v1.0").is_err());
+    repo.fetch().unwrap();
+    assert_eq!(tags(&repo), "plain v1.0");
+
+    // Eve's own tag of that name does not delete the one there.
+    match theirs.delete_pushed_tag("origin", "v1.0") {
+        Err(orch_git::FetchError::Other(e)) => assert!(e.contains("another tag"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(tags(&theirs), "v1.0");
+    assert!(there().contains("refs/tags/v1.0"));
+
+    // On both sides; also when the remote does not have it (any more).
+    repo.delete_pushed_tag("origin", "v1.0").unwrap();
+    repo.create_tag("local", &first, "").unwrap();
+    repo.delete_pushed_tag("origin", "local").unwrap();
+    repo.fetch().unwrap();
+    assert_eq!(tags(&repo), "plain");
+    assert!(there().ends_with("refs/tags/plain"));
+    assert!(repo.delete_pushed_tag("origin", "local").is_err());
+}
+
+#[test]
+fn interactive_rebase_reorders_rewords_squashes_and_drops() {
+    let (_t, repo, _) = with_remote();
+    let onto = repo.head_commit().unwrap();
+    for f in ["a", "b", "c", "d"] {
+        commit_file(&repo, &format!("new-{f}.txt"), "1\n");
+        if f == "a" {
+            repo.push("main").unwrap();
+        }
+    }
+    // Settings that would get in the way.
+    for (k, v) in [
+        ("rebase.missingCommitsCheck", "error"),
+        ("rebase.autoSquash", "true"),
+        ("rebase.updateRefs", "true"),
+        ("rebase.rebaseMerges", "true"),
+        ("commit.cleanup", "strip"),
+    ] {
+        sh(repo.root(), &["config", k, v]);
+    }
+    sh(repo.root(), &["branch", "other"]);
+    let range = repo.rebase_range(&onto).unwrap();
+    assert_eq!((range.branch.as_str(), range.merges), ("main", 0));
+    assert!(range.linear);
+    let pushed: Vec<bool> = range.commits.iter().map(|c| c.pushed).collect();
+    assert_eq!(pushed, [false, false, false, true], "newest first");
+    let ids: Vec<String> = range.commits.iter().map(|c| c.id.clone()).collect();
+    let [d, c, b, a] = &ids[..] else { panic!() };
+    let new = |commits: &[&String], message: Option<&str>| NewCommit {
+        commits: commits.iter().map(|c| c.to_string()).collect(),
+        message: message.map(str::to_string),
+    };
+
+    // c, then b with d inside and a message with a line git would take for a comment; a dropped.
+    let message = "It's new\n\n# kept";
+    let steps = [new(&[c], None), new(&[b, d], Some(message))];
+    let undo = repo.rebase_steps(&range, &steps).unwrap();
+    let after = repo.rebase_range(&onto).unwrap();
+    let messages: Vec<&str> = after.commits.iter().map(|c| c.message.as_str()).collect();
+    assert_eq!(messages, [message, &range.commits[1].message]);
+    let has = |f: &str| repo.root().join(f).exists();
+    assert!(!has("new-a.txt") && has("new-b.txt") && has("new-c.txt") && has("new-d.txt"));
+    sh(repo.root(), &["diff", "--quiet", "other", &range.head]);
+    assert!(!repo.root().join(".git/halyard-rebase").exists());
+    assert!(undo.is_rebase());
+
+    // The list is of before; after the undo it fits again.
+    let e = repo.rebase_steps(&range, &steps).unwrap_err().to_string();
+    assert!(e.contains("moved on"), "{e}");
+    repo.undo_reset(&undo).unwrap();
+    assert_eq!(repo.head_commit().unwrap(), range.head);
+
+    // Unchanged commits at the start stay the same ones.
+    let steps = [new(&[a], None), new(&[b], Some("B")), new(&[c, d], None)];
+    let undo = repo.rebase_steps(&range, &steps).unwrap();
+    let after = repo.rebase_range(&onto).unwrap();
+    assert_eq!(after.commits.len(), 3);
+    assert_eq!(after.commits[2].id, *a);
+    assert_eq!(after.commits[0].message, range.commits[1].message);
+    repo.undo_reset(&undo).unwrap();
+
+    // Refused, with nothing changed.
+    let refused = |range: &RebaseRange, steps: &[NewCommit], why: &str| {
+        let e = repo.rebase_steps(range, steps).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+        assert_eq!(repo.head_commit().unwrap(), range.head);
+        assert_eq!(repo.current_branch().unwrap(), "main");
+        assert!(!repo.root().join(".git/rebase-merge").exists());
+    };
+    refused(&range, &[], "At least one");
+    refused(&range, &[new(&[a, a], None)], "do not fit");
+    refused(&range, &[new(&[&onto], None)], "do not fit");
+    fs::write(repo.root().join("new-a.txt"), "draft\n").unwrap();
+    refused(&range, &[new(&[a], None)], "uncommitted changes");
+    sh(repo.root(), &["checkout", "-q", "new-a.txt"]);
+
+    // A change before the file is there; a change squashed with its reverse.
+    commit_file(&repo, "new-a.txt", "2\n");
+    commit_file(&repo, "new-a.txt", "1\n");
+    let range = repo.rebase_range(&onto).unwrap();
+    let (back, change) = (&range.commits[0].id, &range.commits[1].id);
+    refused(
+        &range,
+        &[new(&[change], None), new(&[a], None)],
+        "conflicts in new-a.txt",
+    );
+    refused(
+        &range,
+        &[new(&[a], None), new(&[change, back], Some("x"))],
+        "cancel each other out",
+    );
+}
+
+#[test]
+fn interactive_rebase_onto_another_line_leaves_merges_out() {
+    let (_t, repo, _) = with_remote();
+    sh(repo.root(), &["switch", "-q", "-c", "side"]);
+    commit_file(&repo, "side.txt", "1\n");
+    sh(repo.root(), &["switch", "-q", "main"]);
+    commit_file(&repo, "m.txt", "1\n");
+    let base = repo.head_commit().unwrap();
+    sh(repo.root(), &["switch", "-q", "-c", "feature", "side"]);
+    commit_file(&repo, "f.txt", "1\n");
+    sh(repo.root(), &["switch", "-q", "-c", "more", "side"]);
+    commit_file(&repo, "more.txt", "1\n");
+    sh(repo.root(), &["switch", "-q", "feature"]);
+    sh(repo.root(), &["merge", "-q", "--no-edit", "more"]);
+    // The base gets one of the commits under another id.
+    sh(repo.root(), &["switch", "-q", "main"]);
+    sh(repo.root(), &["cherry-pick", "side"]);
+    let base_with_side = repo.head_commit().unwrap();
+    sh(repo.root(), &["switch", "-q", "feature"]);
+
+    let range = repo.rebase_range(&base).unwrap();
+    assert_eq!(
+        (range.commits.len(), range.merges, range.linear),
+        (3, 1, false)
+    );
+    let range = repo.rebase_range(&base_with_side).unwrap();
+    assert_eq!(range.commits.len(), 2);
+    let steps: Vec<NewCommit> = range
+        .commits
+        .iter()
+        .rev()
+        .map(|c| NewCommit {
+            commits: vec![c.id.clone()],
+            message: None,
+        })
+        .collect();
+    repo.rebase_steps(&range, &steps).unwrap();
+    let after = repo.rebase_range(&base_with_side).unwrap();
+    assert_eq!(
+        (after.commits.len(), after.merges, after.linear),
+        (2, 0, true)
+    );
+    for f in ["side.txt", "m.txt", "f.txt", "more.txt"] {
+        assert!(repo.root().join(f).exists(), "{f}");
     }
 }
