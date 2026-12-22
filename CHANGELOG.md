@@ -3,7 +3,7 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
-## Next build
+## Build 10 (2026-12-22)
 
 - **Tags:** right-click a commit in the Graph to create a tag there, with a message if you want an annotated one, and to push it in the same step. A tag that exists already can be pushed from the same menu.
 - **Compare two commits:** click one in the Graph, then the other with Cmd (Ctrl on Linux) or Shift held, or right-click it and choose Compare. The Inspector lists the files that differ; click one to see its difference.
