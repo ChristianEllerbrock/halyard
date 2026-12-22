@@ -21,6 +21,7 @@ use gpui_kit::component::dock::Panel;
 use gpui_kit::component::hover_card::HoverCard;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     Anchor, App, AppContext as _, ClickEvent, Context, Div, DragMoveEvent, ElementId, Entity,
@@ -119,6 +120,23 @@ fn checkouts(refs: &[RefLabel], commits: &[GraphCommit]) -> Vec<(String, SwitchT
                 return None;
             }
             Some((r.name.clone(), to))
+        })
+        .collect()
+}
+
+/// The labels of a commit, each with the remote branches of the same name that are there too: a
+/// branch and its `origin/` one are shown as one.
+fn with_remotes(refs: &[RefLabel]) -> Vec<(RefLabel, Vec<String>)> {
+    let local = |r: &RefLabel| matches!(r.kind, RefKind::Local { .. });
+    let of = |remote: &RefLabel, name: &str| {
+        remote.kind == RefKind::Remote
+            && remote.name.split_once('/').is_some_and(|(_, n)| n == name)
+    };
+    refs.iter()
+        .filter(|r| !refs.iter().any(|l| local(l) && of(r, &l.name)))
+        .map(|r| {
+            let remotes = refs.iter().filter(|o| local(r) && of(o, &r.name));
+            (r.clone(), remotes.map(|o| o.name.clone()).collect())
         })
         .collect()
 }
@@ -610,6 +628,8 @@ fn lane_x(col: usize) -> f32 {
 #[derive(Clone)]
 struct RefPill {
     label: RefLabel,
+    /// The remote branches it stands for besides a local one.
+    remotes: Vec<String>,
     /// The task of a task branch, and what the pill says instead of the branch's name.
     task: Option<(TaskId, String)>,
     /// What a double-click checks out.
@@ -628,10 +648,24 @@ impl RefPill {
         let text = match (&self.task, &self.label.kind) {
             (Some((_, title)), _) => title.clone(),
             (None, RefKind::DetachedHead) => "HEAD".into(),
+            // The cloud says that it is there; another remote keeps its name.
+            (None, RefKind::Remote) => {
+                let name = &self.label.name;
+                name.strip_prefix("origin/").unwrap_or(name).to_string()
+            }
             (None, _) => self.label.name.clone(),
         };
+        let is_local = matches!(self.label.kind, RefKind::Local { .. });
+        let on_remote = self.label.kind == RefKind::Remote || !self.remotes.is_empty();
+        let names: Vec<&str> = std::iter::once(&self.label.name)
+            .chain(&self.remotes)
+            .map(String::as_str)
+            .collect();
+        let names = SharedString::from(names.join(", "));
+        let icon = |i: IconName| Icon::new(i).xsmall().flex_none();
         div()
             .id(id)
+            .tooltip(move |window, cx| Tooltip::new(names.clone()).build(window, cx))
             .flex()
             .items_center()
             .gap_1()
@@ -656,7 +690,12 @@ impl RefPill {
                 RefKind::Tag => d.child("\u{25c6}"),
                 _ => d,
             })
-            .child(div().truncate().child(text))
+            .child(div().min_w_0().truncate().child(text))
+            // Where the branch is, as in GitKraken. A task's branch is always here.
+            .when(is_local && self.task.is_none(), |d| {
+                d.child(icon(IconName::Laptop))
+            })
+            .when(on_remote, |d| d.child(icon(IconName::Cloud)))
             .map(|d| match (self.task, self.to) {
                 (Some((task, _)), _) => d.cursor_pointer().on_click(move |_, _, cx| {
                     cx.stop_propagation();
@@ -973,8 +1012,9 @@ impl Render for HistoryPanel {
                             .flat_map(|c| &c.refs)
                             .find(|r| r.kind == RefKind::Local { current: true })
                             .map(|r| r.name.clone());
-                        let pill = |r: &RefLabel| RefPill {
+                        let pill = |(r, remotes): &(RefLabel, Vec<String>)| RefPill {
                             label: r.clone(),
+                            remotes: remotes.clone(),
                             task: matches!(r.kind, RefKind::Local { .. })
                                 .then(|| model.task_for_branch(project, &r.name))
                                 .flatten()
@@ -986,7 +1026,7 @@ impl Render for HistoryPanel {
                             color,
                             project,
                         };
-                        if let Some((first, more)) = refs.split_first() {
+                        if let Some((first, more)) = with_remotes(refs).split_first() {
                             pills = pills.child(pill(first).render(("ref", ix), &theme));
                             if let Some(c) = commit.as_ref().filter(|_| !more.is_empty()) {
                                 let more: Vec<RefPill> = more.iter().map(pill).collect();
@@ -1467,6 +1507,37 @@ mod tests {
         let mut ids: Vec<_> = contained(&commits).into_iter().collect();
         ids.sort();
         assert_eq!(ids, ["a", "b", "c", "m"]);
+    }
+
+    #[test]
+    fn a_branch_and_its_remote_one_are_one_label() {
+        let r = |name: &str, kind| RefLabel {
+            name: name.into(),
+            kind,
+        };
+        let refs = [
+            r("main", RefKind::Local { current: true }),
+            r("feature/x", RefKind::Local { current: false }),
+            r("origin/feature/x", RefKind::Remote),
+            r("origin/main", RefKind::Remote),
+            r("origin/other", RefKind::Remote),
+            r("upstream/main", RefKind::Remote),
+            r("main", RefKind::Tag),
+        ];
+        let shown: Vec<_> = with_remotes(&refs)
+            .into_iter()
+            .map(|(l, remotes)| (l.name, remotes.join(" ")))
+            .collect();
+        let shown: Vec<_> = shown.iter().map(|(a, b)| (&a[..], &b[..])).collect();
+        assert_eq!(
+            shown,
+            [
+                ("main", "origin/main upstream/main"),
+                ("feature/x", "origin/feature/x"),
+                ("origin/other", ""),
+                ("main", ""),
+            ]
+        );
     }
 
     #[test]
