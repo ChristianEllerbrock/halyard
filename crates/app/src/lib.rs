@@ -12,6 +12,7 @@ mod layout;
 mod links;
 mod note_dialog;
 mod panels;
+mod rebase;
 mod reset;
 mod run_clock;
 mod settings_dialog;
@@ -129,6 +130,7 @@ gpui_kit::assets::icon_assets!(
         GitCommitHorizontal,
         GitGraph,
         GitMerge,
+        GitPullRequestArrow,
         Layers,
         List,
         ListTodo,

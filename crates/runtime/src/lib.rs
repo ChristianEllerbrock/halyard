@@ -18,7 +18,7 @@ use orch_core::model::{
 };
 use orch_core::store::{Run, Store};
 use orch_core::task_engine::{self, TaskAction};
-use orch_git::{Branches, MergeOutcome, Repo, ResetMode, ResetUndo, SwitchTo};
+use orch_git::{Branches, MergeOutcome, Repo, ResetMode, ResetUndo, Rewrite, SwitchTo};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -1359,6 +1359,23 @@ impl Runtime {
         let repo = Repo::open(&self.project(project)?.root)?;
         let _tree = self.tree_lock.lock().expect("tree lock");
         Ok(repo.reset(branch, commit, mode)?)
+    }
+
+    /// Rebase the branch checked out in the project folder onto a commit; see `Repo::rebase`.
+    pub fn rebase_branch(
+        &self,
+        project: ProjectId,
+        branch: &str,
+        commit: &str,
+    ) -> Result<ResetUndo> {
+        let repo = Repo::open(&self.project(project)?.root)?;
+        let _tree = self.tree_lock.lock().expect("tree lock");
+        Ok(repo.rebase(branch, commit)?)
+    }
+
+    /// The commits that rebase would replace.
+    pub fn rewrite(&self, project: ProjectId, commit: &str) -> Result<Rewrite> {
+        Ok(Repo::open(&self.project(project)?.root)?.rewrite(commit)?)
     }
 
     /// Bring the fetched commits of its remote branch into the branch checked out.

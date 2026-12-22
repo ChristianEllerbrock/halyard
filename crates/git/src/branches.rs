@@ -97,6 +97,7 @@ impl Repo {
             to,
             mode,
             kept,
+            rebased: false,
         }))
     }
 
@@ -106,7 +107,7 @@ impl Repo {
         self.check_branch(&undo.branch)?;
         if self.head_commit()? != undo.to {
             return Err(GitError::Refused(format!(
-                "\"{}\" has moved on since the reset.",
+                "\"{}\" has moved on since then.",
                 undo.branch
             )));
         }
@@ -121,8 +122,8 @@ impl Repo {
                 let changed = self.status(self.root())?;
                 if changed.iter().any(|f| f.index != '?') {
                     return Err(GitError::Refused(
-                        "There are new uncommitted changes since the reset. Commit or discard \
-                         them first."
+                        "There are new uncommitted changes since then. Commit or discard them \
+                         first."
                             .into(),
                     ));
                 }
@@ -157,7 +158,7 @@ impl Repo {
     }
 }
 
-/// How to take a reset back.
+/// How to take a reset, a discard or a rebase back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResetUndo {
     pub branch: String,
@@ -168,6 +169,7 @@ pub struct ResetUndo {
     /// Mixed: the tree of the index before. Hard: the uncommitted changes as a stash commit that
     /// is not in the stash list; empty if there were none.
     kept: String,
+    rebased: bool,
 }
 
 impl ResetUndo {
@@ -179,7 +181,24 @@ impl ResetUndo {
             to: head,
             mode: ResetMode::Hard,
             kept,
+            rebased: false,
         }
+    }
+
+    /// The branch was rebased, with no uncommitted changes.
+    pub(crate) fn rebase(branch: String, from: String, to: String) -> Self {
+        Self {
+            branch,
+            from,
+            to,
+            mode: ResetMode::Hard,
+            kept: String::new(),
+            rebased: true,
+        }
+    }
+
+    pub fn is_rebase(&self) -> bool {
+        self.rebased
     }
 
     /// Only uncommitted changes were discarded; the branch stayed where it is.

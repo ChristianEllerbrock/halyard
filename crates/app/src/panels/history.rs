@@ -30,6 +30,7 @@ use gpui_kit::gpui::{
 };
 use orch_core::model::{ProjectId, TaskId};
 use orch_git::{FetchInfo, FileChange, GraphCommit, RefKind, RefLabel, Repo, SwitchTo};
+use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
@@ -65,6 +66,27 @@ fn with_wip(commits: &[GraphCommit], wip: bool) -> Vec<(String, Vec<String>)> {
         ));
     }
     out.extend(commits.iter().map(|c| (c.id.clone(), c.parents.clone())));
+    out
+}
+
+/// The commits that the one checked out contains, itself included. Newer ones come first in
+/// `commits`, so one pass finds them.
+fn contained(commits: &[GraphCommit]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for c in commits {
+        let head = c.refs.iter().any(|r| {
+            matches!(
+                r.kind,
+                RefKind::Local { current: true } | RefKind::DetachedHead
+            )
+        });
+        if head {
+            out.insert(c.id.clone());
+        }
+        if out.contains(&c.id) {
+            out.extend(c.parents.iter().cloned());
+        }
+    }
     out
 }
 
@@ -174,6 +196,8 @@ pub struct HistoryPanel {
     scroll: UniformListScrollHandle,
     load: Load,
     commits: Vec<GraphCommit>,
+    /// The commits of the branch checked out, among `commits`.
+    contained: HashSet<String>,
     wip: Vec<FileChange>,
     /// Layout of `with_wip(commits, !wip.is_empty())`.
     rows: Vec<Row>,
@@ -228,6 +252,7 @@ impl HistoryPanel {
         self.project = project;
         self.load = Load::Loading;
         self.commits.clear();
+        self.contained.clear();
         self.wip.clear();
         self.rows.clear();
         self.fingerprint = None;
@@ -277,6 +302,7 @@ impl HistoryPanel {
             scroll: UniformListScrollHandle::new(),
             load: Load::Loading,
             commits: Vec::new(),
+            contained: HashSet::new(),
             wip: Vec::new(),
             rows: Vec::new(),
             fingerprint: None,
@@ -322,6 +348,7 @@ impl HistoryPanel {
                             this.rows = graph::layout(
                                 list.iter().map(|(id, p)| (id.as_str(), p.as_slice())),
                             );
+                            this.contained = contained(&commits);
                             this.commits = commits;
                             this.wip = wip;
                             this.fingerprint = Some(fp);
@@ -1051,6 +1078,8 @@ impl Render for HistoryPanel {
                             commit: c.id.clone(),
                             short: c.short.clone(),
                         });
+                        // A commit the branch has already is no new base for it.
+                        let can_rebase = !this.contained.contains(&c.id);
                         let tag = crate::tag_dialog::Target {
                             project,
                             commit: c.id.clone(),
@@ -1104,7 +1133,22 @@ impl Render for HistoryPanel {
                             }
                             menu = crate::tag_dialog::menu(menu.separator(), &tag, &tags);
                             if let Some(reset) = reset.clone() {
-                                menu = menu.separator().submenu_with_icon(
+                                menu = menu.separator();
+                                if can_rebase {
+                                    let to = reset.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(format!(
+                                                "Rebase {} onto this commit",
+                                                to.branch
+                                            ))
+                                            .icon(IconName::GitPullRequestArrow)
+                                            .on_click(move |_, window, cx| {
+                                                crate::rebase::start(to.clone(), window, cx)
+                                            }),
+                                        );
+                                }
+                                menu = menu.submenu_with_icon(
                                     Some(IconName::RotateCcw.into()),
                                     format!("Reset {} to this commit", reset.branch),
                                     window,
@@ -1260,6 +1304,25 @@ mod tests {
             added: None,
             removed: None,
         }
+    }
+
+    #[test]
+    fn knows_the_commits_of_the_branch_checked_out() {
+        let main = RefLabel {
+            name: "main".into(),
+            kind: RefKind::Local { current: true },
+        };
+        // d is on another branch; m merges b and c.
+        let commits = [
+            commit("d", &["a"], vec![]),
+            commit("m", &["b", "c"], vec![main]),
+            commit("c", &["a"], vec![]),
+            commit("b", &["a"], vec![]),
+            commit("a", &[], vec![]),
+        ];
+        let mut ids: Vec<_> = contained(&commits).into_iter().collect();
+        ids.sort();
+        assert_eq!(ids, ["a", "b", "c", "m"]);
     }
 
     #[test]

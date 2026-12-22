@@ -3,6 +3,10 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
+## Next build
+
+- **Rebase:** right-click a commit in the Graph to rebase the branch you are on onto it. It asks first if that replaces commits you have pushed already. With conflicts everything stays as it was, and "Undo rebase" above the Graph takes it back.
+
 ## Build 10 (2026-12-22)
 
 - **Tags:** right-click a commit in the Graph to create a tag there, with a message if you want an annotated one, and to push it in the same step. A tag that exists already can be pushed from the same menu.
