@@ -3,7 +3,7 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
-## Next build
+## Build 12 (2026-12-22)
 
 - **Interactive rebase:** right-click a commit in the Graph to rearrange the commits after it: pick, reword, squash or drop each one, and drag them into another order. "Undo rebase" takes it back.
 - **Lines to the labels:** in the Graph a line leads from each branch or tag to its commit, in full color for the one checked out and faded for the others.
