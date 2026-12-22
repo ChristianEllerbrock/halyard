@@ -1192,6 +1192,45 @@ impl AppModel {
         }
     }
 
+    /// The AI for questions about `project`: the one chosen as orchestrator.
+    pub fn asked_agent(&self, project: ProjectId) -> Option<String> {
+        let scope = self
+            .scope()
+            .filter(|s| self.scope_projects(*s).contains(&project))
+            .unwrap_or(Scope::Project(project));
+        self.scope_agent(scope)
+    }
+
+    /// Run `job` on the worker threads. Dropping the future stops it.
+    fn stoppable<T, F>(&self, job: F) -> impl Future<Output = Result<T>> + use<T, F>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        let mut set = tokio::task::JoinSet::new();
+        set.spawn_on(job, self.tokio.handle());
+        async move {
+            match set.join_next().await {
+                Some(Ok(res)) => res,
+                Some(Err(e)) => Err(anyhow!("{e}")),
+                None => Err(anyhow!("it was stopped")),
+            }
+        }
+    }
+
+    /// Let that AI write the message for what is staged: summary and description.
+    /// Dropping the future stops the AI.
+    pub fn write_commit_message(
+        &self,
+        project: ProjectId,
+        amend: bool,
+        draft: String,
+    ) -> impl Future<Output = Result<(String, String)>> + use<> {
+        let agent = self.asked_agent(project).unwrap_or_default();
+        let rt = self.rt.clone();
+        self.stoppable(rt.write_commit_message(project, agent, amend, draft))
+    }
+
     /// Start an explanation of a commit by the AI chosen as orchestrator, in a run of its own.
     /// Gives the AI's name, the answer so far whenever it grows, and the whole answer.
     /// Dropping the last stops the AI.
@@ -1205,12 +1244,8 @@ impl AppModel {
         mpsc::UnboundedReceiver<String>,
         impl Future<Output = Result<orch_runtime::Explanation>> + use<>,
     )> {
-        let scope = self
-            .scope()
-            .filter(|s| self.scope_projects(*s).contains(&project))
-            .unwrap_or(Scope::Project(project));
         let agent = self
-            .scope_agent(scope)
+            .asked_agent(project)
             .ok_or_else(|| anyhow!("unknown project"))?;
         let (tx, rx) = mpsc::unbounded_channel();
         let run = self
@@ -1219,15 +1254,7 @@ impl AppModel {
             .explain_commit(project, agent.clone(), rev, move |text| {
                 let _ = tx.send(text);
             });
-        let mut job = tokio::task::JoinSet::new();
-        job.spawn_on(run, self.tokio.handle());
-        let answer = async move {
-            match job.join_next().await {
-                Some(Ok(res)) => res,
-                Some(Err(e)) => Err(anyhow!("{e}")),
-                None => Err(anyhow!("it was stopped")),
-            }
-        };
+        let answer = self.stoppable(run);
         Ok((agent, rx, answer))
     }
 
@@ -1420,6 +1447,14 @@ impl AppModel {
     ) {
         let run = move |rt: &Runtime| rt.reset_branch(project, &branch, &commit, mode);
         self.move_head(project, "Not reset.", cx, run, move |this, undo| {
+            this.resets.entry(project).or_default().extend(undo);
+        });
+    }
+
+    /// Discard every uncommitted change in the project folder. Undone like a reset.
+    pub fn discard_changes(&mut self, project: ProjectId, cx: &mut Context<Self>) {
+        let run = move |rt: &Runtime| rt.discard_changes(project);
+        self.move_head(project, "Not discarded.", cx, run, move |this, undo| {
             this.resets.entry(project).or_default().extend(undo);
         });
     }

@@ -1361,6 +1361,13 @@ impl Runtime {
         Ok(repo.reset(branch, commit, mode)?)
     }
 
+    /// Discard every uncommitted change in the project folder.
+    pub fn discard_changes(&self, project: ProjectId) -> Result<Option<ResetUndo>> {
+        let repo = Repo::open(&self.project(project)?.root)?;
+        let _tree = self.tree_lock.lock().expect("tree lock");
+        Ok(repo.discard_all()?)
+    }
+
     pub fn undo_reset(&self, project: ProjectId, undo: &ResetUndo) -> Result<()> {
         let repo = Repo::open(&self.project(project)?.root)?;
         let _tree = self.tree_lock.lock().expect("tree lock");

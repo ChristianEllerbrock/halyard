@@ -1,6 +1,6 @@
 //! Integration tests against real temporary git repositories.
 
-use orch_git::{GitError, MergeOutcome, Repo, ResetMode, SwitchTo};
+use orch_git::{GitError, MergeOutcome, Repo, ResetMode, SwitchTo, WorkingState};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -548,10 +548,10 @@ fn stage_unstage_and_commit_only_what_is_staged() {
 
     // Nothing to commit without a message; the commit holds only b.txt.
     assert!(matches!(
-        repo.commit_staged("  "),
+        repo.commit_staged("  ", None),
         Err(GitError::Refused(_))
     ));
-    let id = repo.commit_staged("add b").unwrap();
+    let id = repo.commit_staged("add b", None).unwrap();
     let d = repo.commit_details(&id).unwrap();
     assert_eq!(d.subject, "add b");
     assert_eq!(
@@ -568,7 +568,7 @@ fn stage_unstage_and_commit_only_what_is_staged() {
         ["a.txt"]
     );
     assert!(matches!(
-        repo.commit_staged("empty"),
+        repo.commit_staged("empty", None),
         Err(GitError::Refused(_))
     ));
 
@@ -610,7 +610,7 @@ fn staging_works_before_the_first_commit() {
     repo.stage(&["x.txt".into()]).unwrap();
     repo.unstage(&["x.txt".into()]).unwrap();
     repo.stage(&["x.txt".into()]).unwrap();
-    let id = repo.commit_staged("first").unwrap();
+    let id = repo.commit_staged("first", None).unwrap();
     assert_eq!(repo.head_commit().unwrap(), id);
 }
 
@@ -868,4 +868,68 @@ fn a_reset_can_be_undone() {
         assert_eq!(repo.reset("main", &head, mode).unwrap(), None);
     }
     assert_ne!(head, second);
+}
+
+#[test]
+fn discarded_changes_come_back_with_an_undo() {
+    let (dir, repo) = temp_repo();
+    assert_eq!(repo.discard_all().unwrap(), None);
+    let (a, new) = (dir.0.join("a.txt"), dir.0.join("sub/new.txt"));
+    let stashes = || {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&dir.0)
+            .args(["stash", "list"])
+            .output();
+        String::from_utf8(out.unwrap().stdout).unwrap()
+    };
+    // A stash of the user's own is left alone.
+    fs::write(&a, "stashed\n").unwrap();
+    sh(&dir.0, &["stash", "push", "-q", "-m", "mine"]);
+    let list = stashes();
+
+    fs::write(&a, "staged\n").unwrap();
+    sh(&dir.0, &["add", "a.txt"]);
+    fs::write(&a, "edited\n").unwrap();
+    fs::create_dir(dir.0.join("sub")).unwrap();
+    fs::write(&new, "new\n").unwrap();
+    let before = repo.working_state().unwrap();
+    let undo = repo.discard_all().unwrap().unwrap();
+    assert!(undo.is_discard());
+    assert_eq!(repo.working_state().unwrap(), WorkingState::default());
+    assert!(!new.exists());
+    assert_eq!(stashes(), list);
+    repo.undo_reset(&undo).unwrap();
+    assert_eq!(repo.working_state().unwrap(), before);
+    assert_eq!(fs::read_to_string(&new).unwrap(), "new\n");
+    assert_eq!(fs::read_to_string(&a).unwrap(), "edited\n");
+}
+
+#[test]
+fn amends_the_last_commit() {
+    let (dir, repo) = temp_repo();
+    let parentless = repo.head_commit().unwrap();
+    fs::write(dir.0.join("a.txt"), "two\n").unwrap();
+    repo.stage_all().unwrap();
+    let first = repo.commit_staged("Fix\n\nWhy", None).unwrap();
+    let last = repo.last_commit().unwrap().unwrap();
+    assert_eq!((last.subject.as_str(), last.body.as_str()), ("Fix", "Why"));
+    assert!(!last.pushed);
+    assert_eq!(repo.last_subjects(1).unwrap(), ["Fix"]);
+    // Nothing is staged, but the last commit has its changes.
+    assert_eq!(repo.staged_patch(false).unwrap(), "");
+    assert!(repo.staged_patch(true).unwrap().contains("+two"));
+    sh(&dir.0, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    assert!(repo.last_commit().unwrap().unwrap().pushed);
+
+    // Only the message; nothing needs to be staged.
+    let second = repo.commit_staged("Better", Some(&first)).unwrap();
+    // Another commit than the one the user saw.
+    assert!(repo.commit_staged("Old", Some(&first)).is_err());
+    assert_ne!(first, second);
+    let d = repo.commit_details(&second).unwrap();
+    assert_eq!(
+        (d.subject.as_str(), d.parents),
+        ("Better", vec![parentless])
+    );
 }

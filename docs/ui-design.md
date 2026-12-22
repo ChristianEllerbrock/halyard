@@ -114,6 +114,16 @@ Clicking a commit (or WIP) in the Graph, or moving to it with the arrow keys, sh
 - **Filter files** narrows by path (any case); in the tree every folder opens while filtering.
 - Tree: folders first, each with its change counts (✎ 9 + 1); click a folder to fold it; Expand all / Collapse all. Lists stop at 2000 rows.
 
+**Uncommitted changes** (WIP; `panels/commit_details/wip.rs`) fill the whole Inspector, laid out as in GitKraken:
+
+- Header: a red button that discards all changes (asks first), "2 file changes on `develop`", and all changes in one diff.
+- Sort, **Path | Tree**, and on the right a magnifier that shows the filter (and in the tree one that opens or closes all folders).
+- **Unstaged files** and **Staged files** share the height and scroll on their own; a click on a title folds its list. Rows read "folder/**name**" behind the status icon, without line counts; the button to stage or unstage one appears under the pointer.
+- The commit box; dragging its upper edge resizes it (`inspector.commit_height`). Summary and description share one frame, with the characters left of 72. The button says what is missing ("Stage changes to commit", "Type a message to commit").
+- **Amend previous commit** brings the last message, unless one was typed, and warns when that commit is on a remote. It is refused when another commit came in between.
+- The sparkles icon beside the summary has the AI chosen as orchestrator write summary and description (`Runtime::write_commit_message`): a read-only run like Explain, from what is staged (with amend also the last commit's changes), the last 12 subjects as a model for the style, and what was typed so far as a draft, which the answer replaces. Pressing it again stops the AI. Text typed meanwhile is kept instead of the answer.
+- **Discarding** (`Repo::discard_all`) puts everything, new files included, into a stash commit outside the stash list, so the Graph's "Undo discard" works like "Undo reset". Refused with merge conflicts and before the first commit.
+
 ## Settings
 
 - **Global settings** (apply to every project) live in a dialog over the main window, opened by the toolbar's gear button and by "Connect AIs…" in the Start orchestrator menu (`crates/app/src/settings_dialog.rs`). Escape, the close button or a click beside it closes it; opening it again while it is open only switches the page. Quit and "Restart to update" close it before they ask anything. A section list on the left picks the page: **Appearance** (zoom), **AIs** (connect/disconnect the CLIs), **Git** (automatic fetch), **Tools**, **What's new** (`CHANGELOG.md`) and **About**. The gear opens it on About, "Connect AIs…" on AIs. New global settings get a `Section`.

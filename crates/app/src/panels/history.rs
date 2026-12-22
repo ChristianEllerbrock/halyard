@@ -1038,7 +1038,7 @@ impl Render for HistoryPanel {
 struct ColumnDrag(Column);
 
 /// The drag needs a view to show under the pointer; the moving edge is enough.
-struct DragGhost;
+pub(super) struct DragGhost;
 
 impl Render for DragGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {

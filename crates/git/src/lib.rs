@@ -8,7 +8,7 @@ mod staging;
 pub use branches::{Branches, ResetMode, ResetUndo, SwitchTo};
 pub use fetch::{FetchError, FetchInfo};
 pub use history::{CommitDetails, FileChange, GraphCommit, RefKind, RefLabel};
-pub use staging::WorkingState;
+pub use staging::{LastCommit, WorkingState};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

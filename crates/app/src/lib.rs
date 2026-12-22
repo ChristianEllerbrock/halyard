@@ -123,9 +123,11 @@ gpui_kit::assets::icon_assets!(
         FolderSearch,
         FolderPlus,
         GitBranch,
+        GitCommitHorizontal,
         GitGraph,
         GitMerge,
         Layers,
+        List,
         ListTodo,
         ListTree,
         LoaderCircle,
@@ -140,7 +142,8 @@ gpui_kit::assets::icon_assets!(
         Trash,
         Undo2,
         ChartColumn,
-        Wrench
+        Wrench,
+        X
     ]
 );
 

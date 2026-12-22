@@ -1110,3 +1110,27 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"I will lo
     let failed = rt.explain_commit(p.id, "broken".into(), "HEAD".into(), |_| {});
     assert_eq!(failed.await.unwrap_err().to_string(), "no login");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_a_commit_message_from_what_is_staged() {
+    let a = fake_agent(
+        "writer",
+        r#"echo "$PROMPT" > "$(dirname "$0")/asked""#,
+        true,
+    );
+    let asked = Path::new(&a.command).with_file_name("asked");
+    let (rt, p) = setup(vec![a]);
+    let write = |amend| {
+        rt.clone()
+            .write_commit_message(p.id, "writer".into(), amend, "my draft".into())
+    };
+    assert!(write(false).await.is_err());
+    fs::write(p.root.join("staged.txt"), "x\n").unwrap();
+    git(&p.root, &["add", "staged.txt"]);
+    fs::write(p.root.join("other.txt"), "y\n").unwrap();
+    let message = write(false).await.unwrap();
+    assert_eq!(message, ("working".to_string(), String::new()));
+    let asked = fs::read_to_string(asked).unwrap();
+    assert!(asked.contains("staged.txt") && asked.contains("my draft"));
+    assert!(!asked.contains("other.txt"));
+}

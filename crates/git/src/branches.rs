@@ -170,6 +170,24 @@ pub struct ResetUndo {
     kept: String,
 }
 
+impl ResetUndo {
+    /// All uncommitted changes were discarded into the stash commit `kept`.
+    pub(crate) fn discard(branch: String, head: String, kept: String) -> Self {
+        Self {
+            branch,
+            from: head.clone(),
+            to: head,
+            mode: ResetMode::Hard,
+            kept,
+        }
+    }
+
+    /// Only uncommitted changes were discarded; the branch stayed where it is.
+    pub fn is_discard(&self) -> bool {
+        self.mode == ResetMode::Hard && self.from == self.to
+    }
+}
+
 /// What a reset does with the changes after the commit and those not committed yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResetMode {

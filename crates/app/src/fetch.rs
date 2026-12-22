@@ -207,11 +207,16 @@ pub fn bar(
             .ghost()
             .xsmall()
             .icon(IconName::Undo2)
-            .label("Undo reset")
-            .tooltip(format!(
-                "Put {} back to {short}, as before the reset",
-                r.branch
-            ))
+            .label(if r.is_discard() {
+                "Undo discard"
+            } else {
+                "Undo reset"
+            })
+            .tooltip(if r.is_discard() {
+                "Bring the discarded changes back".to_string()
+            } else {
+                format!("Put {} back to {short}, as before the reset", r.branch)
+            })
             .disabled(AppModel::global(cx).read(cx).switching().is_some())
             .on_click(move |_, _, cx| {
                 AppModel::global(cx).update(cx, |m, cx| m.undo_reset(project, cx))

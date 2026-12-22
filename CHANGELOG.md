@@ -9,6 +9,7 @@ What changed for the people who use Halyard, newest build first. New entries go 
 - **Reset a branch:** right-click a commit in the Graph to reset the branch you are on to it: soft, mixed or hard. Hard asks first and says what would be lost. "Undo reset" above the Graph takes it back, with discarded changes.
 - **Footer:** how many tasks are working or need you, with their cost and tokens, now stands at the bottom left instead of in the title bar.
 - **Shell:** every project has its own shell, which starts in the project's folder instead of your home folder and keeps running while you look at another project.
+- **Uncommitted changes** have a new layout in the Inspector: separate lists for unstaged and staged files, and a commit box below that you can resize. New there: let the AI write the commit message, amend the previous commit, and discard all changes (with an undo).
 
 ## Build 8 (2026-12-22)
 

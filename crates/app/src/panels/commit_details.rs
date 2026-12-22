@@ -25,10 +25,13 @@ use orch_git::{CommitDetails, FileChange, Repo, WorkingState};
 use std::collections::HashSet;
 use std::time::Duration;
 
+mod wip;
+
 #[derive(Clone)]
 enum Data {
     Commit(Box<CommitDetails>),
-    Wip(WorkingState),
+    /// With the branch checked out; `None` when there is none.
+    Wip(WorkingState, Option<String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,8 +101,10 @@ pub struct CommitDetailsView {
     op_error: Option<String>,
     summary: Option<Entity<InputState>>,
     description: Option<Entity<TextareaState>>,
-    /// Set after a successful commit; the next render (which has a window) clears the inputs.
-    clear_inputs: bool,
+    /// Summary and description to put into the inputs at the next render, which has a window.
+    fill_inputs: Option<(String, String)>,
+    wip: wip::WipOptions,
+    _amend: Option<Task<()>>,
     _op: Option<Task<()>>,
     _load: Option<Task<()>>,
     _poll: Task<()>,
@@ -113,6 +118,13 @@ impl CommitDetailsView {
                 this.sync(cx);
             } else if matches!(ev, ModelEvent::CenterViewChanged) {
                 cx.notify();
+            } else if let ModelEvent::RepoChanged(p) = ev
+                && this
+                    .shown
+                    .as_ref()
+                    .is_some_and(|s| s.project == *p && s.rev == HistoryRev::Wip)
+            {
+                this.reload(cx);
             }
         })
         .detach();
@@ -143,6 +155,7 @@ impl CommitDetailsView {
                 flag(m, VIEW_ALL_KEY),
             )
         };
+        let wip = wip::WipOptions::new(model.read(cx));
         let mut this = Self {
             model,
             shown: None,
@@ -161,7 +174,9 @@ impl CommitDetailsView {
             op_error: None,
             summary: None,
             description: None,
-            clear_inputs: false,
+            fill_inputs: None,
+            wip,
+            _amend: None,
             _op: None,
             _load: None,
             _poll: poll,
@@ -175,6 +190,10 @@ impl CommitDetailsView {
         let sel = self.model.read(cx).selected_commit().cloned();
         if sel == self.shown {
             return;
+        }
+        let project = |s: &Option<CommitSelection>| s.as_ref().map(|s| s.project);
+        if sel.is_some() && project(&sel) != project(&self.shown) {
+            self.wip.leave_project();
         }
         self.shown = sel;
         self.data = None;
@@ -203,7 +222,10 @@ impl CommitDetailsView {
                         HistoryRev::Commit(id) => {
                             repo.commit_details(&id).map(|d| Data::Commit(Box::new(d)))
                         }
-                        HistoryRev::Wip => repo.working_state().map(Data::Wip),
+                        HistoryRev::Wip => repo.working_state().map(|s| {
+                            let branch = repo.current_branch().ok().filter(|b| b != "HEAD");
+                            Data::Wip(s, branch)
+                        }),
                     }
                     .map_err(|e| format!("{e:#}"))
                 })
@@ -239,11 +261,11 @@ impl CommitDetailsView {
     fn files_section(
         &mut self,
         files: &[FileChange],
-        commit: Option<&CommitDetails>,
+        commit: &CommitDetails,
         cx: &mut Context<Self>,
     ) -> gpui_kit::gpui::Div {
         let header = self.files_header(files, commit, cx);
-        let list = self.file_list(files, commit, RowKind::Plain, cx);
+        let list = self.file_list(files, Some(commit), RowKind::Plain, cx);
         div().flex().flex_col().gap_2().child(header).child(list)
     }
 
@@ -282,18 +304,45 @@ impl CommitDetailsView {
 
     /// The filter's text, lowercased by the list.
     fn filter_text(&self, cx: &gpui_kit::gpui::App) -> String {
+        let wip = self.shown.as_ref().map(|s| &s.rev) == Some(&HistoryRev::Wip);
+        if wip && !self.wip.filter_open {
+            return String::new();
+        }
         self.filter
             .as_ref()
             .map(|f| f.read(cx).value().to_string())
             .unwrap_or_default()
     }
 
-    /// GitKraken-style header: "✎ 2 modified + 1 added", then sort, Tree and "View all files"
-    /// (commits only), then the filter.
+    fn sort_button(&self, cx: &mut Context<Self>) -> Button {
+        let desc = self.sort_desc;
+
+        Button::new("sort-files")
+            .xsmall()
+            .ghost()
+            .icon(if desc {
+                IconName::ArrowDownZA
+            } else {
+                IconName::ArrowUpAZ
+            })
+            .tooltip(if desc {
+                "Sorted Z\u{2192}A"
+            } else {
+                "Sorted A\u{2192}Z"
+            })
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.sort_desc = !desc;
+                save_flag(this.model.read(cx), SORT_DESC_KEY, !desc);
+                cx.notify();
+            }))
+    }
+
+    /// GitKraken-style header: "✎ 2 modified + 1 added", then sort, Tree and "View all files",
+    /// then the filter.
     fn files_header(
         &mut self,
         files: &[FileChange],
-        commit: Option<&CommitDetails>,
+        commit: &CommitDetails,
         cx: &mut Context<Self>,
     ) -> gpui_kit::gpui::Div {
         let theme = cx.theme().clone();
@@ -301,18 +350,13 @@ impl CommitDetailsView {
         let (_, added, removed) = totals(files);
         let counts = Counts::of(files);
         let project = self.shown.as_ref().map(|s| s.project);
-        let all_changes = commit
-            .map(|c| OpenTarget::CommitDiff {
-                project: project.unwrap_or_default(),
-                commit: c.id.clone(),
-                title: format!("{} {}", c.short, c.subject),
-                path: None,
-                old_path: None,
-            })
-            .unwrap_or(OpenTarget::WorkingDiff {
-                project: project.unwrap_or_default(),
-                path: None,
-            });
+        let all_changes = OpenTarget::CommitDiff {
+            project: project.unwrap_or_default(),
+            commit: commit.id.clone(),
+            title: format!("{} {}", commit.short, commit.subject),
+            path: None,
+            old_path: None,
+        };
 
         let mut summary = div()
             .flex()
@@ -377,7 +421,6 @@ impl CommitDetailsView {
                     })),
             );
 
-        let desc = self.sort_desc;
         let tree = self.mode == ListMode::Tree;
         let mut tools = div()
             .flex()
@@ -386,26 +429,7 @@ impl CommitDetailsView {
             .items_center()
             .gap_x_2()
             .gap_y_1()
-            .child(
-                Button::new("sort-files")
-                    .xsmall()
-                    .ghost()
-                    .icon(if desc {
-                        IconName::ArrowDownZA
-                    } else {
-                        IconName::ArrowUpAZ
-                    })
-                    .tooltip(if desc {
-                        "Sorted Z\u{2192}A"
-                    } else {
-                        "Sorted A\u{2192}Z"
-                    })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.sort_desc = !desc;
-                        save_flag(this.model.read(cx), SORT_DESC_KEY, !desc);
-                        cx.notify();
-                    })),
-            )
+            .child(self.sort_button(cx))
             .child({
                 let b = Button::new("tree-mode")
                     .small()
@@ -424,21 +448,19 @@ impl CommitDetailsView {
                 }))
             })
             .child(div().flex_1().min_w(zpx(8.)));
-        if commit.is_some() {
-            tools = tools.child(
-                Checkbox::new("view-all-files")
-                    .checked(self.view_all)
-                    .label("View all files")
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.view_all = *checked;
-                        save_flag(this.model.read(cx), VIEW_ALL_KEY, *checked);
-                        // All files start folded; only the changes start open.
-                        this.open_default = !*checked;
-                        this.toggled.clear();
-                        cx.notify();
-                    })),
-            );
-        }
+        tools = tools.child(
+            Checkbox::new("view-all-files")
+                .checked(self.view_all)
+                .label("View all files")
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    this.view_all = *checked;
+                    save_flag(this.model.read(cx), VIEW_ALL_KEY, *checked);
+                    // All files start folded; only the changes start open.
+                    this.open_default = !*checked;
+                    this.toggled.clear();
+                    cx.notify();
+                })),
+        );
 
         let mut col = div().flex().flex_col().gap_2().child(summary).child(tools);
         if let Some(f) = &self.filter {
@@ -717,9 +739,12 @@ impl CommitDetailsView {
         };
         let muted_part = match (&f.old_path, name_only) {
             (Some(old), _) => format!("{old} \u{2192} {}", f.path),
-            (None, false) => dir,
+            (None, false) => dir.clone(),
             (None, true) => String::new(),
         };
+        let old_path = f.old_path.clone();
+        // Uncommitted files read "folder/name", as in GitKraken.
+        let in_wip = kind != RowKind::Plain;
         let letter = if f.status == '?' { 'U' } else { f.status };
         let color = status_color(f.status, &theme);
         let counts = match (f.added, f.removed) {
@@ -782,8 +807,10 @@ impl CommitDetailsView {
                     }
                 }))
         });
+        let row_group = SharedString::from(format!("{row_id}-{index}"));
         div()
             .id((row_id, index))
+            .group(row_group.clone())
             .flex()
             .flex_row()
             .items_center()
@@ -795,14 +822,20 @@ impl CommitDetailsView {
             .cursor_pointer()
             .when(selected, |d| d.bg(selection_bg(&theme)))
             .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
-            .child(
+            .child(if in_wip {
+                Icon::new(status_icon(f.status))
+                    .xsmall()
+                    .text_color(color)
+                    .into_any_element()
+            } else {
                 div()
                     .w_4()
                     .flex_none()
                     .font_family(theme.mono_font_family.clone())
                     .text_color(color)
-                    .child(letter.to_string()),
-            )
+                    .child(letter.to_string())
+                    .into_any_element()
+            })
             .child(
                 div()
                     .flex_1()
@@ -812,19 +845,45 @@ impl CommitDetailsView {
                     .gap_2()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .child(div().flex_none().child(name))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(muted_part),
-                    ),
+                    .when(in_wip, |d| {
+                        let folder = match (&old_path, name_only) {
+                            (Some(old), _) => format!("{old} \u{2192} "),
+                            (None, false) if !dir.is_empty() => format!("{dir}/"),
+                            _ => String::new(),
+                        };
+                        d.gap_0()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(theme.muted_foreground)
+                                    .child(folder),
+                            )
+                            .child(div().flex_none().child(name.clone()))
+                    })
+                    .when(!in_wip, |d| {
+                        d.child(div().flex_none().child(name)).child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(muted_part),
+                        )
+                    }),
             )
-            .child(div().flex_none().text_xs().child(counts))
-            .children(action)
+            .when(!in_wip, |d| {
+                d.child(div().flex_none().text_xs().child(counts))
+            })
+            // The button to stage or unstage shows under the pointer.
+            .children(action.map(|b| {
+                div()
+                    .flex_none()
+                    .invisible()
+                    .group_hover(row_group.clone(), |s| s.visible())
+                    .child(b)
+            }))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if let Some(t) = target.clone() {
                     this.model.update(cx, |m, cx| m.preview(t, cx));
@@ -875,24 +934,6 @@ impl CommitDetailsView {
         }));
     }
 
-    fn commit(&mut self, cx: &mut Context<Self>) {
-        let (Some(summary), Some(description)) = (&self.summary, &self.description) else {
-            return;
-        };
-        let Some(msg) = commit_message(
-            summary.read(cx).value().as_ref(),
-            description.read(cx).value().as_ref(),
-        ) else {
-            return;
-        };
-        self.run_op(
-            move |r| r.commit_staged(&msg),
-            |this, _| this.clear_inputs = true,
-            cx,
-        );
-    }
-
-    /// Create the commit message inputs on first use (they need a window).
     fn ensure_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.filter.is_none() {
             let e = cx.new(|cx| InputState::new(window, cx).placeholder("Filter files"));
@@ -906,9 +947,10 @@ impl CommitDetailsView {
         }
     }
 
+    /// Create the commit message inputs on first use (they need a window).
     fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.summary.is_none() {
-            let e = cx.new(|cx| InputState::new(window, cx).placeholder("Summary"));
+            let e = cx.new(|cx| InputState::new(window, cx).placeholder("Commit summary"));
             cx.subscribe_in(&e, window, |_, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.notify();
@@ -920,121 +962,19 @@ impl CommitDetailsView {
         if self.description.is_none() {
             let e = cx.new(|cx| {
                 TextareaState::new(window, cx)
-                    .placeholder("Description (optional)")
+                    .placeholder("Description")
                     .rows(3)
             });
             self.description = Some(e);
         }
-        if self.clear_inputs {
-            self.clear_inputs = false;
+        if let Some((summary, description)) = self.fill_inputs.take() {
             if let Some(e) = &self.summary {
-                e.update(cx, |i, cx| i.set_value("", window, cx));
+                e.update(cx, |i, cx| i.set_value(summary, window, cx));
             }
             if let Some(e) = &self.description {
-                e.update(cx, |i, cx| i.set_value("", window, cx));
+                e.update(cx, |i, cx| i.set_value(description, window, cx));
             }
         }
-    }
-
-    /// "Unstaged (n)" / "Staged (n)" label with its "Stage all" / "Unstage all" button.
-    fn section_header(
-        &mut self,
-        staged: bool,
-        count: usize,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::gpui::Div {
-        let muted = cx.theme().muted_foreground;
-        let (title, label, id) = if staged {
-            ("Staged", "Unstage all", "unstage-all")
-        } else {
-            ("Unstaged", "Stage all", "stage-all")
-        };
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .child(
-                div()
-                    .flex_1()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(muted)
-                    .child(format!("{title} ({count})")),
-            )
-            .child(
-                Button::new(id)
-                    .small()
-                    .ghost()
-                    .label(label)
-                    .disabled(self.busy || count == 0)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if staged {
-                            this.run_op(|r| r.unstage_all(), |_, _| {}, cx);
-                        } else {
-                            this.run_op(|r| r.stage_all(), |_, _| {}, cx);
-                        }
-                    })),
-            )
-    }
-
-    fn wip_view(&mut self, state: &WorkingState, cx: &mut Context<Self>) -> gpui_kit::gpui::Div {
-        let theme = cx.theme().clone();
-        let muted = theme.muted_foreground;
-        let all: Vec<FileChange> = state
-            .staged
-            .iter()
-            .chain(&state.unstaged)
-            .cloned()
-            .collect();
-        let header = self.files_header(&all, None, cx);
-        let mut col = div().flex().flex_col().gap_2().child(header);
-
-        col = col.child(self.section_header(false, state.unstaged.len(), cx));
-        col = if state.unstaged.is_empty() {
-            col.child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child("No unstaged changes"),
-            )
-        } else {
-            col.child(self.file_list(&state.unstaged, None, RowKind::Unstaged, cx))
-        };
-        col = col.child(self.section_header(true, state.staged.len(), cx));
-        col = if state.staged.is_empty() {
-            col.child(div().text_sm().text_color(muted).child("Nothing staged"))
-        } else {
-            col.child(self.file_list(&state.staged, None, RowKind::Staged, cx))
-        };
-
-        let n = state.staged.len();
-        let has_summary = self
-            .summary
-            .as_ref()
-            .is_some_and(|e| !e.read(cx).value().trim().is_empty());
-        let mut commit_box = div().flex().flex_col().gap_2().pt_2();
-        if let Some(e) = &self.summary {
-            commit_box = commit_box.child(Input::new(e));
-        }
-        if let Some(e) = &self.description {
-            commit_box = commit_box.child(Textarea::new(e));
-        }
-        commit_box = commit_box.child(
-            Button::new("commit")
-                .primary()
-                .w_full()
-                .label(format!(
-                    "Commit {n} {}",
-                    if n == 1 { "file" } else { "files" }
-                ))
-                .disabled(self.busy || n == 0 || !has_summary)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.commit(cx))),
-        );
-        col = col.child(commit_box);
-        if let Some(e) = &self.op_error {
-            col = col.child(div().text_sm().text_color(theme.red).child(e.clone()));
-        }
-        col
     }
 
     fn commit_view(&mut self, d: &CommitDetails, cx: &mut Context<Self>) -> gpui_kit::gpui::Div {
@@ -1154,7 +1094,7 @@ impl CommitDetailsView {
             );
         }
         self.ensure_all_files(&d.id, cx);
-        col.child(self.files_section(&d.files, Some(d), cx))
+        col.child(self.files_section(&d.files, d, cx))
     }
 }
 
@@ -1173,6 +1113,15 @@ fn commit_message(summary: &str, description: &str) -> Option<String> {
     })
 }
 
+fn status_icon(status: char) -> IconName {
+    match status {
+        'A' | '?' => IconName::Plus,
+        'D' => IconName::Minus,
+        'R' | 'C' => IconName::ArrowRight,
+        _ => IconName::Pencil,
+    }
+}
+
 /// The paths to unstage for a change: a rename needs both its sides.
 fn unstage_paths(f: &FileChange) -> Vec<String> {
     let mut paths = vec![f.path.clone()];
@@ -1183,7 +1132,7 @@ fn unstage_paths(f: &FileChange) -> Vec<String> {
 fn same_data(a: &Data, b: &Data) -> bool {
     match (a, b) {
         (Data::Commit(a), Data::Commit(b)) => a == b,
-        (Data::Wip(a), Data::Wip(b)) => a == b,
+        (Data::Wip(a, on), Data::Wip(b, now)) => a == b && on == now,
         _ => false,
     }
 }
@@ -1235,26 +1184,21 @@ impl Render for CommitDetailsView {
                 .child("Loading\u{2026}"),
             Some(Err(e)) => body.text_sm().text_color(theme.red).child(e),
             Some(Ok(Data::Commit(d))) => body.child(self.commit_view(&d, cx)),
-            Some(Ok(Data::Wip(state))) if wip => {
-                let mut col = div().flex().flex_col().gap_2().child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Uncommitted changes"),
-                );
-                col = if state.staged.is_empty() && state.unstaged.is_empty() {
-                    col.child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child("No uncommitted changes"),
-                    )
-                } else {
-                    col.child(self.wip_view(&state, cx))
-                };
-                body.child(col)
+            Some(Ok(Data::Wip(state, _)))
+                if state.staged.is_empty() && state.unstaged.is_empty() =>
+            {
+                body.text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("No uncommitted changes")
             }
-            Some(Ok(Data::Wip(_))) => body,
+            // Its lists scroll by themselves.
+            Some(Ok(Data::Wip(state, branch))) => {
+                return self
+                    .wip_view(&state, branch.as_deref(), cx)
+                    .into_any_element();
+            }
         }
+        .into_any_element()
     }
 }
 
