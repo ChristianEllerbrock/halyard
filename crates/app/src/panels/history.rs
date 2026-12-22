@@ -24,9 +24,9 @@ use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     Anchor, App, AppContext as _, ClickEvent, Context, Div, DragMoveEvent, ElementId, Entity,
     EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, PathBuilder, Render, ScrollStrategy, SharedString, Stateful,
-    StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _, Task,
-    UniformListScrollHandle, Window, canvas, div, img, point, px, uniform_list,
+    KeyDownEvent, ParentElement as _, PathBuilder, Pixels, Render, ScrollStrategy, SharedString,
+    Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _,
+    Task, UniformListScrollHandle, Window, canvas, div, img, point, px, uniform_list,
 };
 use orch_core::model::{ProjectId, TaskId};
 use orch_git::{FetchInfo, FileChange, GraphCommit, RefKind, RefLabel, Repo, SwitchTo};
@@ -577,26 +577,35 @@ fn paint_edges(
             let top = bounds.origin.y;
             let mid = top + bounds.size.height / 2.;
             let bottom = top + bounds.size.height;
-            let mut stroke = |from: usize, to: usize, y0, y1, color: Hsla| {
+            // From a lane at the row's edge to the dot's column at its middle. A bend leaves
+            // the dot sideways and rounds off into the lane.
+            let mut stroke = |lane: usize, edge: Pixels, dot: usize, color: Hsla| {
                 let mut b = PathBuilder::stroke(zpx(2.));
-                let p0 = point(ox + zpx(lane_x(from)), y0);
-                let p1 = point(ox + zpx(lane_x(to)), y1);
+                let p0 = point(ox + zpx(lane_x(dot)), mid);
+                let p1 = point(ox + zpx(lane_x(lane)), edge);
                 b.move_to(p0);
-                if from == to {
+                if lane == dot {
                     b.line_to(p1);
                 } else {
-                    let ym = y0 + (y1 - y0) / 2.;
-                    b.cubic_bezier_to(p1, point(p0.x, ym), point(p1.x, ym));
+                    let (dx, dy) = (p1.x - p0.x, p1.y - p0.y);
+                    b.cubic_bezier_to(
+                        p1,
+                        point(p0.x + dx * 0.6, p0.y + dy * 0.25),
+                        point(p1.x, p0.y + dy * 0.3),
+                    );
                 }
                 if let Ok(path) = b.build() {
                     window.paint_path(path, color);
                 }
             };
-            for (from, to, color) in &up {
-                stroke(*from, *to, top, mid, *color);
-            }
-            for (from, to, color) in &down {
-                stroke(*from, *to, mid, bottom, color.opacity(down_alpha));
+            // Bends first, so that the straight lines stay whole where they cross.
+            for bend in [true, false] {
+                for (from, to, color) in up.iter().filter(|e| (e.0 != e.1) == bend) {
+                    stroke(*from, top, *to, *color);
+                }
+                for (from, to, color) in down.iter().filter(|e| (e.0 != e.1) == bend) {
+                    stroke(*to, bottom, *from, color.opacity(down_alpha));
+                }
             }
         },
     )
