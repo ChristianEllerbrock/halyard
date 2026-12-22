@@ -18,7 +18,9 @@ use orch_core::model::{
 };
 use orch_core::store::{Run, Store};
 use orch_core::task_engine::{self, TaskAction};
-use orch_git::{Branches, MergeOutcome, Repo, ResetMode, ResetUndo, Rewrite, SwitchTo};
+use orch_git::{
+    Branches, MergeOutcome, NewCommit, RebaseRange, Repo, ResetMode, ResetUndo, Rewrite, SwitchTo,
+};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -1371,6 +1373,23 @@ impl Runtime {
         let repo = Repo::open(&self.project(project)?.root)?;
         let _tree = self.tree_lock.lock().expect("tree lock");
         Ok(repo.rebase(branch, commit)?)
+    }
+
+    /// The commits an interactive rebase onto `onto` can change; see `Repo::rebase_range`.
+    pub fn rebase_range(&self, project: ProjectId, onto: &str) -> Result<RebaseRange> {
+        Ok(Repo::open(&self.project(project)?.root)?.rebase_range(onto)?)
+    }
+
+    /// Run an interactive rebase in the project folder; see `Repo::rebase_steps`.
+    pub fn rebase_steps(
+        &self,
+        project: ProjectId,
+        range: &RebaseRange,
+        new: &[NewCommit],
+    ) -> Result<ResetUndo> {
+        let repo = Repo::open(&self.project(project)?.root)?;
+        let _tree = self.tree_lock.lock().expect("tree lock");
+        Ok(repo.rebase_steps(range, new)?)
     }
 
     /// The commits that rebase would replace.

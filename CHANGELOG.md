@@ -5,6 +5,7 @@ What changed for the people who use Halyard, newest build first. New entries go 
 
 ## Next build
 
+- **Interactive rebase:** right-click a commit in the Graph to rearrange the commits after it: pick, reword, squash or drop each one, and drag them into another order. "Undo rebase" takes it back.
 - **Lines to the labels:** in the Graph a line leads from each branch or tag to its commit, in full color for the one checked out and faded for the others.
 - **Delete a tag:** right-click its commit in the Graph. Tick "Also delete it on origin" to remove it there, too; otherwise the next fetch brings back a tag that origin has.
 

@@ -1269,6 +1269,8 @@ impl Render for HistoryPanel {
                             commit: c.id.clone(),
                             short: c.short.clone(),
                         });
+                        // Nothing comes after the commit the branch is on.
+                        let is_head = checked_out;
                         // A commit the branch has already is no new base for it.
                         let can_rebase = !this.contained.contains(&c.id);
                         let tag = crate::tag_dialog::Target {
@@ -1348,6 +1350,25 @@ impl Render for HistoryPanel {
                                             .icon(IconName::GitPullRequestArrow)
                                             .on_click(move |_, window, cx| {
                                                 crate::rebase::start(to.clone(), window, cx)
+                                            }),
+                                        );
+                                }
+                                if !is_head {
+                                    let target = OpenTarget::Rebase {
+                                        project,
+                                        commit: reset.commit.clone(),
+                                    };
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(format!(
+                                                "Interactive rebase of {} onto this commit\u{2026}",
+                                                reset.branch
+                                            ))
+                                            .icon(IconName::ListOrdered)
+                                            .on_click(move |_, _, cx| {
+                                                let target = target.clone();
+                                                AppModel::global(cx)
+                                                    .update(cx, |m, cx| m.open(target, cx));
                                             }),
                                         );
                                 }

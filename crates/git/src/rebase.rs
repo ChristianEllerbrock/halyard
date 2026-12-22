@@ -33,13 +33,7 @@ impl Repo {
     /// longer the branch checked out, and with uncommitted changes. With conflicts everything is
     /// put back as it was. Gives what `undo_reset` needs.
     pub fn rebase(&self, branch: &str, commit: &str) -> Result<ResetUndo> {
-        self.check_branch(branch)?;
-        self.check_nothing_under_way()?;
-        if self.has_tracked_changes()? {
-            return Err(GitError::Refused(
-                "There are uncommitted changes. Commit or discard them first.".into(),
-            ));
-        }
+        self.check_can_rebase(branch)?;
         let from = self.head_commit()?;
         if git(self.root(), &["merge-base", commit, "HEAD"]).is_ok_and(|b| b.trim() == commit) {
             return Err(GitError::Refused(format!(
@@ -65,6 +59,17 @@ impl Repo {
             from,
             self.head_commit()?,
         ))
+    }
+
+    pub(crate) fn check_can_rebase(&self, branch: &str) -> Result<()> {
+        self.check_branch(branch)?;
+        self.check_nothing_under_way()?;
+        if self.has_tracked_changes()? {
+            return Err(GitError::Refused(
+                "There are uncommitted changes. Commit or discard them first.".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Uncommitted changes, not counting files git does not know.

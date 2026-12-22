@@ -7,10 +7,11 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::gpui::{App, ParentElement as _, Styled as _, Window, div};
 use orch_git::Rewrite;
+use std::rc::Rc;
 
 /// What to know before the rebase, one sentence each; empty if there is nothing to ask.
 /// `tasks` are those under way that started from the branch.
-fn concerns(branch: &str, rewrite: Rewrite, tasks: usize) -> Vec<String> {
+pub fn concerns(branch: &str, rewrite: Rewrite, tasks: usize) -> Vec<String> {
     let mut out = Vec::new();
     // Uncommitted changes: it will be refused, so there is nothing to decide.
     if rewrite.commits == 0 || rewrite.dirty {
@@ -54,6 +55,41 @@ fn rebase(t: Target, cx: &mut App) {
     });
 }
 
+/// Run it: at once if there is nothing to know before, else after a dialog that says it.
+pub fn ask(
+    title: String,
+    concerns: Vec<String>,
+    window: &mut Window,
+    cx: &mut App,
+    run: impl Fn(&mut App) + 'static,
+) {
+    if concerns.is_empty() {
+        // Later: the caller may be in the middle of updating what `run` updates.
+        return cx.defer(run);
+    }
+    let run = Rc::new(run);
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let run = run.clone();
+        alert
+            .title(title.clone())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .text_sm()
+                    .children(concerns.iter().map(|l| div().child(l.clone()))),
+            )
+            .show_cancel(true)
+            .ok_text("Rebase")
+            .ok_variant(ButtonVariant::Danger)
+            .on_ok(move |_, _, cx| {
+                run(cx);
+                true
+            })
+    });
+}
+
 pub fn start(t: Target, window: &mut Window, cx: &mut App) {
     let model = AppModel::global(cx).read(cx);
     let read = model.rewrite(t.project, t.commit.clone());
@@ -65,29 +101,8 @@ pub fn start(t: Target, window: &mut Window, cx: &mut App) {
                 Err(e) => vec![format!("Could not check which commits change: {e:#}")],
             };
             let _ = cx.update(|window, cx| {
-                if concerns.is_empty() {
-                    return rebase(t, cx);
-                }
-                window.open_alert_dialog(cx, move |alert, _, _| {
-                    let t = t.clone();
-                    alert
-                        .title(format!("Rebase {} onto {}?", t.branch, t.short))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .text_sm()
-                                .children(concerns.iter().map(|l| div().child(l.clone()))),
-                        )
-                        .show_cancel(true)
-                        .ok_text("Rebase")
-                        .ok_variant(ButtonVariant::Danger)
-                        .on_ok(move |_, _, cx| {
-                            rebase(t.clone(), cx);
-                            true
-                        })
-                });
+                let title = format!("Rebase {} onto {}?", t.branch, t.short);
+                ask(title, concerns, window, cx, move |cx| rebase(t.clone(), cx));
             });
         })
         .detach();

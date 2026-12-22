@@ -6,7 +6,7 @@ use crate::format::fmt_tokens;
 use crate::layout;
 use crate::panels::{
     BoardPanel, CodePanel, DiffPanel, HistoryPanel, InspectorPanel, ProjectSettingsPanel,
-    ProjectsPanel, StatsPanel, TerminalPanel, ThreadPanel, WorkspaceSettingsPanel,
+    ProjectsPanel, RebasePanel, StatsPanel, TerminalPanel, ThreadPanel, WorkspaceSettingsPanel,
 };
 use crate::state::{AppModel, CenterView, Lane, ModelEvent, OpenTarget};
 use crate::tab_menu::CloseTabs;
@@ -488,6 +488,14 @@ impl Workspace {
                 let panel = cx.new(|cx| HistoryPanel::new(p, window, cx));
                 self.add_center(panel, project, window, cx)
             }
+            OpenTarget::Rebase { project: p, commit } => {
+                let (p, commit) = (*p, commit.clone());
+                let panel = cx.new(|cx| RebasePanel::new(p, commit, cx));
+                let id = self.add_center(panel.clone(), project, window, cx);
+                // For its keys.
+                window.focus(&panel.focus_handle(cx), cx);
+                id
+            }
             OpenTarget::ProjectSettings { project: p } => {
                 let p = *p;
                 let panel = cx.new(|cx| ProjectSettingsPanel::new(p, window, cx));
@@ -860,6 +868,13 @@ impl Workspace {
             let project = p.read(cx).project();
             self.own(p, view, project, placement);
             self.tabs.insert(OpenTarget::History { project }, id);
+        } else if let Ok(p) = any.clone().downcast::<RebasePanel>() {
+            self.closers.insert(id, closer(p.clone()));
+            let target = p.read(cx).target();
+            if let Some(project) = self.target_project(&target, cx) {
+                self.own(p, view, project, placement);
+            }
+            self.tabs.insert(target, id);
         } else if let Ok(p) = any.clone().downcast::<ProjectSettingsPanel>() {
             self.closers.insert(id, closer(p.clone()));
             let project = p.read(cx).project();
@@ -946,6 +961,7 @@ impl Workspace {
             | OpenTarget::WorkingDiff { project, .. }
             | OpenTarget::CommitDiff { project, .. }
             | OpenTarget::History { project }
+            | OpenTarget::Rebase { project, .. }
             | OpenTarget::ProjectSettings { project }
             | OpenTarget::Stats { project } => Some(*project),
             OpenTarget::TaskDiff { task } => self.model.read(cx).task(*task).map(|t| t.project_id),
