@@ -15,10 +15,11 @@ use gpui_kit::base::dock::PanelId;
 use gpui_kit::gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global, WeakEntity};
 use orch_agents::adapter_for;
 use orch_agents::mcp_link::{self, McpLink};
+use orch_agents::models::{CLAUDE_ALIASES, claude_name};
 use orch_core::bus::{BusEvent, EventBus};
 use orch_core::model::{
-    AgentEvent, AgentSpec, Difficulty, Project, ProjectId, Scope, Task, TaskId, TaskState,
-    Workspace, WorkspaceId,
+    AgentEvent, AgentKind, AgentSpec, Difficulty, Project, ProjectId, Scope, Task, TaskId,
+    TaskState, Workspace, WorkspaceId,
 };
 use orch_core::store::Store;
 use orch_git::ResetUndo;
@@ -355,6 +356,21 @@ impl AppModel {
         })
         .detach();
 
+        // Learn what claude calls its models, for the tasks that name one by its alias.
+        for agent in model.read(cx).agents() {
+            if agent.kind != AgentKind::Claude {
+                continue;
+            }
+            let job = model.read(cx).models_async(agent.name);
+            let weak = model.downgrade();
+            cx.spawn(async move |cx| {
+                if job.await.is_ok() {
+                    let _ = weak.update(cx, |_, cx| cx.notify());
+                }
+            })
+            .detach();
+        }
+
         cx.set_global(GlobalModel(model.clone()));
         Ok(model)
     }
@@ -487,14 +503,22 @@ impl AppModel {
         self.steps.get(&task)?.now()
     }
 
-    /// The model a task runs on: the one it was given, else the one its CLI reported.
+    /// The model a task runs on, as people know it ("Opus 5.6"): the one it was given, else the
+    /// one its CLI reported. What claude reported also says which version an alias such as
+    /// "opus" stood for when the task ran.
     pub fn task_model(&self, task: &Task) -> Option<String> {
-        task.model.clone().or_else(|| {
-            self.clocks
-                .get(&task.id)
-                .and_then(|c| c.model())
-                .map(str::to_string)
-        })
+        let reported = self.clocks.get(&task.id).and_then(|c| c.model());
+        let alias = |m: &&str| CLAUDE_ALIASES.contains(m);
+        let model = match task.model.as_deref() {
+            Some(m) if alias(&m) => reported.filter(|r| claude_name(r).is_some()).or(Some(m)),
+            given => given.or(reported),
+        };
+        model.map(|m| self.model_label(&task.agent, m))
+    }
+
+    /// What people call `model` of `agent`: "Opus 5.6" for claude's "opus".
+    pub fn model_label(&self, agent: &str, model: &str) -> String {
+        self.rt.model_label(agent, model)
     }
 
     pub fn events(&self, task: TaskId) -> Vec<AgentEvent> {

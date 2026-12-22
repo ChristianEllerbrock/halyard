@@ -6,6 +6,7 @@ What changed for the people who use Halyard, newest build first. New entries go 
 ## Next build
 
 - **Closing a tab** in the middle goes back to the tab you came from, such as the Board, not to the one next to it.
+- **Claude's models with their version:** the settings, the Board and the other views say "Opus 5.6" instead of "opus". A finished task shows the version it ran on.
 
 ## Build 15 (2026-12-22)
 
