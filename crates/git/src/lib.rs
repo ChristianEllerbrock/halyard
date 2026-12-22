@@ -387,8 +387,13 @@ impl Repo {
         Ok(res)
     }
 
-    pub fn merge(&self, branch: &str, message: &str) -> Result<MergeOutcome> {
-        match git(&self.root, &["merge", "--no-ff", "-m", message, branch]) {
+    /// Merge `branch` into the current branch. With `fast_forward`, the current branch just
+    /// moves to `branch` when it has no commits of its own since; otherwise, and always
+    /// without `fast_forward`, a merge commit with `message` is made. The flag is always
+    /// passed, so the user's `merge.ff` does not decide.
+    pub fn merge(&self, branch: &str, message: &str, fast_forward: bool) -> Result<MergeOutcome> {
+        let ff = if fast_forward { "--ff" } else { "--no-ff" };
+        match git(&self.root, &["merge", ff, "-m", message, branch]) {
             Ok(out) => {
                 if out.contains("Already up to date") {
                     Ok(MergeOutcome::UpToDate)

@@ -1,20 +1,19 @@
-//! The global settings window: settings that apply to every project (agents for now).
-//! One window at a time; opening it again brings the open one to the front. Project
-//! settings live with the project (see `panels/project_settings.rs`), not here.
+//! The global settings: a dialog over the main window with the settings that apply to every
+//! project. Opening it again only switches the page of the open one. Project settings live with the project (see `panels/project_settings.rs`), not here.
 
 use crate::format::selection_bg;
 use crate::panels::{AboutPanel, SettingsPanel, ToolsPanel};
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::TitleBar;
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::dialog::DialogId;
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FontWeight, Global,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, FontWeight, Global,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, WindowBounds, WindowOptions,
-    div, px, size,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
 };
 
-/// A page of the global settings, listed on the window's left.
+/// A page of the global settings, listed on the dialog's left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     Agents,
@@ -34,66 +33,72 @@ impl Section {
     }
 }
 
-/// The open window and its content (its root view is the kit's, not `SettingsWindow`).
-struct OpenSettings(AnyWindowHandle, WeakEntity<SettingsWindow>);
+/// The open dialog, the window it is in, and its content.
+struct OpenSettings(DialogId, AnyWindowHandle, WeakEntity<SettingsView>);
 
 impl Global for OpenSettings {}
 
-/// Show the settings window: bring it to the front if open, otherwise open it on About.
-pub fn open(cx: &mut App) {
-    open_with(None, cx);
+/// Show the settings over the main window, on About.
+pub fn open(window: &mut Window, cx: &mut App) {
+    open_at(Section::About, window, cx);
 }
 
-/// Like `open`, but also shows `section` (in a window that is already open too).
-pub fn open_at(section: Section, cx: &mut App) {
-    open_with(Some(section), cx);
-}
-
-fn open_with(section: Option<Section>, cx: &mut App) {
-    let open = cx.try_global::<OpenSettings>().map(|g| (g.0, g.1.clone()));
-    if let Some((handle, view)) = open
-        && handle
-            .update(cx, |_, window, cx| {
-                if let Some(section) = section {
-                    let _ = view.update(cx, |this, cx| {
-                        this.section = section;
-                        cx.notify();
-                    });
-                }
-                window.activate_window();
-            })
-            .is_ok()
-    {
+/// Show the settings on `section`, in the dialog that is open already if there is one.
+pub fn open_at(section: Section, window: &mut Window, cx: &mut App) {
+    let shown = cx
+        .try_global::<OpenSettings>()
+        .filter(|open| open.1 == window.window_handle())
+        .and_then(|open| open.2.upgrade());
+    if let Some(view) = shown {
+        view.update(cx, |this, cx| {
+            this.section = section;
+            cx.notify();
+        });
         return;
     }
-    let section = section.unwrap_or(Section::About);
-    let bounds = Bounds::centered(None, size(px(860.), px(640.)), cx);
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: Some(TitleBar::title_bar_options()),
-        ..Default::default()
-    };
-    let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-        cx.new(|cx| SettingsWindow::new(section, window, cx))
+    let view = cx.new(|cx| SettingsView::new(section, window, cx));
+    let content = view.downgrade();
+    let id = window.open_dialog(cx, move |dialog, window, _| {
+        // The pages scroll, so they need a fixed height: less in a small window.
+        let height = px(640.).min(window.viewport_size().height * 0.85);
+        dialog
+            .width(px(860.))
+            .centered()
+            .p_0()
+            // Return must not close it.
+            .on_ok(|_, _, _| false)
+            .on_close(|_, _, cx| forget(cx))
+            .child(div().h(height).child(view.clone()))
     });
-    cx.spawn(async move |cx| {
-        if let Ok((handle, view)) = opening.await {
-            cx.update(|cx| cx.set_global(OpenSettings(handle, view.downgrade())));
-        }
-    })
-    .detach();
+    cx.set_global(OpenSettings(id, window.window_handle(), content));
 }
 
-pub struct SettingsWindow {
+/// Close the settings if they are open in this window.
+pub fn close(window: &mut Window, cx: &mut App) {
+    if cx
+        .try_global::<OpenSettings>()
+        .is_some_and(|open| open.1 == window.window_handle())
+    {
+        let open = cx.remove_global::<OpenSettings>();
+        window.close_dialog_by_id(open.0, cx);
+    }
+}
+
+fn forget(cx: &mut App) {
+    if cx.has_global::<OpenSettings>() {
+        cx.remove_global::<OpenSettings>();
+    }
+}
+
+pub struct SettingsView {
     section: Section,
     agents: Entity<SettingsPanel>,
     tools: Entity<ToolsPanel>,
     about: Entity<AboutPanel>,
 }
 
-impl SettingsWindow {
+impl SettingsView {
     fn new(section: Section, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        window.set_window_title("Settings");
         Self {
             section,
             agents: cx.new(|cx| SettingsPanel::new(window, cx)),
@@ -111,6 +116,8 @@ impl SettingsWindow {
             .border_r_1()
             .border_color(theme.border)
             .bg(theme.sidebar)
+            // Follows the dialog's corner.
+            .rounded_bl(theme.radius_lg)
             .p_2()
             .flex()
             .flex_col()
@@ -153,7 +160,7 @@ impl SettingsWindow {
     }
 }
 
-impl Render for SettingsWindow {
+impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let content = match self.section {
@@ -165,18 +172,20 @@ impl Render for SettingsWindow {
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme.background)
             .text_color(theme.foreground)
             .child(
-                TitleBar::new()
-                    .bg(theme.title_bar)
+                // The dialog's close button is on the right of this row.
+                div()
+                    .flex_none()
+                    .h(px(40.))
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .border_b_1()
                     .border_color(theme.border)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Settings"),
-                    ),
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Settings"),
             )
             .child(
                 div()

@@ -11,7 +11,7 @@ mod links;
 mod note_dialog;
 mod panels;
 mod run_clock;
-mod settings_window;
+mod settings_dialog;
 pub mod state;
 mod stats;
 mod tab_menu;

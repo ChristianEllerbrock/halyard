@@ -1,5 +1,5 @@
 //! Center tab: one project's settings: which AIs take its tasks, credentials, the
-//! wrap-up, auto-merge.
+//! wrap-up, how tasks are merged.
 
 use crate::panels::credentials::CredentialsSection;
 use crate::panels::wrap_up::WrapUpSection;
@@ -119,6 +119,7 @@ impl Render for ProjectSettingsPanel {
         };
         let (name, path) = (p.name.clone(), p.root.display().to_string());
         let auto = m.auto_merge(project);
+        let fast_forward = m.fast_forward(project);
         let agents: Vec<String> = m.agents().into_iter().map(|a| a.name).collect();
         let workers = m.workers(project);
         let preferred = m.preferred_worker(project);
@@ -273,14 +274,33 @@ impl Render for ProjectSettingsPanel {
                              approves merges that are waiting for you.",
                         ))
                         .child(
+                            Checkbox::new("fast-forward")
+                                .checked(fast_forward)
+                                .label("Fast-forward when possible")
+                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                    let on = *checked;
+                                    let res = this
+                                        .model
+                                        .update(cx, |m, cx| m.set_fast_forward(project, on, cx));
+                                    this.error = res.err().map(|e| e.to_string());
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().text_sm().text_color(theme.muted_foreground).child(
+                            "A task's commits go straight onto the branch, without a merge \
+                             commit, unless the branch has moved on since the task started. \
+                             Turned off, every merge makes a merge commit.",
+                        ))
+                        .child(
                             div().child(
                                 Button::new("orchestrator-tools")
                                     .xsmall()
                                     .ghost()
                                     .label("See the orchestrator's tools")
-                                    .on_click(|_, _, cx| {
-                                        crate::settings_window::open_at(
-                                            crate::settings_window::Section::Tools,
+                                    .on_click(|_, window, cx| {
+                                        crate::settings_dialog::open_at(
+                                            crate::settings_dialog::Section::Tools,
+                                            window,
                                             cx,
                                         )
                                     }),

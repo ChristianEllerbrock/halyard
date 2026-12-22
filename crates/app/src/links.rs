@@ -74,6 +74,7 @@ mod tests {
             cost_usd: None,
             tokens: None,
             merged_commit: None,
+            merged_from: None,
             base: None,
             model: None,
             difficulty: None,

@@ -261,10 +261,16 @@ pub struct Task {
     /// Input + output tokens summed over all runs of the task, when reported.
     #[serde(default)]
     pub tokens: Option<u64>,
-    /// The merge commit on the project branch, once the task is merged (its branch is
-    /// deleted then, so this is how its changes stay viewable).
+    /// The project branch's commit right after the task was merged: a merge commit, or the
+    /// task's last commit after a fast-forward (its branch is deleted then, so this is how
+    /// its changes stay viewable).
     #[serde(default)]
     pub merged_commit: Option<String>,
+    /// The project branch's commit right before the merge; the task's changes are what lies
+    /// between the two. `None` for tasks merged before this was recorded, all of which have
+    /// a merge commit.
+    #[serde(default)]
+    pub merged_from: Option<String>,
     /// The model the task runs on (`--model`); the CLI's default when `None`.
     #[serde(default)]
     pub model: Option<String>,

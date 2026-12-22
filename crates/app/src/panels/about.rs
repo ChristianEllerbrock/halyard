@@ -1,4 +1,4 @@
-//! The About page of the settings window: the app's name, build number and commit, and updates.
+//! The About page of the settings dialog: the app's name, build number and commit, and updates.
 
 use crate::updater::{self, State, Updater};
 use gpui_kit::component::ActiveTheme as _;

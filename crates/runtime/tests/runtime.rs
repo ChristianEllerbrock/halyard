@@ -121,6 +121,7 @@ const WAIT: Duration = Duration::from_secs(20);
 async fn task_runs_commits_and_merges() {
     let a = fake_agent("writer", r#"echo "$PROMPT" > out.txt"#, true);
     let (rt, p) = setup(vec![a]);
+    rt.set_fast_forward(p.id, false).unwrap();
     let t = rt
         .create_task(p.id, new_task("writer", "hello world", vec![]))
         .unwrap();
@@ -190,6 +191,53 @@ async fn task_runs_commits_and_merges() {
         subject("HEAD^2"),
         format!("#1 task hello world [halyard task {}]", t.id.short())
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_fast_forwards_by_default_and_the_diff_covers_every_commit() {
+    let a = fake_agent(
+        "writer",
+        "for f in one two; do echo $f > $f.txt; git add .; git commit -qm $f; done",
+        true,
+    );
+    let (rt, p) = setup(vec![a]);
+    let repo = Repo::open(&p.root).unwrap();
+    let before = repo.head_commit().unwrap();
+    let t = rt
+        .create_task(p.id, new_task("writer", "x", vec![]))
+        .unwrap();
+    rt.start_task(t.id).unwrap();
+    let done = rt.wait_for(&[t.id], WAIT).await.unwrap();
+    assert_eq!(done[0].state, TaskState::Review, "{:?}", done[0].error);
+    rt.merge_task(t.id).unwrap();
+
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&p.root)
+        .args(["log", "--format=%s", &format!("{before}..HEAD")])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "two\none\n",
+        "no merge commit"
+    );
+    let t = rt.task(t.id).unwrap();
+    assert_eq!(t.merged_from, Some(before));
+    assert_eq!(t.merged_commit, Some(repo.head_commit().unwrap()));
+    let diff = rt.diff(t.id).unwrap();
+    assert!(diff.contains("+one") && diff.contains("+two"), "{diff}");
+}
+
+#[test]
+fn fast_forward_is_per_project_on_by_default_and_goes_with_the_project() {
+    let (rt, p) = setup(vec![]);
+    assert!(rt.fast_forward(p.id));
+    rt.set_fast_forward(p.id, false).unwrap();
+    assert!(!rt.fast_forward(p.id));
+    assert!(rt.fast_forward(ProjectId::new()));
+    rt.remove_project(p.id, false).unwrap();
+    assert!(rt.fast_forward(p.id), "the setting is removed");
 }
 
 #[tokio::test(flavor = "multi_thread")]

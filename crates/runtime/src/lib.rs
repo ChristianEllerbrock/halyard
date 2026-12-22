@@ -155,6 +155,11 @@ fn auto_merge_key(project: ProjectId) -> String {
     format!("project.{project}.auto_merge")
 }
 
+/// Settings key of a project's "Fast-forward when possible" (unset: on).
+fn fast_forward_key(project: ProjectId) -> String {
+    format!("project.{project}.fast_forward")
+}
+
 impl Runtime {
     pub fn new(store: Arc<Store>, bus: EventBus, agents: Vec<AgentSpec>) -> Arc<Self> {
         Arc::new(Self {
@@ -606,6 +611,16 @@ impl Runtime {
         self.set_setting(&auto_merge_key(project), on.then_some("true"))
     }
 
+    /// Whether merging a task fast-forwards the project's branch when it can (the default),
+    /// rather than always making a merge commit.
+    pub fn fast_forward(&self, project: ProjectId) -> bool {
+        self.setting(&fast_forward_key(project)).as_deref() != Some("false")
+    }
+
+    pub fn set_fast_forward(&self, project: ProjectId, on: bool) -> Result<()> {
+        self.set_setting(&fast_forward_key(project), (!on).then_some("false"))
+    }
+
     /// The models an agent's CLI accepts. The first call may run the CLI's list command
     /// (seconds); a list that could be read is kept, a failed read is tried again next time.
     pub fn models(&self, agent: &str) -> Result<Models> {
@@ -722,6 +737,7 @@ impl Runtime {
             cost_usd: None,
             tokens: None,
             merged_commit: None,
+            merged_from: None,
             base: Repo::open(&project.root)?.branches()?.current,
             model,
             difficulty: new.difficulty,
@@ -792,6 +808,7 @@ impl Runtime {
             cost_usd: None,
             tokens: None,
             merged_commit: None,
+            merged_from: None,
             base: None,
             model: None,
             difficulty: None,
@@ -1293,13 +1310,14 @@ impl Runtime {
     }
 
     /// The task's changes: its branch against the one it started from, or once merged, what
-    /// the merge commit brought in.
+    /// the merge brought in.
     pub fn diff(&self, id: TaskId) -> Result<String> {
         let task = self.task(id)?;
         let project = self.project(task.project_id)?;
         let repo = Repo::open(&project.root)?;
         if let Some(commit) = &task.merged_commit {
-            return Ok(repo.diff(&format!("{commit}^1"), commit)?);
+            let from = task.merged_from.unwrap_or_else(|| format!("{commit}^1"));
+            return Ok(repo.diff(&from, commit)?);
         }
         if task.state == TaskState::Done {
             bail!("this task was merged before merge commits were recorded; its branch is gone");
@@ -1399,7 +1417,12 @@ impl Runtime {
                 list_some(&blocking, 8)
             );
         }
-        let outcome = repo.merge(&branch, &format!("Merge #{}: {}", task.number, task.title))?;
+        let before = repo.head_commit()?;
+        let outcome = repo.merge(
+            &branch,
+            &format!("Merge #{}: {}", task.number, task.title),
+            self.fast_forward(project.id),
+        )?;
         drop(tree);
         if matches!(outcome, MergeOutcome::Conflict { .. }) {
             return Ok(outcome);
@@ -1407,6 +1430,7 @@ impl Runtime {
         self.transition(&mut task, TaskAction::Merge)?;
         if let MergeOutcome::Merged { commit } = &outcome {
             task.merged_commit = Some(commit.clone());
+            task.merged_from = Some(before);
             task.updated_at = Utc::now();
             self.save(&task)?;
         }
@@ -1559,6 +1583,7 @@ impl Runtime {
         self.store.delete_project(project)?;
         for key in [
             auto_merge_key(project),
+            fast_forward_key(project),
             workers_key(project),
             preferred_worker_key(project),
             Scope::Project(project).key(HANDOFF),

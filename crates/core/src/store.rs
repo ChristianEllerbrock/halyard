@@ -113,11 +113,14 @@ CREATE TABLE events (
     "ALTER TABLE tasks ADD COLUMN note TEXT;",
     // The project branch a task starts from and is merged into.
     "ALTER TABLE tasks ADD COLUMN base TEXT;",
+    // The project branch's commit before the merge (a fast-forward has no merge commit).
+    "ALTER TABLE tasks ADD COLUMN merged_from TEXT;",
 ];
 
 const TASK_COLUMNS: &str = "id, project_id, title, description, agent, mode, state, branch, \
     worktree, session_id, depends_on, result, error, cost_usd, created_at, updated_at, \
-    merged_commit, tokens, model, number, difficulty, workspace_id, note, base";
+    merged_commit, tokens, model, number, difficulty, workspace_id, note, base, \
+    merged_from";
 
 fn conv_err<E>(idx: usize, e: E) -> rusqlite::Error
 where
@@ -210,6 +213,7 @@ fn task_from_row(r: &Row<'_>) -> rusqlite::Result<Task> {
             .map(|n| serde_json::from_str(&n).map_err(|e| conv_err(22, e)))
             .transpose()?,
         base: r.get(23)?,
+        merged_from: r.get(24)?,
     })
 }
 
@@ -429,7 +433,8 @@ impl Store {
         let sql = format!(
             "INSERT INTO tasks ({TASK_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, \
              ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, \
-             (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks WHERE project_id = ?2), ?20, ?21, ?22, ?23)"
+             (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks WHERE project_id = ?2), ?20, ?21, ?22, ?23, \
+             ?24)"
         );
         let mode = enum_to_string(&task.mode)?;
         let state = enum_to_string(&task.state)?;
@@ -462,6 +467,7 @@ impl Store {
                 task.workspace_id.map(|w| w.to_string()),
                 note,
                 task.base,
+                task.merged_from,
             ],
         )?;
         let number: i64 = conn.query_row(
@@ -483,7 +489,8 @@ impl Store {
                 mode = ?6, state = ?7, branch = ?8, worktree = ?9, session_id = ?10,
                 depends_on = ?11, result = ?12, error = ?13, cost_usd = ?14,
                 created_at = ?15, updated_at = ?16, merged_commit = ?17, tokens = ?18, model = ?19,
-                difficulty = ?20, workspace_id = ?21, note = ?22, base = ?23
+                difficulty = ?20, workspace_id = ?21, note = ?22, base = ?23,
+                merged_from = ?24
              WHERE id = ?1",
             params![
                 task.id.to_string(),
@@ -509,6 +516,7 @@ impl Store {
                 task.workspace_id.map(|w| w.to_string()),
                 note,
                 task.base,
+                task.merged_from,
             ],
         )?;
         if n == 0 {
