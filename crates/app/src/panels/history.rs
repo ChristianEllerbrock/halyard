@@ -124,6 +124,45 @@ fn checkouts(refs: &[RefLabel], commits: &[GraphCommit]) -> Vec<(String, SwitchT
         .collect()
 }
 
+/// The branches of a commit that can be deleted: not the one checked out, nor its remote one, nor
+/// those of tasks. A local one knows its remote one, wherever that is; `prefer` is the remote to
+/// take when several have it.
+fn deletable(
+    refs: &[RefLabel],
+    commits: &[GraphCommit],
+    prefer: Option<&str>,
+) -> Vec<crate::branch_dialog::Target> {
+    let all = || commits.iter().flat_map(|c| &c.refs);
+    let target = |name: &str, local, remote| crate::branch_dialog::Target {
+        name: name.to_string(),
+        local,
+        remote,
+    };
+    let found = refs.iter().filter_map(|r| match r.kind {
+        RefKind::Local { current: false } => {
+            let remotes: Vec<&str> = all()
+                .filter(|o| o.kind == RefKind::Remote)
+                .filter_map(|o| o.name.split_once('/'))
+                .filter(|(_, n)| *n == r.name)
+                .map(|(remote, _)| remote)
+                .collect();
+            let remote = remotes.iter().find(|o| Some(**o) == prefer);
+            let remote = remote.or(remotes.first()).map(|o| o.to_string());
+            Some(target(&r.name, true, remote))
+        }
+        RefKind::Remote => {
+            let (remote, name) = r.name.split_once('/')?;
+            let is = |o: &&RefLabel| matches!(o.kind, RefKind::Local { .. }) && o.name == name;
+            let here = refs.iter().any(|o| is(&o));
+            let current = all().any(|o| o.kind == RefKind::Local { current: true } && is(&o));
+            // On the same commit as its local one it is that one's checkbox.
+            (!here && !current).then(|| target(name, false, Some(remote.to_string())))
+        }
+        _ => None,
+    });
+    found.filter(|t| !is_task_branch(&t.name)).collect()
+}
+
 /// The labels of a commit, each with the remote branches of the same name that are there too: a
 /// branch and its `origin/` one are shown as one.
 fn with_remotes(refs: &[RefLabel]) -> Vec<(RefLabel, Vec<String>)> {
@@ -1273,9 +1312,6 @@ impl Render for HistoryPanel {
                         let is_head = checked_out;
                         // A commit the branch has already is no new base for it.
                         let can_rebase = !this.contained.contains(&c.id);
-                        // Not a merge, nor the first commit.
-                        let can_delete = !can_rebase && c.parents.len() == 1;
-                        let subject = c.subject.clone();
                         let tag = crate::tag_dialog::Target {
                             project,
                             commit: c.id.clone(),
@@ -1288,6 +1324,7 @@ impl Render for HistoryPanel {
                             .filter(|r| r.kind == RefKind::Tag)
                             .map(|r| r.name.clone())
                             .collect();
+                        let old_branches = deletable(&c.refs, &this.commits, tag_remote.as_deref());
                         let compare = single.clone().filter(|id| *id != c.id).map(|id| {
                             let name: String = id.chars().take(c.short.len()).collect();
                             (name, c.id.clone(), cx.entity().downgrade())
@@ -1339,6 +1376,7 @@ impl Render for HistoryPanel {
                                         });
                                     }),
                             );
+                            menu = crate::branch_dialog::menu(menu, project, &old_branches);
                             menu = crate::tag_dialog::menu(menu, &tag, &tags);
                             if let Some(reset) = reset.clone() {
                                 menu = menu.separator();
@@ -1380,22 +1418,8 @@ impl Render for HistoryPanel {
                                     format!("Reset {} to this commit", reset.branch),
                                     window,
                                     cx,
-                                    {
-                                        let reset = reset.clone();
-                                        move |menu, _, _| crate::reset::menu(menu, &reset)
-                                    },
+                                    move |menu, _, _| crate::reset::menu(menu, &reset),
                                 );
-                                if can_delete {
-                                    let subject = subject.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new("Delete commit\u{2026}")
-                                            .icon(IconName::Trash)
-                                            .on_click(move |_, window, cx| {
-                                                let (t, subject) = (reset.clone(), subject.clone());
-                                                crate::rebase::delete(t, subject, window, cx)
-                                            }),
-                                    );
-                                }
                             }
                             menu
                         })
@@ -1625,5 +1649,59 @@ mod tests {
     fn counts_group_statuses() {
         let files: Vec<_> = "MRT?AD".chars().map(change).collect();
         assert_eq!(wip_counts(&files), (3, 2, 1));
+    }
+
+    #[test]
+    fn offers_to_delete_branches_nobody_is_on() {
+        let label = |name: &str, kind: RefKind| RefLabel {
+            name: name.into(),
+            kind,
+        };
+        let commit = |id: &str, refs: Vec<RefLabel>| GraphCommit {
+            id: id.into(),
+            short: id.into(),
+            parents: vec![],
+            author: String::new(),
+            email: String::new(),
+            date: String::new(),
+            subject: String::new(),
+            refs,
+        };
+        let local = |name: &str| label(name, RefKind::Local { current: false });
+        let remote = |name: &str| label(name, RefKind::Remote);
+        let commits = [
+            commit(
+                "b",
+                vec![
+                    label("main", RefKind::Local { current: true }),
+                    local("old"),
+                    local("mine"),
+                    local("halyard/ab12"),
+                    remote("origin/old"),
+                    remote("origin/gone"),
+                    label("v1", RefKind::Tag),
+                ],
+            ),
+            commit(
+                "a",
+                vec![
+                    remote("origin/main"),
+                    remote("origin/mine"),
+                    remote("fork/mine"),
+                ],
+            ),
+        ];
+        let told = |ix: usize| -> Vec<String> {
+            deletable(&commits[ix].refs, &commits, Some("fork"))
+                .into_iter()
+                .map(|t| format!("{} {} {}", t.name, t.local, t.remote.unwrap_or_default()))
+                .collect()
+        };
+        assert_eq!(
+            told(0),
+            ["old true origin", "mine true fork", "gone false origin"]
+        );
+        // Behind its local one, which is on another commit: only there. Not that of "main".
+        assert_eq!(told(1), ["mine false origin", "mine false fork"]);
     }
 }

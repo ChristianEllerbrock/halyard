@@ -19,7 +19,8 @@ use orch_core::model::{
 use orch_core::store::{Run, Store};
 use orch_core::task_engine::{self, TaskAction};
 use orch_git::{
-    Branches, MergeOutcome, NewCommit, RebaseRange, Repo, ResetMode, ResetUndo, Rewrite, SwitchTo,
+    BranchLoss, Branches, MergeOutcome, NewCommit, RebaseRange, Repo, ResetMode, ResetUndo,
+    Rewrite, SwitchTo,
 };
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1375,23 +1376,6 @@ impl Runtime {
         Ok(repo.rebase(branch, commit)?)
     }
 
-    /// The commits `delete_commit` would replace.
-    pub fn deletion(&self, project: ProjectId, commit: &str) -> Result<Rewrite> {
-        Ok(Repo::open(&self.project(project)?.root)?.deletion(commit)?)
-    }
-
-    /// Take a commit out of the branch checked out; see `Repo::delete_commit`.
-    pub fn delete_commit(
-        &self,
-        project: ProjectId,
-        branch: &str,
-        commit: &str,
-    ) -> Result<ResetUndo> {
-        let repo = Repo::open(&self.project(project)?.root)?;
-        let _tree = self.tree_lock.lock().expect("tree lock");
-        Ok(repo.delete_commit(branch, commit)?)
-    }
-
     /// The commits an interactive rebase onto `onto` can change; see `Repo::rebase_range`.
     pub fn rebase_range(&self, project: ProjectId, onto: &str) -> Result<RebaseRange> {
         Ok(Repo::open(&self.project(project)?.root)?.rebase_range(onto)?)
@@ -1432,6 +1416,22 @@ impl Runtime {
     ) -> Result<()> {
         let repo = Repo::open(&self.project(project)?.root)?;
         repo.create_tag(name, commit, message)?;
+        Ok(())
+    }
+
+    /// What deleting a branch would lose; see `Repo::branch_loss`.
+    pub fn branch_loss(
+        &self,
+        project: ProjectId,
+        local: Option<&str>,
+        remote: Option<&str>,
+    ) -> Result<BranchLoss> {
+        Ok(Repo::open(&self.project(project)?.root)?.branch_loss(local, remote)?)
+    }
+
+    /// Delete a branch here only, whether it is merged or not.
+    pub fn delete_branch(&self, project: ProjectId, name: &str) -> Result<()> {
+        Repo::open(&self.project(project)?.root)?.delete_branch(name, true)?;
         Ok(())
     }
 

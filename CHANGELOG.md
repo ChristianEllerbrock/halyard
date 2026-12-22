@@ -5,8 +5,8 @@ What changed for the people who use Halyard, newest build first. New entries go 
 
 ## Next build
 
-- **Delete a commit:** right-click a commit of the branch you are on in the Graph. The commits after it stay, without its changes. "Undo delete" takes it back.
-- **Rebase with an older git:** rebasing now also works with git before 2.38, such as the one in Ubuntu 22.04.
+- **Delete a branch:** right-click its commit in the Graph. Tick "Also delete it on origin" to remove it there, too. The dialog says how many commits would be lost.
+- **Rebase with an older git:** rebasing no longer uses an option that git before 2.38 lacks, such as the one in Ubuntu 22.04.
 
 ## Build 12 (2026-12-22)
 

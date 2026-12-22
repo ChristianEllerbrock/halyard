@@ -12,6 +12,15 @@ pub struct Branches {
     pub remote: Vec<String>,
 }
 
+/// How many commits no branch or tag has any more once a branch is deleted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BranchLoss {
+    /// Deleted only here.
+    pub here: usize,
+    /// Deleted on the remote, too (or only there, without a local one).
+    pub both: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwitchTo {
     Local(String),
@@ -79,6 +88,49 @@ impl Repo {
         Ok(())
     }
 
+    /// What deleting the local branch, its remote one (`origin/name`) or both would lose, as of the
+    /// last fetch.
+    pub fn branch_loss(&self, local: Option<&str>, remote: Option<&str>) -> Result<BranchLoss> {
+        let count = |local: Option<&str>, remote: Option<&str>| {
+            let gone = [
+                local.map(|b| format!("refs/heads/{b}")),
+                remote.map(|b| format!("refs/remotes/{b}")),
+            ];
+            let mut args = vec!["rev-list".to_string(), "--count".into()];
+            args.extend(gone.into_iter().flatten());
+            args.push("--not".into());
+            // Each --exclude is for the option after it.
+            args.extend(local.map(|b| format!("--exclude={b}")));
+            args.push("--branches".into());
+            args.extend(remote.map(|b| format!("--exclude={b}")));
+            args.extend(["--remotes", "--tags", "HEAD", "--"].map(String::from));
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let n = git(self.root(), &args)?;
+            n.trim().parse::<usize>().map_err(|_| GitError::Parse(n))
+        };
+        Ok(BranchLoss {
+            here: if local.is_some() {
+                count(local, None)?
+            } else {
+                0
+            },
+            both: count(local, remote)?,
+        })
+    }
+
+    /// Refuses when a branch is checked out, in the project folder or another worktree: git would
+    /// not delete it.
+    pub(crate) fn check_not_in_use(&self, branch: &str) -> Result<()> {
+        let list = git(self.root(), &["worktree", "list", "--porcelain"])?;
+        let line = format!("branch refs/heads/{branch}");
+        if list.lines().any(|l| l == line) {
+            return Err(GitError::Refused(format!(
+                "\"{branch}\" is checked out, here or in another worktree."
+            )));
+        }
+        Ok(())
+    }
+
     /// Move `branch` to `commit`. Refuses when it is no longer the branch checked out: that one
     /// would be moved instead. Gives what `undo_reset` needs; `None` when nothing changed, or
     /// when git can't keep the state before (files with merge conflicts).
@@ -106,7 +158,7 @@ impl Repo {
             to,
             mode,
             kept,
-            how: How::Reset,
+            rebased: false,
         }))
     }
 
@@ -178,15 +230,7 @@ pub struct ResetUndo {
     /// Mixed: the tree of the index before. Hard: the uncommitted changes as a stash commit that
     /// is not in the stash list; empty if there were none.
     kept: String,
-    how: How,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum How {
-    Reset,
-    Rebase,
-    /// A commit was deleted.
-    Delete,
+    rebased: bool,
 }
 
 impl ResetUndo {
@@ -198,28 +242,24 @@ impl ResetUndo {
             to: head,
             mode: ResetMode::Hard,
             kept,
-            how: How::Reset,
+            rebased: false,
         }
     }
 
-    /// The branch got new commits by `how`, with no uncommitted changes.
-    pub(crate) fn rewritten(how: How, branch: String, from: String, to: String) -> Self {
+    /// The branch was rebased, with no uncommitted changes.
+    pub(crate) fn rebase(branch: String, from: String, to: String) -> Self {
         Self {
             branch,
             from,
             to,
             mode: ResetMode::Hard,
             kept: String::new(),
-            how,
+            rebased: true,
         }
     }
 
     pub fn is_rebase(&self) -> bool {
-        self.how == How::Rebase
-    }
-
-    pub fn is_delete(&self) -> bool {
-        self.how == How::Delete
+        self.rebased
     }
 
     /// Only uncommitted changes were discarded; the branch stayed where it is.

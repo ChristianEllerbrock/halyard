@@ -1486,33 +1486,6 @@ impl AppModel {
         });
     }
 
-    /// Take a commit out of the branch checked out, on a worker thread. Undone like a reset.
-    pub fn delete_commit(
-        &mut self,
-        project: ProjectId,
-        branch: String,
-        commit: String,
-        cx: &mut Context<Self>,
-    ) {
-        let run = move |rt: &Runtime| rt.delete_commit(project, &branch, &commit);
-        self.move_head(project, "Not deleted.", cx, run, move |this, undo| {
-            this.resets.entry(project).or_default().push(undo);
-        });
-    }
-
-    /// See `Runtime::deletion`; on a worker thread.
-    pub fn deletion(
-        &self,
-        project: ProjectId,
-        commit: String,
-    ) -> impl Future<Output = Result<orch_git::Rewrite>> + use<> {
-        let rt = self.rt.clone();
-        let job = self
-            .tokio
-            .spawn_blocking(move || rt.deletion(project, &commit));
-        async move { job.await.map_err(|e| anyhow!("{e}"))? }
-    }
-
     /// See `Runtime::rebase_range`; on a worker thread.
     pub fn rebase_range(
         &self,
@@ -1644,6 +1617,38 @@ impl AppModel {
         let job = self
             .tokio
             .spawn_blocking(move || rt.create_tag(project, &name, &commit, &message));
+        async move {
+            match job.await {
+                Ok(res) => res.map_err(|e| switch_error(&e)),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+    }
+
+    /// See `Runtime::branch_loss`; on a worker thread.
+    pub fn branch_loss(
+        &self,
+        project: ProjectId,
+        local: Option<String>,
+        remote: Option<String>,
+    ) -> impl Future<Output = Result<orch_git::BranchLoss>> + use<> {
+        let rt = self.rt.clone();
+        let job = self
+            .tokio
+            .spawn_blocking(move || rt.branch_loss(project, local.as_deref(), remote.as_deref()));
+        async move { job.await.map_err(|e| anyhow!("{e}"))? }
+    }
+
+    /// Delete a branch here only, on a worker thread.
+    pub fn delete_branch(
+        &self,
+        project: ProjectId,
+        name: String,
+    ) -> impl Future<Output = Result<(), String>> + use<> {
+        let rt = self.rt.clone();
+        let job = self
+            .tokio
+            .spawn_blocking(move || rt.delete_branch(project, &name));
         async move {
             match job.await {
                 Ok(res) => res.map_err(|e| switch_error(&e)),

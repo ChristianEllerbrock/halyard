@@ -304,7 +304,7 @@ impl RebasePanel {
         let concerns = crate::rebase::concerns(&range.branch, rewrite, tasks);
         let title = format!("Rebase {}?", range.branch);
         let this = cx.entity().downgrade();
-        crate::rebase::ask(title, "Rebase", concerns, window, cx, move |cx| {
+        crate::rebase::ask(title, concerns, window, cx, move |cx| {
             let (range, new) = (range.clone(), new.clone());
             let _ = this.update(cx, |this, cx| {
                 if this.running || this.model.read(cx).switching().is_some() {

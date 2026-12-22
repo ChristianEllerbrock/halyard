@@ -1,6 +1,5 @@
 //! Interactive rebase: the commits after another one reordered, reworded, squashed or dropped.
 
-use crate::branches::How;
 use crate::rebase::KEEP_BRANCHES;
 use crate::{GitError, Repo, ResetUndo, Result, git, git_env};
 use std::collections::HashSet;
@@ -188,8 +187,15 @@ impl Repo {
         ];
         let env = [("GIT_SEQUENCE_EDITOR", &*editor), ("GIT_EDITOR", "true")];
         if let Err(e) = git_env(self.root(), &args, &env) {
-            if let Some(conflict) = self.abort_rebase() {
-                return Err(conflict);
+            let args = ["log", "-1", "--format=%s", "REBASE_HEAD", "--"];
+            let at = git(self.root(), &args).unwrap_or_default();
+            let files = self.abort(&["rebase", "--abort"]);
+            if !files.is_empty() {
+                return Err(GitError::Refused(format!(
+                    "\"{}\" conflicts in {}. Everything is as before.",
+                    at.trim(),
+                    files.join(", ")
+                )));
             }
             if e.to_string().contains("--allow-empty") {
                 return Err(GitError::Refused(
@@ -200,8 +206,7 @@ impl Repo {
             }
             return Err(e);
         }
-        Ok(ResetUndo::rewritten(
-            How::Rebase,
+        Ok(ResetUndo::rebase(
             range.branch.clone(),
             range.head.clone(),
             self.head_commit()?,
