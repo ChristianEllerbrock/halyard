@@ -3,6 +3,10 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
+## Next build
+
+- **Copy from the terminals:** select text in the orchestrator's terminal or the Shell with the mouse and copy it with Cmd+C (Linux: Ctrl+Shift+C). A double click selects a word, a triple click a line, and Shift+click extends the selection.
+
 ## Build 13 (2026-12-22)
 
 - **Delete a branch:** right-click its commit in the Graph. Tick "Also delete it on origin" to remove it there, too. The dialog says how many commits would be lost.

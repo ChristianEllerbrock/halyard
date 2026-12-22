@@ -10,6 +10,8 @@ mod pty;
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term};
@@ -71,6 +73,8 @@ pub struct Span {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    /// Part of the selected text.
+    pub selected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -106,6 +110,22 @@ pub enum ScrollTo {
     PageUp,
     PageDown,
     Bottom,
+}
+
+/// What a selection grows by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectBy {
+    Cell,
+    Word,
+    Line,
+}
+
+/// A place on the visible screen: a cell, and which half of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenPos {
+    pub row: usize,
+    pub col: usize,
+    pub right_half: bool,
 }
 
 struct Listener {
@@ -155,6 +175,9 @@ pub struct TerminalSession {
     /// `spawn` returns, and input and output can fall into the same millisecond.
     output_since_input: Arc<AtomicBool>,
     exit: Arc<Mutex<Option<Option<i32>>>>,
+    /// The selection as last set with the mouse. The terminal drops its own when the program
+    /// clears selected lines, which must not end a drag.
+    dragged: Mutex<Option<Selection>>,
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -215,6 +238,7 @@ impl TerminalSession {
             last_output_ms,
             output_since_input,
             exit,
+            dragged: Mutex::new(None),
         })
     }
 
@@ -287,6 +311,7 @@ impl TerminalSession {
         let size = *self.size.lock().expect("size lock");
         let colors = content.colors;
         let offset = content.display_offset as i32;
+        let selection = content.selection;
         let mut rows: Vec<Vec<Span>> = vec![Vec::new(); size.rows as usize];
         for indexed in content.display_iter {
             let row = (indexed.point.line.0 + offset) as usize;
@@ -305,6 +330,12 @@ impl TerminalSession {
             let bold = cell.flags.contains(Flags::BOLD);
             let italic = cell.flags.contains(Flags::ITALIC);
             let underline = cell.flags.intersects(Flags::ALL_UNDERLINES);
+            let selected = selection.is_some_and(|range| {
+                let mut second = indexed.point;
+                second.column += 1;
+                range.contains(indexed.point)
+                    || (cell.flags.contains(Flags::WIDE_CHAR) && range.contains(second))
+            });
             let ch = if cell.flags.contains(Flags::HIDDEN) {
                 ' '
             } else {
@@ -316,7 +347,8 @@ impl TerminalSession {
                         && s.bg == bg
                         && s.bold == bold
                         && s.italic == italic
-                        && s.underline == underline =>
+                        && s.underline == underline
+                        && s.selected == selected =>
                 {
                     s.text.push(ch)
                 }
@@ -327,6 +359,7 @@ impl TerminalSession {
                     bold,
                     italic,
                     underline,
+                    selected,
                 }),
             }
         }
@@ -368,12 +401,66 @@ impl TerminalSession {
         };
         self.term.lock().scroll_display(scroll);
     }
+
+    /// Start a new selection. By cell, nothing is selected until it is extended.
+    pub fn select(&self, by: SelectBy, at: ScreenPos) {
+        let ty = match by {
+            SelectBy::Cell => SelectionType::Simple,
+            SelectBy::Word => SelectionType::Semantic,
+            SelectBy::Line => SelectionType::Lines,
+        };
+        let mut term = self.term.lock();
+        let (point, side) = grid_place(&term, at);
+        let selection = Selection::new(ty, point, side);
+        *self.dragged.lock().expect("selection lock") = Some(selection.clone());
+        term.selection = Some(selection);
+    }
+
+    /// Extend the selection to `to`. Does nothing without one.
+    pub fn select_to(&self, to: ScreenPos) {
+        let mut term = self.term.lock();
+        let mut dragged = self.dragged.lock().expect("selection lock");
+        let Some(mut selection) = term.selection.take().or_else(|| dragged.take()) else {
+            return;
+        };
+        let (point, side) = grid_place(&term, to);
+        selection.update(point, side);
+        *dragged = Some(selection.clone());
+        term.selection = Some(selection);
+    }
+
+    pub fn clear_selection(&self) {
+        let mut term = self.term.lock();
+        *self.dragged.lock().expect("selection lock") = None;
+        term.selection = None;
+    }
+
+    /// The selected text, `None` if nothing is selected. A line the terminal wrapped is one
+    /// line, and the blanks programs fill up lines with are left out.
+    pub fn selected_text(&self) -> Option<String> {
+        let text = self.term.lock().selection_to_string()?;
+        let lines: Vec<_> = text.lines().map(str::trim_end).collect();
+        Some(lines.join("\n")).filter(|t| !t.is_empty())
+    }
 }
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
         let _ = self.writer.send(Msg::Shutdown);
     }
+}
+
+/// The place in the grid, which counts lines from the top of the unscrolled screen.
+fn grid_place(term: &Term<Listener>, at: ScreenPos) -> (Point, Side) {
+    let row = at.row.min(term.screen_lines() - 1) as i32;
+    let line = Line(row - term.grid().display_offset() as i32);
+    let column = Column(at.col.min(term.columns() - 1));
+    let side = if at.right_half {
+        Side::Right
+    } else {
+        Side::Left
+    };
+    (Point::new(line, column), side)
 }
 
 fn window_size(size: Size) -> WindowSize {

@@ -1,5 +1,6 @@
 use orch_pty::{
-    Completion, CompletionDetector, PtyEvent, ScrollTo, Size, SpawnOptions, TerminalSession,
+    Completion, CompletionDetector, PtyEvent, ScreenPos, ScrollTo, SelectBy, Size, SpawnOptions,
+    TerminalSession,
 };
 use std::time::{Duration, Instant};
 
@@ -174,4 +175,82 @@ fn alternate_screen_is_reported() {
     let snap = s.snapshot();
     assert!(snap.app_cursor);
     assert_eq!(snap.history, 0, "the alternate screen has no scrollback");
+}
+
+fn at(row: usize, col: usize, right_half: bool) -> ScreenPos {
+    ScreenPos {
+        row,
+        col,
+        right_half,
+    }
+}
+
+#[test]
+fn selects_text_with_the_mouse() {
+    // The program asks for the mouse, as Claude Code does, and pads its second line.
+    let s = TerminalSession::spawn(
+        &sh("printf '\\033[?1003h\\033[?1006hhello big world\\nnext   \\nabcdefghijklmnopqrstuvwxyz'; sleep 5"),
+        Size { cols: 20, rows: 10 },
+    )
+    .unwrap();
+    wait_until(&s, "text", |s| s.text().contains("uvwxyz"));
+    assert!(s.snapshot().mouse_report);
+
+    // A mere click selects nothing.
+    s.select(SelectBy::Cell, at(0, 6, false));
+    assert_eq!(s.selected_text(), None);
+    s.select_to(at(0, 8, true));
+    assert_eq!(s.selected_text().as_deref(), Some("big"));
+    let marked: Vec<String> = s.snapshot().rows[0]
+        .iter()
+        .filter(|span| span.selected)
+        .map(|span| span.text.clone())
+        .collect();
+    assert_eq!(marked, ["big"]);
+
+    // Upwards, over several lines, without the padding.
+    s.select(SelectBy::Cell, at(2, 2, true));
+    s.select_to(at(0, 10, false));
+    assert_eq!(s.selected_text().as_deref(), Some("world\nnext\nabc"));
+
+    s.select(SelectBy::Word, at(0, 7, false));
+    assert_eq!(s.selected_text().as_deref(), Some("big"));
+    // A line the terminal wrapped is one line.
+    s.select(SelectBy::Line, at(3, 1, false));
+    assert_eq!(
+        s.selected_text().as_deref(),
+        Some("abcdefghijklmnopqrstuvwxyz")
+    );
+
+    s.clear_selection();
+    s.select_to(at(0, 3, true));
+    assert_eq!(s.selected_text(), None);
+}
+
+#[test]
+fn a_selection_stays_on_its_text() {
+    let s = TerminalSession::spawn(
+        &sh(
+            "i=1; while [ $i -le 30 ]; do echo line$i; i=$((i+1)); done; \
+             read x; echo more; echo more; read x; printf '\\033[2J\\033[Hnew'; sleep 5",
+        ),
+        Size { cols: 20, rows: 10 },
+    )
+    .unwrap();
+    wait_until(&s, "all lines", |s| s.text().contains("line30"));
+    s.scroll(ScrollTo::Lines(5));
+    let row = s.text().lines().position(|l| l == "line20").unwrap();
+    s.select(SelectBy::Line, at(row, 0, false));
+    s.scroll(ScrollTo::Bottom);
+    s.write("\n");
+    wait_until(&s, "more output", |s| s.text().contains("more"));
+    assert_eq!(s.selected_text().as_deref(), Some("line20"));
+
+    // The program clears the screen during a drag: the drag goes on.
+    s.select(SelectBy::Cell, at(0, 0, false));
+    s.select_to(at(0, 3, true));
+    s.write("\n");
+    wait_until(&s, "a new screen", |s| s.text() == "new");
+    s.select_to(at(0, 2, true));
+    assert!(s.selected_text().is_some_and(|t| t.ends_with("new")));
 }
