@@ -737,3 +737,33 @@ fn lists_and_switches_branches() {
     sh(&dir, &["checkout", "-q", "--detach"]);
     assert_eq!(r.branches().unwrap().current, None);
 }
+
+#[test]
+fn fetch_moves_only_the_remote_branches() {
+    let (_t, repo) = temp_repo();
+    let info = repo.fetch_info().unwrap();
+    assert!(!info.has_remotes && info.last.is_none());
+
+    let (_o, origin) = temp_repo();
+    sh(
+        repo.root(),
+        &["remote", "add", "origin", origin.root().to_str().unwrap()],
+    );
+    let (head, status) = (repo.head_commit().unwrap(), repo.working_changes().unwrap());
+    repo.fetch().unwrap();
+    let info = repo.fetch_info().unwrap();
+    assert!(info.has_remotes && info.last.is_some());
+    let refs = repo.refs().unwrap();
+    let theirs = refs.iter().find(|(r, _)| r.name == "origin/main").unwrap();
+    assert_eq!(theirs.1, origin.head_commit().unwrap());
+    assert_eq!(repo.head_commit().unwrap(), head);
+    assert_eq!(repo.working_changes().unwrap(), status);
+
+    // A failed fetch does not count as one.
+    sh(
+        repo.root(),
+        &["remote", "set-url", "origin", "/nowhere/gone"],
+    );
+    assert!(matches!(repo.fetch(), Err(orch_git::FetchError::Other(_))));
+    assert_eq!(repo.fetch_info().unwrap().last, None);
+}

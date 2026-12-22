@@ -2,6 +2,7 @@
 
 use super::projects::{is_task_branch, switch_error_note};
 use crate::avatars::Avatars;
+use crate::fetch::Fetcher;
 use crate::format::{
     agent_color, initials, lane_color, person_color, person_key, relative_time, selection_bg,
     status_color,
@@ -28,7 +29,7 @@ use gpui_kit::gpui::{
     UniformListScrollHandle, Window, canvas, div, img, point, px, uniform_list,
 };
 use orch_core::model::{ProjectId, TaskId};
-use orch_git::{FileChange, GraphCommit, RefKind, RefLabel, Repo, SwitchTo};
+use orch_git::{FetchInfo, FileChange, GraphCommit, RefKind, RefLabel, Repo, SwitchTo};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
@@ -142,6 +143,7 @@ pub struct HistoryPanel {
     /// Layout of `with_wip(commits, !wip.is_empty())`.
     rows: Vec<Row>,
     fingerprint: Option<u64>,
+    fetch: FetchInfo,
     generation: u64,
     _load: Option<Task<()>>,
     /// In the center tabs. A Graph docked at a side is not "what the middle shows", so it
@@ -192,6 +194,7 @@ impl HistoryPanel {
         self.wip.clear();
         self.rows.clear();
         self.fingerprint = None;
+        self.fetch = FetchInfo::default();
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.reload(cx);
         cx.notify();
@@ -200,6 +203,8 @@ impl HistoryPanel {
     pub fn new(project: ProjectId, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = AppModel::global(cx);
         cx.observe(&Avatars::global(cx), |_, _, cx| cx.notify())
+            .detach();
+        cx.observe(&Fetcher::global(cx), |_, _, cx| cx.notify())
             .detach();
         cx.subscribe(&model, |this, _, ev: &ModelEvent, cx| match ev {
             ModelEvent::SelectionChanged => {
@@ -232,6 +237,7 @@ impl HistoryPanel {
             wip: Vec::new(),
             rows: Vec::new(),
             fingerprint: None,
+            fetch: FetchInfo::default(),
             generation: 0,
             _load: None,
             _poll: poll,
@@ -255,7 +261,8 @@ impl HistoryPanel {
                     let repo = Repo::open(&root).map_err(|e| e.to_string())?;
                     let commits = repo.graph_log(MAX_COMMITS).map_err(|e| e.to_string())?;
                     let wip = repo.working_changes().map_err(|e| e.to_string())?;
-                    Ok::<_, String>((commits, wip))
+                    let fetch = repo.fetch_info().map_err(|e| e.to_string())?;
+                    Ok::<_, String>((commits, wip, fetch))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -264,7 +271,8 @@ impl HistoryPanel {
                 }
                 match res {
                     Err(e) => this.load = Load::Error(e),
-                    Ok((commits, wip)) => {
+                    Ok((commits, wip, fetch)) => {
+                        this.fetch = fetch;
                         let fp = fingerprint(&commits, &wip);
                         if this.fingerprint != Some(fp) || !matches!(this.load, Load::Ready) {
                             let list = with_wip(&commits, !wip.is_empty());
@@ -616,6 +624,7 @@ impl Render for HistoryPanel {
             Load::Ready if self.rows.is_empty() => Some(("No commits yet", theme.muted_foreground)),
             Load::Ready => None,
         };
+        let root = root.children(crate::fetch::bar(self.project, &self.fetch, cx));
         if let Some((text, color)) = status {
             return root.child(div().p_4().text_sm().text_color(color).child(text));
         }

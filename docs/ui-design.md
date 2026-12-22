@@ -98,6 +98,8 @@ The graph itself has only dots in the color of their branch line: smaller ones f
 
 Double-click a branch label, or right-click a row with branches ("Check out develop"), to check a branch out; both use the same switch as the sidebar's branch menu (`AppModel::switch_branch`). Not offered: the current branch, task branches, and a remote branch that has a local one. A refused switch says why above the table, too.
 
+**Fetching** (`fetch.rs`, `orch_git::Repo::fetch`): a repository with remotes has a bar above the table with "Fetch" and when the last fetch was, by any program (git's `FETCH_HEAD`). The selected project is also fetched by itself when nobody did for 5 minutes; the settings' Git page changes that to 1, 10 or off (`git.fetch_minutes`). A fetch moves only remote branches (and adds their tags) and never asks for a login. The bar says why one failed; after a refused login there is no automatic try until a fetch works again, so that no account gets locked.
+
 ## Commit details (Inspector)
 
 Clicking a commit (or WIP) in the Graph, or moving to it with the arrow keys, shows it in the Inspector and brings the Inspector's tab to the front if a thread opened next to it covers it (`panels/commit_details.rs`, list logic in `panels/file_list.rs`), modeled on GitKraken:

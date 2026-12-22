@@ -2,7 +2,7 @@
 //! project. Opening it again only switches the page of the open one. Project settings live with the project (see `panels/project_settings.rs`), not here.
 
 use crate::format::selection_bg;
-use crate::panels::{AboutPanel, AppearancePanel, SettingsPanel, ToolsPanel};
+use crate::panels::{AboutPanel, AppearancePanel, GitPanel, SettingsPanel, ToolsPanel};
 use crate::zoom::zpx;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::WindowExt as _;
@@ -19,14 +19,16 @@ use gpui_kit::gpui::{
 pub enum Section {
     Appearance,
     Agents,
+    Git,
     Tools,
     About,
 }
 
 impl Section {
-    const ALL: [Section; 4] = [
+    const ALL: [Section; 5] = [
         Section::Appearance,
         Section::Agents,
+        Section::Git,
         Section::Tools,
         Section::About,
     ];
@@ -35,6 +37,7 @@ impl Section {
         match self {
             Section::Appearance => "Appearance",
             Section::Agents => "AIs",
+            Section::Git => "Git",
             Section::Tools => "Tools",
             Section::About => "About",
         }
@@ -102,6 +105,7 @@ pub struct SettingsView {
     section: Section,
     appearance: Entity<AppearancePanel>,
     agents: Entity<SettingsPanel>,
+    git: Entity<GitPanel>,
     tools: Entity<ToolsPanel>,
     about: Entity<AboutPanel>,
 }
@@ -112,6 +116,7 @@ impl SettingsView {
             section,
             appearance: cx.new(|_| AppearancePanel::default()),
             agents: cx.new(|cx| SettingsPanel::new(window, cx)),
+            git: cx.new(|_| GitPanel::default()),
             tools: cx.new(|_| ToolsPanel::new()),
             about: cx.new(AboutPanel::new),
         }
@@ -176,6 +181,7 @@ impl Render for SettingsView {
         let content = match self.section {
             Section::Appearance => self.appearance.clone().into_any_element(),
             Section::Agents => self.agents.clone().into_any_element(),
+            Section::Git => self.git.clone().into_any_element(),
             Section::Tools => self.tools.clone().into_any_element(),
             Section::About => self.about.clone().into_any_element(),
         };
