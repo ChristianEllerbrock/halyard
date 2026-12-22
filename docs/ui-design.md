@@ -121,6 +121,7 @@ Clicking a commit (or WIP) in the Graph, or moving to it with the arrow keys, sh
 **File lists** (commits and uncommitted changes):
 
 - Rows read "folder/**name**" behind the status icon, without line counts; only the list scrolls.
+- A click on a file shows it in the middle; a click on the file shown there closes its tab and goes back to the Graph (`CommitDetailsView::toggle_file`). A double click counts as one.
 - **Filter files** narrows by path (any case) while its field is open; in the tree every folder opens while filtering.
 - Tree: folders first, each with its change counts (✎ 9 + 1); click a folder to fold it. Lists stop at 2000 rows.
 

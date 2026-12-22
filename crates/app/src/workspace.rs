@@ -231,6 +231,7 @@ impl Workspace {
                 ModelEvent::OpenThreads { tasks, split } => {
                     this.open_threads(tasks, *split, window, cx)
                 }
+                ModelEvent::CloseTarget(target) => this.close_target(target, window, cx),
                 ModelEvent::Preview(target) => this.preview(target.clone(), window, cx),
                 // The displayed tab changed (the dock does not always report that).
                 ModelEvent::CenterViewChanged | ModelEvent::TabStateChanged => {
@@ -535,6 +536,25 @@ impl Workspace {
         let id = self.add_center(panel.clone(), project, window, cx);
         if let Some(p) = project {
             self.preview.insert(p, (id, panel));
+        }
+    }
+
+    /// Close the tab with `target`. The Graph it was opened from comes back, not whichever tab
+    /// is next to it.
+    fn close_target(&mut self, target: &OpenTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self.target_project(target, cx);
+        let preview = project
+            .and_then(|p| self.preview.get(&p))
+            .filter(|(_, panel)| panel.read(cx).target() == target)
+            .map(|(id, _)| *id);
+        let Some(id) = self.tabs.get(target).copied().or(preview) else {
+            return;
+        };
+        self.close_tabs(id, CloseTabs::This, window, cx);
+        if let Some(project) = project
+            && let Some(graph) = self.tabs.get(&OpenTarget::History { project }).copied()
+        {
+            self.select_tab(graph, window, cx);
         }
     }
 

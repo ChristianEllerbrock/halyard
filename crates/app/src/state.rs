@@ -63,6 +63,8 @@ pub enum ModelEvent {
     /// Show a diff in the single preview tab, replacing what it showed (like Zed's preview
     /// tabs). A target already open in its own tab is selected instead.
     Preview(OpenTarget),
+    /// Close the center tab with this, and go back to the Graph.
+    CloseTarget(OpenTarget),
     /// The project's working tree, index or commits changed through Halyard; git views
     /// reload now instead of at their next poll.
     RepoChanged(ProjectId),
@@ -923,6 +925,11 @@ impl AppModel {
     /// Show `target` in the preview tab (see [`ModelEvent::Preview`]).
     pub fn preview(&mut self, target: OpenTarget, cx: &mut Context<Self>) {
         cx.emit(ModelEvent::Preview(target));
+    }
+
+    /// Ask the workspace to close the tab with `target`.
+    pub fn close_target(&mut self, target: OpenTarget, cx: &mut Context<Self>) {
+        cx.emit(ModelEvent::CloseTarget(target));
     }
 
     /// Ask the workspace to close tabs around `panel` (from a tab's right-click menu).

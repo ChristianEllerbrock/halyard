@@ -628,9 +628,9 @@ impl CommitDetailsView {
             .cursor_pointer()
             .when(selected, |d| d.bg(selection_bg(&theme)))
             .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 if let Some(t) = target.clone() {
-                    this.model.update(cx, |m, cx| m.open(t, cx));
+                    this.toggle_file(t, ev, cx);
                 }
             }))
             // As wide as the status icon of the others.
@@ -740,12 +740,29 @@ impl CommitDetailsView {
                     .group_hover(row_group.clone(), |s| s.visible())
                     .child(b)
             }))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 if let Some(t) = target.clone() {
-                    this.model.update(cx, |m, cx| m.preview(t, cx));
+                    this.toggle_file(t, ev, cx);
                 }
                 cx.notify();
             }))
+    }
+
+    /// A click on a file shows it in the middle; a click on the one shown there closes it.
+    fn toggle_file(&mut self, target: OpenTarget, ev: &ClickEvent, cx: &mut Context<Self>) {
+        // The second click of a double click must not take back what the first one did.
+        if ev.click_count() > 1 {
+            return;
+        }
+        self.model.update(cx, |m, cx| {
+            if m.shows(&target) {
+                m.close_target(target, cx);
+            } else if matches!(target, OpenTarget::File { .. }) {
+                m.open(target, cx);
+            } else {
+                m.preview(target, cx);
+            }
+        });
     }
 
     /// Run a git operation on the background executor, then reload and tell other git views.
