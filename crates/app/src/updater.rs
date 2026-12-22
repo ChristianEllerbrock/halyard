@@ -320,7 +320,7 @@ pub fn button(cx: &App) -> Option<AnyElement> {
 }
 
 /// The main window's footer: on the left the summary of the tasks, on the right the running
-/// build (a click shows what is new), and next to it the update button with what went wrong.
+/// build (a click shows what is new), and next to it the zoom and the update button with what went wrong.
 pub fn footer(tasks: Option<String>, cx: &App) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let button = button(cx);
@@ -351,6 +351,7 @@ pub fn footer(tasks: Option<String>, cx: &App) -> impl IntoElement + use<> {
         .child(div().flex_1())
         .children(error.map(|e| div().min_w_0().truncate().text_color(theme.danger).child(e)))
         .children(button.map(|b| div().flex_none().child(b)))
+        .child(div().flex_none().child(crate::zoom::button()))
         .child(
             Button::new("build")
                 .ghost()

@@ -4,8 +4,11 @@
 //! are kept as they are at 100 %.
 
 use crate::state::AppModel;
-use gpui_kit::component::Theme;
-use gpui_kit::gpui::{App, Global, Pixels, px};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::{Sizable as _, Theme};
+use gpui_kit::gpui::{Anchor, App, Global, IntoElement, Pixels, PromptLevel, px};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// What the settings offer, in percent.
@@ -76,6 +79,37 @@ pub fn set(percent: u32, cx: &mut App) -> anyhow::Result<()> {
         cx,
     );
     Ok(())
+}
+
+/// The footer's button: shows the zoom, and a menu above it changes it.
+pub fn button() -> impl IntoElement {
+    Button::new("zoom")
+        .ghost()
+        .xsmall()
+        .icon(IconName::ZoomIn)
+        .label(format!("{}%", percent()))
+        .tooltip("Zoom")
+        .dropdown_menu_with_anchor(Anchor::BottomRight, |menu, _, _| {
+            LEVELS.iter().fold(menu, |menu, &level| {
+                menu.item(
+                    PopupMenuItem::new(format!("{level}%"))
+                        .checked(level == percent())
+                        .on_click(move |_, window, cx| {
+                            if let Err(e) = set(level, cx) {
+                                let why = format!("{e:#}");
+                                let title = "The zoom was not changed";
+                                drop(window.prompt(
+                                    PromptLevel::Warning,
+                                    title,
+                                    Some(&why),
+                                    &["OK"],
+                                    cx,
+                                ));
+                            }
+                        }),
+                )
+            })
+        })
 }
 
 fn apply(zoom: Zoom, cx: &mut App) {

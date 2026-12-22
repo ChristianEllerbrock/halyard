@@ -145,7 +145,8 @@ gpui_kit::assets::icon_assets!(
         Undo2,
         ChartColumn,
         Wrench,
-        X
+        X,
+        ZoomIn
     ]
 );
 
