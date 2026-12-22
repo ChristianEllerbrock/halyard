@@ -97,7 +97,7 @@ const PERSON_HUES: [f32; 12] = [
     0., 22., 45., 75., 130., 170., 195., 215., 245., 275., 300., 332.,
 ];
 
-/// The color of a person's circle in the Graph: the same in every repository.
+/// The color of a person's initials in the Graph: the same in every repository.
 pub fn person_color(key: &str, theme: &Theme) -> Hsla {
     let ix = person_index(key);
     let hue = PERSON_HUES[ix % 12] / 360.;

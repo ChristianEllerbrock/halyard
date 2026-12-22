@@ -722,21 +722,21 @@ impl Render for HistoryPanel {
                                 .rounded_full()
                                 .bg(color)
                         } else {
-                            // The circle tells who, the lines tell the branch.
+                            // The ring has the branch's color, like the lines; what is inside tells who.
                             let (author, email) = commit
                                 .as_ref()
                                 .map_or(("", ""), |c| (c.author.as_str(), c.email.as_str()));
                             let person = person_key(author, email);
-                            let (text, fill, fg, ring) = match &task_commit {
+                            let (text, fill, fg) = match &task_commit {
                                 Some(agent) => {
-                                    let color = agent_color(agent, &theme);
                                     let letter: String = initials(agent).chars().take(1).collect();
-                                    (letter, color, theme.background, color)
+                                    (letter, agent_color(agent, &theme), theme.background)
                                 }
-                                None => {
-                                    let color = person_color(&person, &theme);
-                                    (initials(author), theme.background, color, color)
-                                }
+                                None => (
+                                    initials(author),
+                                    theme.background,
+                                    person_color(&person, &theme),
+                                ),
                             };
                             let picture = (pictures && task_commit.is_none())
                                 .then(|| Avatars::global(cx).update(cx, |a, cx| a.get(&person, cx)))
@@ -748,7 +748,7 @@ impl Render for HistoryPanel {
                                 .size(px(20.))
                                 .rounded_full()
                                 .border_2()
-                                .border_color(ring)
+                                .border_color(color)
                                 .bg(fill)
                                 .flex()
                                 .items_center()
