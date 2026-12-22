@@ -1461,6 +1461,22 @@ impl AppModel {
         Ok(())
     }
 
+    /// The project's "Fast-forward when possible" setting.
+    pub fn fast_forward(&self, project: ProjectId) -> bool {
+        self.rt.fast_forward(project)
+    }
+
+    pub fn set_fast_forward(
+        &mut self,
+        project: ProjectId,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.rt.set_fast_forward(project, on)?;
+        cx.notify();
+        Ok(())
+    }
+
     /// Answer a pending merge request from the orchestrator.
     pub fn answer_merge(&mut self, id: TaskId, approve: bool, cx: &mut Context<Self>) {
         if let Some(reply) = self.pending_merges.remove(&id) {

@@ -149,6 +149,7 @@ mod tests {
             cost_usd: cost,
             tokens,
             merged_commit: None,
+            merged_from: None,
             base: None,
             model: model.map(Into::into),
             created_at: now,

@@ -107,7 +107,7 @@ fn worktree_lifecycle_commit_diff_merge() {
     assert_eq!(stat.len(), 2);
     assert_eq!((stat[0].added, stat[0].removed), (Some(1), Some(0)));
 
-    match repo.merge("halyard/t1", "merge t1").unwrap() {
+    match repo.merge("halyard/t1", "merge t1", false).unwrap() {
         MergeOutcome::Merged { commit } => assert_eq!(commit, repo.head_commit().unwrap()),
         other => panic!("{other:?}"),
     }
@@ -116,7 +116,7 @@ fn worktree_lifecycle_commit_diff_merge() {
         "one\ntwo\n"
     );
     assert_eq!(
-        repo.merge("halyard/t1", "again").unwrap(),
+        repo.merge("halyard/t1", "again", false).unwrap(),
         MergeOutcome::UpToDate
     );
 
@@ -124,6 +124,50 @@ fn worktree_lifecycle_commit_diff_merge() {
     assert!(!wt.exists());
     assert_eq!(repo.list_worktrees().unwrap().len(), 1);
     repo.delete_branch("halyard/t1", false).unwrap();
+}
+
+#[test]
+fn merge_fast_forwards_only_when_asked_and_possible() {
+    let (_t, repo) = temp_repo();
+    // The user's own git configuration must not decide.
+    sh(repo.root(), &["config", "merge.ff", "only"]);
+    let parents = || {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo.root())
+            .args(["log", "-1", "--format=%P"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .count()
+    };
+    let branch = |name: &str| {
+        let wt = repo.root().join(".halyard/worktrees").join(name);
+        repo.create_worktree(name, &wt, "main").unwrap();
+        fs::write(wt.join(name), "x\n").unwrap();
+        repo.commit_all(&wt, name).unwrap().unwrap()
+    };
+
+    let tip = branch("one");
+    let diverged = branch("two");
+    assert_eq!(
+        repo.merge("one", "m", true).unwrap(),
+        MergeOutcome::Merged {
+            commit: tip.clone()
+        }
+    );
+    assert_eq!(repo.head_commit().unwrap(), tip);
+
+    // main moved on since "two" started: a merge commit is needed.
+    let out = repo.merge("two", "m", true).unwrap();
+    assert!(matches!(out, MergeOutcome::Merged { commit } if commit != diverged));
+    assert_eq!(parents(), 2);
+
+    let tip = branch("three");
+    let out = repo.merge("three", "m", false).unwrap();
+    assert!(matches!(out, MergeOutcome::Merged { commit } if commit != tip));
+    assert_eq!(parents(), 2);
 }
 
 #[test]
@@ -138,7 +182,7 @@ fn merge_conflict_is_reported_and_aborted() {
     fs::write(repo.root().join(".gitignore"), ".halyard/\n").unwrap();
     repo.commit_all(repo.root(), "main change").unwrap();
 
-    let out = repo.merge("halyard/c", "m").unwrap();
+    let out = repo.merge("halyard/c", "m", true).unwrap();
     assert_eq!(
         out,
         MergeOutcome::Conflict {

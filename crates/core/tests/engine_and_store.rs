@@ -39,6 +39,7 @@ fn task(p: &Project) -> Task {
         cost_usd: None,
         tokens: None,
         merged_commit: None,
+        merged_from: None,
         base: None,
         model: Some("opus".into()),
         created_at: now,
