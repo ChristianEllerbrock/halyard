@@ -227,7 +227,7 @@ impl Render for StatsPanel {
             );
         };
         let name = p.name.clone();
-        let s = stats::compute(m.tasks_of(self.project));
+        let s = stats::compute(m.tasks_of(self.project), |t| m.task_model(t));
 
         let mut body = div()
             .max_w(zpx(820.))

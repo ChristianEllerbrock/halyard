@@ -149,7 +149,10 @@ impl Render for ExplainView {
         let status = match &self.state {
             State::Running(_) => format!("{} is looking at the commit\u{2026}", self.agent),
             State::Done(by, _) => match &by.model {
-                Some(model) => format!("Explained by {} \u{b7} {model}", by.agent),
+                Some(model) => {
+                    let model = AppModel::global(cx).read(cx).model_label(&by.agent, model);
+                    format!("Explained by {} \u{b7} {model}", by.agent)
+                }
                 None => format!("Explained by {} \u{b7} its default model", by.agent),
             },
             State::Failed(_) => "No explanation".to_string(),

@@ -224,7 +224,10 @@ impl SettingsPanel {
             Some(Difficulty::Hard) => 1,
             Some(Difficulty::Easy) => 2,
         };
-        let label = current.clone().unwrap_or_else(|| unset.into());
+        let label = match &current {
+            Some(name) => m.model_label(&agent.name, name),
+            None => unset.into(),
+        };
         let mut row = div()
             .flex()
             .flex_row()
@@ -249,7 +252,11 @@ impl SettingsPanel {
                 );
             }
             Some(Ok(models)) => {
-                let names = models.names.clone();
+                let names: Vec<(String, String)> = models
+                    .names
+                    .iter()
+                    .map(|n| (n.clone(), models.label(n)))
+                    .collect();
                 let this = cx.entity().downgrade();
                 let name = agent.name.clone();
                 row = row.child(
@@ -260,11 +267,11 @@ impl SettingsPanel {
                         .dropdown_caret(true)
                         .tooltip(tip)
                         .dropdown_menu(move |mut menu, _, _| {
-                            let options =
-                                std::iter::once(None).chain(names.iter().cloned().map(Some));
-                            for option in options {
+                            let named = names.iter().cloned();
+                            let options = std::iter::once((None, unset.to_string()))
+                                .chain(named.map(|(name, text)| (Some(name), text)));
+                            for (option, text) in options {
                                 let (this, name) = (this.clone(), name.clone());
-                                let text = option.clone().unwrap_or_else(|| unset.into());
                                 menu = menu.item(
                                     PopupMenuItem::new(text)
                                         .checked(option == current)

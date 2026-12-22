@@ -9,7 +9,7 @@ pub use explain::Explanation;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Local, Utc};
-use orch_agents::models::{Models, list_models};
+use orch_agents::models::{Models, claude_name, list_models};
 use orch_agents::{AgentAdapter, RunRequest, adapter_for};
 use orch_core::bus::{BusEvent, EventBus};
 use orch_core::model::{
@@ -649,6 +649,15 @@ impl Runtime {
                 .insert(agent.to_string(), models.clone());
         }
         Ok(models)
+    }
+
+    /// What people call `model` of `agent`: "Opus 5.6" for claude's "opus". Never runs the CLI:
+    /// before its models were read (see [`Runtime::models`]) an alias stays as it is.
+    pub fn model_label(&self, agent: &str, model: &str) -> String {
+        match self.models.lock().expect("models lock").get(agent) {
+            Some(m) => m.label(model),
+            None => claude_name(model).unwrap_or_else(|| model.to_string()),
+        }
     }
 
     fn agent(&self, name: &str) -> Result<AgentSpec> {

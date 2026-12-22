@@ -103,7 +103,6 @@ pub struct ThreadPanel {
     /// Groups of reads/searches the user opened, by their first item.
     open_groups: HashSet<usize>,
     /// The model the CLI reported for the latest run.
-    run_model: Option<String>,
     scroll: ScrollHandle,
     input: Entity<InputState>,
     send_error: Option<String>,
@@ -152,7 +151,6 @@ impl ThreadPanel {
             items: Vec::new(),
             seen: Default::default(),
             open_groups: Default::default(),
-            run_model: None,
             scroll: ScrollHandle::new(),
             input: input.clone(),
             send_error: None,
@@ -260,11 +258,7 @@ impl ThreadPanel {
             return false;
         }
         match e.kind {
-            AgentEventKind::SessionStarted { model, .. } => {
-                if model.is_some() {
-                    self.run_model = model;
-                }
-            }
+            AgentEventKind::SessionStarted { .. } => {}
             AgentEventKind::UserMessage { text } => {
                 self.items.push(Item::User { text, open: false })
             }
@@ -1099,7 +1093,7 @@ impl ThreadPanel {
 
     fn header(&self, t: &Task, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let mut meta = vec![t.agent.clone()];
-        if let Some(m) = t.model.clone().or_else(|| self.run_model.clone()) {
+        if let Some(m) = AppModel::global(cx).read(cx).task_model(t) {
             meta.push(m);
         }
         meta.push(t.branch.clone().unwrap_or_else(|| "no branch".into()));

@@ -55,7 +55,11 @@ pub struct Stats {
 
 pub const TOP: usize = 10;
 
-pub fn compute<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> Stats {
+/// `model_of` names the model of a task that was given one.
+pub fn compute<'a>(
+    tasks: impl IntoIterator<Item = &'a Task>,
+    model_of: impl Fn(&Task) -> Option<String>,
+) -> Stats {
     let mut s = Stats {
         total: Row {
             label: "All agents".into(),
@@ -68,10 +72,11 @@ pub fn compute<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> Stats {
     for t in tasks.into_iter().filter(|t| t.state != TaskState::Note) {
         s.total.add(t);
         group(&mut s.by_agent, &t.agent).add(t);
+        let model = t.model.as_ref().and_then(|_| model_of(t));
         let model = format!(
             "{} \u{b7} {}",
             t.agent,
-            t.model.as_deref().unwrap_or("default")
+            model.as_deref().unwrap_or("default")
         );
         group(&mut s.by_model, &model).add(t);
         if t.tokens.is_some() || t.cost_usd.is_some() {
@@ -179,7 +184,7 @@ mod tests {
             task("c", "grok", None, TaskState::Review, Some(1000), None),
             task("d", "grok", None, TaskState::Running, None, None),
         ];
-        let s = compute(&tasks);
+        let s = compute(&tasks, |t| t.model.clone());
         assert_eq!(s.total.tasks, 4);
         assert_eq!(s.total.finished, 2);
         assert_eq!(s.total.failed, 1);
@@ -210,16 +215,22 @@ mod tests {
 
     #[test]
     fn cost_is_a_dash_when_nothing_reported_one() {
-        let s = compute(&[task("c", "grok", None, TaskState::Done, Some(10), None)]);
+        let s = compute(
+            &[task("c", "grok", None, TaskState::Done, Some(10), None)],
+            |t| t.model.clone(),
+        );
         assert_eq!(cost_text(&s.by_agent[0]), "\u{2014}");
-        let s = compute(&[task(
-            "a",
-            "claude",
-            None,
-            TaskState::Done,
-            None,
-            Some(1.234),
-        )]);
+        let s = compute(
+            &[task(
+                "a",
+                "claude",
+                None,
+                TaskState::Done,
+                None,
+                Some(1.234),
+            )],
+            |t| t.model.clone(),
+        );
         assert_eq!(cost_text(&s.total), "$1.23");
     }
 
@@ -237,7 +248,7 @@ mod tests {
                 )
             })
             .collect();
-        let s = compute(&tasks);
+        let s = compute(&tasks, |t| t.model.clone());
         assert_eq!(s.top.len(), TOP);
         assert_eq!(s.top[0].tokens, 14);
     }

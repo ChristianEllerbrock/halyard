@@ -9,6 +9,7 @@ use crate::panels::{
     ProjectsPanel, RebasePanel, StatsPanel, TerminalPanel, ThreadPanel, WorkspaceSettingsPanel,
 };
 use crate::state::{AppModel, CenterView, Lane, ModelEvent, OpenTarget};
+use crate::tab_history::{Group, TabHistory};
 use crate::tab_menu::CloseTabs;
 use crate::updater::Updater;
 use crate::zoom::zpx;
@@ -61,6 +62,8 @@ pub struct Workspace {
     /// Center tabs by what they show; a closed tab is noticed and opened anew.
     threads: HashMap<TaskId, PanelId>,
     tabs: HashMap<OpenTarget, PanelId>,
+    /// Which center tabs were displayed last: closing one goes back to the one before.
+    history: TabHistory,
     /// Per project, the tab that file clicks in the History details reuse.
     preview: HashMap<ProjectId, (PanelId, Entity<DiffPanel>)>,
     /// Center and bottom tabs that belong to a project or workspace. Only the tabs of the
@@ -133,6 +136,7 @@ impl Workspace {
             dock: dock.clone(),
             threads: HashMap::new(),
             tabs: HashMap::new(),
+            history: TabHistory::default(),
             preview: HashMap::new(),
             owned: HashMap::new(),
             stashed: HashMap::new(),
@@ -184,6 +188,7 @@ impl Workspace {
 
         cx.subscribe_in(&dock, window, |this, _, ev: &DockEvent, window, cx| {
             if matches!(ev, DockEvent::LayoutChanged) {
+                this.sync_history(window, cx);
                 if this.sync_placement(cx) {
                     this.report_center(window, cx);
                 }
@@ -547,8 +552,8 @@ impl Workspace {
         }
     }
 
-    /// Close the tab with `target`. The Graph it was opened from comes back, not whichever tab
-    /// is next to it.
+    /// Close the tab with `target`. The tab displayed before it comes back (`TabHistory`);
+    /// after a rebase it is the Graph, which shows the result.
     fn close_target(&mut self, target: &OpenTarget, window: &mut Window, cx: &mut Context<Self>) {
         let project = self.target_project(target, cx);
         let preview = project
@@ -559,22 +564,49 @@ impl Workspace {
             return;
         };
         self.close_tabs(id, CloseTabs::This, window, cx);
-        if let Some(project) = project
+        if matches!(target, OpenTarget::Rebase { .. })
+            && let Some(project) = project
             && let Some(graph) = self.tabs.get(&OpenTarget::History { project }).copied()
         {
             self.select_tab(graph, window, cx);
         }
     }
 
+    /// Keep track of the displayed center tabs. Where one was closed, go back to the tab
+    /// displayed before it; the dock chose the one next to it.
+    fn sync_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut groups = Vec::new();
+        if let Some(tree) = self.dock.read(cx).layout(DockPlacement::Center) {
+            tree.root().walk(&mut |node| {
+                if let PaneRef::Tabs { panels, active_ix } = node.kind()
+                    && let Some(active) = panels.get(active_ix)
+                {
+                    groups.push(Group {
+                        tabs: panels.to_vec(),
+                        active: *active,
+                    });
+                }
+            });
+        }
+        let hidden: Vec<PanelId> = self.stashed.values().flat_map(|s| s.tabs.clone()).collect();
+        for tab in self.history.update(&groups, &hidden) {
+            self.select_tab(tab, window, cx);
+        }
+    }
+
     /// Select a tab if the dock still holds it (the user may have closed it).
     fn select_tab(&mut self, id: PanelId, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.dock.update(cx, |area, cx| {
+        let selected = self.dock.update(cx, |area, cx| {
             if area.panel(id).is_none() {
                 return false;
             }
             area.select_panel(id, window, cx);
             true
-        })
+        });
+        if selected {
+            self.history.note(id);
+        }
+        selected
     }
 
     /// Add a center tab; one with a project is hidden while another project is shown.
@@ -611,6 +643,7 @@ impl Workspace {
         self.dock.update(cx, |area, cx| {
             area.add_panel_view(view, placement, None, window, cx);
         });
+        self.history.note(id);
         id
     }
 
