@@ -110,17 +110,25 @@ Double-click a branch label, or right-click a row with branches ("Check out deve
 
 Clicking a commit (or WIP) in the Graph, or moving to it with the arrow keys, shows it in the Inspector and brings the Inspector's tab to the front if a thread opened next to it covers it (`panels/commit_details.rs`, list logic in `panels/file_list.rs`), modeled on GitKraken:
 
-- Message, author, parent links, the Halyard task that made it.
-- Change summary with icons: ✎ N modified, + N added, − N deleted, → N renamed; the line totals; a button that opens all changes in one diff.
-- Toolbar: sort A→Z / Z→A, **Tree** toggle (folders instead of paths), **View all files** (commits only: every file of the commit, unchanged ones muted; folders start folded). The three options are kept across restarts. Clicking an unchanged file opens it as it was in that commit (tab "name @ c73e6ec", read-only); its header's "Open current version" opens the file on disk.
-- **Filter files** narrows by path (any case); in the tree every folder opens while filtering.
-- Tree: folders first, each with its change counts (✎ 9 + 1); click a folder to fold it; Expand all / Collapse all. Lists stop at 2000 rows.
+**A commit** (`panels/commit_details/commit.rs`), from top to bottom:
+
+- "commit: 26dec7a" and a button that opens all changes in one diff.
+- The message in a frame that scrolls; dragging its lower edge resizes it (`inspector.message_height`).
+- The author with the picture from the Graph, the time, links to the parents, and the Halyard task that made it.
+- Change summary with icons: ✎ N modified, + N added, − N deleted, → N renamed; the line totals; a magnifier that shows the filter (and in the tree one that opens or closes all folders).
+- Sort A→Z / Z→A, **Path | Tree**, **View all files** (every file of the commit, unchanged ones muted; folders start folded). The three options are kept across restarts. Clicking an unchanged file opens it as it was in that commit (tab "name @ c73e6ec", read-only); its header's "Open current version" opens the file on disk.
+
+**File lists** (commits and uncommitted changes):
+
+- Rows read "folder/**name**" behind the status icon, without line counts; only the list scrolls.
+- **Filter files** narrows by path (any case) while its field is open; in the tree every folder opens while filtering.
+- Tree: folders first, each with its change counts (✎ 9 + 1); click a folder to fold it. Lists stop at 2000 rows.
 
 **Uncommitted changes** (WIP; `panels/commit_details/wip.rs`) fill the whole Inspector, laid out as in GitKraken:
 
 - Header: a red button that discards all changes (asks first), "2 file changes on `develop`", and all changes in one diff.
 - Sort, **Path | Tree**, and on the right a magnifier that shows the filter (and in the tree one that opens or closes all folders).
-- **Unstaged files** and **Staged files** share the height and scroll on their own; a click on a title folds its list. Rows read "folder/**name**" behind the status icon, without line counts; the button to stage or unstage one appears under the pointer.
+- **Unstaged files** and **Staged files** share the height and scroll on their own; a click on a title folds its list. The button to stage or unstage one appears under the pointer.
 - The commit box; dragging its upper edge resizes it (`inspector.commit_height`). Summary and description share one frame, with the characters left of 72. The button says what is missing ("Stage changes to commit", "Type a message to commit").
 - **Amend previous commit** brings the last message, unless one was typed, and warns when that commit is on a remote. It is refused when another commit came in between.
 - The sparkles icon beside the summary has the AI chosen as orchestrator write summary and description (`Runtime::write_commit_message`): a read-only run like Explain, from what is staged (with amend also the last commit's changes), the last 12 subjects as a model for the style, and what was typed so far as a draft, which the answer replaces. Pressing it again stops the AI. Text typed meanwhile is kept instead of the answer.

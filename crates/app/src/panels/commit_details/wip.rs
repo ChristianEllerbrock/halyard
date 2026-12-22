@@ -27,9 +27,7 @@ pub(super) struct WipOptions {
     /// The folded lists.
     unstaged_folded: bool,
     staged_folded: bool,
-    pub(super) filter_open: bool,
     height: f32,
-    _save: Option<Task<()>>,
 }
 
 impl WipOptions {
@@ -40,9 +38,7 @@ impl WipOptions {
             writing: None,
             unstaged_folded: false,
             staged_folded: false,
-            filter_open: false,
             height: height.unwrap_or(270.),
-            _save: None,
         }
     }
 
@@ -110,18 +106,7 @@ impl CommitDetailsView {
                     let height = f32::from(ev.bounds.bottom() - ev.event.position.y) / zoom;
                     let most = f32::from(ev.bounds.size.height) / zoom - MIN_LISTS;
                     this.wip.height = height.min(most).max(MIN_HEIGHT).round();
-                    let model = this.model.clone();
-                    let height = this.wip.height.to_string();
-                    this.wip._save = Some(cx.spawn(async move |_, cx| {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(500))
-                            .await;
-                        model.update(cx, |m, _| {
-                            if let Err(e) = m.set_setting(HEIGHT_KEY, Some(&height)) {
-                                eprintln!("halyard: could not save {HEIGHT_KEY}: {e:#}");
-                            }
-                        });
-                    }));
+                    this.save_height(HEIGHT_KEY, this.wip.height, cx);
                     cx.notify();
                 }),
             )
@@ -197,68 +182,18 @@ impl CommitDetailsView {
 
     /// Sort, Path or Tree, filter; the filter's field once it is asked for.
     fn wip_tools(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let muted = cx.theme().muted_foreground;
-        let tree = self.mode == ListMode::Tree;
-        let filter_open = self.wip.filter_open;
-        let mode = |id, icon, label, to: ListMode, cx: &mut Context<Self>| {
-            let on = self.mode == to;
-            let b = Button::new(id).small().icon(icon).label(label);
-            let b = if on { b.primary() } else { b.outline() };
-            b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.mode = to;
-                save_flag(this.model.read(cx), TREE_KEY, to == ListMode::Tree);
-                cx.notify();
-            }))
-        };
-        let path = mode("path-mode", IconName::List, "Path", ListMode::Path, cx);
-        let in_tree = mode("tree-mode", IconName::ListTree, "Tree", ListMode::Tree, cx);
-        let all_open = self.open_default && self.toggled.is_empty();
         let row = div()
             .flex()
             .items_center()
             .child(div().flex_1().flex().child(self.sort_button(cx)))
-            .child(div().flex().child(path).child(in_tree))
+            .child(self.mode_switch(cx))
             .child(
                 div()
                     .flex_1()
                     .flex()
                     .justify_end()
-                    .when(tree, |d| {
-                        d.child(
-                            Button::new("expand-all")
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::ChevronsUpDown)
-                                .tooltip(if all_open {
-                                    "Collapse all folders"
-                                } else {
-                                    "Expand all folders"
-                                })
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.open_default = !all_open;
-                                    this.toggled.clear();
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("filter-toggle")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Search)
-                            .tooltip(if filter_open {
-                                "Show all files"
-                            } else {
-                                "Filter files"
-                            })
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.wip.filter_open = !filter_open;
-                                if let Some(f) = this.filter.clone().filter(|_| !filter_open) {
-                                    f.update(cx, |f, cx| f.focus(window, cx));
-                                }
-                                cx.notify();
-                            })),
-                    ),
+                    .children(self.expand_button(cx))
+                    .child(self.filter_button(cx)),
             );
         div()
             .flex_none()
@@ -268,12 +203,7 @@ impl CommitDetailsView {
             .flex_col()
             .gap_2()
             .child(row)
-            .children(self.filter.as_ref().filter(|_| filter_open).map(|f| {
-                Input::new(f)
-                    .small()
-                    .cleanable(true)
-                    .suffix(Icon::new(IconName::Search).xsmall().text_color(muted))
-            }))
+            .children(self.filter_field(cx))
     }
 
     /// "Unstaged files (2)" with its button and its own scrolling list. An open list shares the

@@ -1,7 +1,8 @@
 //! Inspector content for a selected History row: a commit's message, author and changed
 //! files, or the uncommitted changes.
 
-use crate::format::{relative_time, selection_bg, status_color};
+use crate::avatars::Avatars;
+use crate::format::{selection_bg, status_color};
 use crate::panels::file_list::{self, Counts, Entry, Row};
 use crate::state::{AppModel, CommitSelection, HistoryRev, ModelEvent, OpenTarget};
 use crate::zoom::zpx;
@@ -12,19 +13,20 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
+use gpui_kit::component::Theme;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    ClickEvent, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
-    Window, div,
+    ClickEvent, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
 };
 use orch_git::{CommitDetails, FileChange, Repo, WorkingState};
 use std::collections::HashSet;
 use std::time::Duration;
 
+mod commit;
 mod wip;
 
 #[derive(Clone)]
@@ -91,6 +93,8 @@ pub struct CommitDetailsView {
     /// A commit's files for "View all files": (commit id, paths or why not).
     all_files: Option<(String, Result<Vec<String>, String>)>,
     _all_load: Option<Task<()>>,
+    /// The magnifier was pressed: the filter shows and counts.
+    filter_open: bool,
     /// "Filter files" (made at the first render, which has a window).
     filter: Option<Entity<InputState>>,
     /// Tree folders start open (or closed); `toggled` lists those switched from that.
@@ -104,6 +108,9 @@ pub struct CommitDetailsView {
     /// Summary and description to put into the inputs at the next render, which has a window.
     fill_inputs: Option<(String, String)>,
     wip: wip::WipOptions,
+    /// Of the box with a commit's message, at 100 % zoom.
+    message_height: f32,
+    _save: Option<Task<()>>,
     _amend: Option<Task<()>>,
     _op: Option<Task<()>>,
     _load: Option<Task<()>>,
@@ -156,6 +163,10 @@ impl CommitDetailsView {
             )
         };
         let wip = wip::WipOptions::new(model.read(cx));
+        let message_height = commit::saved_height(model.read(cx));
+        // The author's picture may arrive later.
+        cx.observe(&Avatars::global(cx), |_, _, cx| cx.notify())
+            .detach();
         let mut this = Self {
             model,
             shown: None,
@@ -166,6 +177,7 @@ impl CommitDetailsView {
             view_all,
             all_files: None,
             _all_load: None,
+            filter_open: false,
             filter: None,
             // All files start folded; only the changes start open.
             open_default: !view_all,
@@ -176,6 +188,8 @@ impl CommitDetailsView {
             description: None,
             fill_inputs: None,
             wip,
+            message_height,
+            _save: None,
             _amend: None,
             _op: None,
             _load: None,
@@ -258,17 +272,6 @@ impl CommitDetailsView {
         });
     }
 
-    fn files_section(
-        &mut self,
-        files: &[FileChange],
-        commit: &CommitDetails,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::gpui::Div {
-        let header = self.files_header(files, commit, cx);
-        let list = self.file_list(files, Some(commit), RowKind::Plain, cx);
-        div().flex().flex_col().gap_2().child(header).child(list)
-    }
-
     /// Start reading every file of `commit` for "View all files" (once per commit).
     fn ensure_all_files(&mut self, commit: &str, cx: &mut Context<Self>) {
         if !self.view_all || self.all_files.as_ref().is_some_and(|(c, _)| c == commit) {
@@ -304,8 +307,7 @@ impl CommitDetailsView {
 
     /// The filter's text, lowercased by the list.
     fn filter_text(&self, cx: &gpui_kit::gpui::App) -> String {
-        let wip = self.shown.as_ref().map(|s| &s.rev) == Some(&HistoryRev::Wip);
-        if wip && !self.wip.filter_open {
+        if !self.filter_open {
             return String::new();
         }
         self.filter
@@ -337,162 +339,86 @@ impl CommitDetailsView {
             }))
     }
 
-    /// GitKraken-style header: "✎ 2 modified + 1 added", then sort, Tree and "View all files",
-    /// then the filter.
-    fn files_header(
-        &mut self,
-        files: &[FileChange],
-        commit: &CommitDetails,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::gpui::Div {
-        let theme = cx.theme().clone();
-        let muted = theme.muted_foreground;
-        let (_, added, removed) = totals(files);
-        let counts = Counts::of(files);
-        let project = self.shown.as_ref().map(|s| s.project);
-        let all_changes = OpenTarget::CommitDiff {
-            project: project.unwrap_or_default(),
-            commit: commit.id.clone(),
-            title: format!("{} {}", commit.short, commit.subject),
-            path: None,
-            old_path: None,
+    /// Path | Tree.
+    fn mode_switch(&self, cx: &mut Context<Self>) -> gpui_kit::gpui::Div {
+        let mode = |id, icon, label, to: ListMode, cx: &mut Context<Self>| {
+            let on = self.mode == to;
+            let b = Button::new(id).small().icon(icon).label(label);
+            let b = if on { b.primary() } else { b.outline() };
+            b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.mode = to;
+                save_flag(this.model.read(cx), TREE_KEY, to == ListMode::Tree);
+                cx.notify();
+            }))
         };
+        let path = mode("path-mode", IconName::List, "Path", ListMode::Path, cx);
+        let tree = mode("tree-mode", IconName::ListTree, "Tree", ListMode::Tree, cx);
+        div().flex().child(path).child(tree)
+    }
 
-        let mut summary = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap_x_3()
-            .text_sm();
-        for (n, icon, status, label) in [
-            (counts.modified, IconName::Pencil, 'M', "modified"),
-            (counts.added, IconName::Plus, 'A', "added"),
-            (counts.deleted, IconName::Minus, 'D', "deleted"),
-            (counts.renamed, IconName::ArrowRight, 'R', "renamed"),
-        ] {
-            if n > 0 {
-                summary = summary.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            Icon::new(icon)
-                                .xsmall()
-                                .text_color(status_color(status, &theme)),
-                        )
-                        .child(format!("{n} {label}")),
-                );
-            }
-        }
-        if counts.is_empty() {
-            summary = summary.child(div().text_color(muted).child("No changed files"));
-        }
-        let summary = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .child(div().flex_1().child(summary))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_1()
-                    .text_xs()
-                    .child(div().text_color(theme.green).child(format!("+{added}")))
-                    .child(
-                        div()
-                            .text_color(theme.red)
-                            .child(format!("\u{2212}{removed}")),
-                    ),
-            )
-            .child(
-                Button::new("view-all-changes")
-                    .xsmall()
-                    .ghost()
-                    .icon(IconName::FileDiff)
-                    .tooltip("Open all changes in one diff")
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        let t = all_changes.clone();
-                        this.model.update(cx, |m, cx| m.preview(t, cx));
-                    })),
-            );
-
-        let tree = self.mode == ListMode::Tree;
-        let mut tools = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap_x_2()
-            .gap_y_1()
-            .child(self.sort_button(cx))
-            .child({
-                let b = Button::new("tree-mode")
-                    .small()
-                    .icon(IconName::ListTree)
-                    .label("Tree")
-                    .tooltip(if tree {
-                        "Show files as paths"
-                    } else {
-                        "Show files in folders"
-                    });
-                let b = if tree { b.primary() } else { b.outline() };
-                b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.mode = if tree { ListMode::Path } else { ListMode::Tree };
-                    save_flag(this.model.read(cx), TREE_KEY, !tree);
-                    cx.notify();
-                }))
-            })
-            .child(div().flex_1().min_w(zpx(8.)));
-        tools = tools.child(
-            Checkbox::new("view-all-files")
-                .checked(self.view_all)
-                .label("View all files")
-                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                    this.view_all = *checked;
-                    save_flag(this.model.read(cx), VIEW_ALL_KEY, *checked);
-                    // All files start folded; only the changes start open.
-                    this.open_default = !*checked;
+    /// Opens or closes all folders; only in the tree.
+    fn expand_button(&self, cx: &mut Context<Self>) -> Option<Button> {
+        let all_open = self.open_default && self.toggled.is_empty();
+        (self.mode == ListMode::Tree).then(|| {
+            Button::new("expand-all")
+                .xsmall()
+                .ghost()
+                .icon(IconName::ChevronsUpDown)
+                .tooltip(if all_open {
+                    "Collapse all folders"
+                } else {
+                    "Expand all folders"
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.open_default = !all_open;
                     this.toggled.clear();
                     cx.notify();
-                })),
-        );
+                }))
+        })
+    }
 
-        let mut col = div().flex().flex_col().gap_2().child(summary).child(tools);
-        if let Some(f) = &self.filter {
-            col = col.child(
-                Input::new(f)
-                    .small()
-                    .cleanable(true)
-                    .suffix(Icon::new(IconName::Search).xsmall().text_color(muted)),
-            );
-        }
-        if tree {
-            let all_open = self.open_default && self.toggled.is_empty();
-            col = col.child(
-                div()
-                    .id("expand-all")
-                    .text_xs()
-                    .text_color(muted)
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(theme.foreground))
-                    .child(if all_open {
-                        "Collapse all"
-                    } else {
-                        "Expand all"
-                    })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.open_default = !all_open;
-                        this.toggled.clear();
-                        cx.notify();
-                    })),
-            );
-        }
-        col
+    /// The magnifier that shows and hides the filter.
+    fn filter_button(&self, cx: &mut Context<Self>) -> Button {
+        let open = self.filter_open;
+        Button::new("filter-toggle")
+            .xsmall()
+            .ghost()
+            .icon(IconName::Search)
+            .tooltip(if open {
+                "Close the filter"
+            } else {
+                "Filter files"
+            })
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.filter_open = !open;
+                if let Some(f) = this.filter.clone().filter(|_| !open) {
+                    f.update(cx, |f, cx| f.focus(window, cx));
+                }
+                cx.notify();
+            }))
+    }
+
+    fn filter_field(&self, cx: &gpui_kit::gpui::App) -> Option<Input> {
+        let icon = Icon::new(IconName::Search)
+            .xsmall()
+            .text_color(cx.theme().muted_foreground);
+        let filter = self.filter.as_ref().filter(|_| self.filter_open)?;
+        Some(Input::new(filter).small().cleanable(true).suffix(icon))
+    }
+
+    /// Save a height that is being dragged, once the pointer rests.
+    fn save_height(&mut self, key: &'static str, height: f32, cx: &mut Context<Self>) {
+        let model = self.model.clone();
+        self._save = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            model.update(cx, |m, _| {
+                if let Err(e) = m.set_setting(key, Some(&height.to_string())) {
+                    eprintln!("halyard: could not save {key}: {e:#}");
+                }
+            });
+        }));
     }
 
     /// The file rows, flat or as a tree depending on the toggle; with "View all files" the
@@ -707,16 +633,9 @@ impl CommitDetailsView {
                     this.model.update(cx, |m, cx| m.open(t, cx));
                 }
             }))
-            .child(div().w_4().flex_none())
-            .child(div().flex_none().child(name))
-            .child(
-                div()
-                    .min_w_0()
-                    .text_ellipsis()
-                    .overflow_hidden()
-                    .text_xs()
-                    .child(dir),
-            )
+            // As wide as the status icon of the others.
+            .child(div().flex_none().size_3())
+            .child(folder_and_name(dir, "/", name, &theme))
             .into_any_element()
     }
 
@@ -737,26 +656,11 @@ impl CommitDetailsView {
             Some((d, n)) => (d.to_string(), n.to_string()),
             None => (String::new(), f.path.clone()),
         };
-        let muted_part = match (&f.old_path, name_only) {
-            (Some(old), _) => format!("{old} \u{2192} {}", f.path),
-            (None, false) => dir.clone(),
-            (None, true) => String::new(),
-        };
-        let old_path = f.old_path.clone();
-        // Uncommitted files read "folder/name", as in GitKraken.
-        let in_wip = kind != RowKind::Plain;
-        let letter = if f.status == '?' { 'U' } else { f.status };
-        let color = status_color(f.status, &theme);
-        let counts = match (f.added, f.removed) {
-            (Some(a), Some(r)) => div()
-                .flex()
-                .flex_row()
-                .gap_1()
-                .child(div().text_color(theme.green).child(format!("+{a}")))
-                .child(div().text_color(theme.red).child(format!("\u{2212}{r}"))),
-            _ => div()
-                .text_color(theme.muted_foreground)
-                .child("bin".to_string()),
+        // Rows read "folder/name", as in GitKraken.
+        let (folder, between) = match (&f.old_path, name_only) {
+            (Some(old), _) => (old.clone(), " \u{2192} "),
+            (None, false) => (dir, "/"),
+            (None, true) => (String::new(), ""),
         };
         let target = match (&self.shown, commit) {
             (Some(sel), Some(c)) => Some(OpenTarget::CommitDiff {
@@ -822,60 +726,12 @@ impl CommitDetailsView {
             .cursor_pointer()
             .when(selected, |d| d.bg(selection_bg(&theme)))
             .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
-            .child(if in_wip {
+            .child(
                 Icon::new(status_icon(f.status))
                     .xsmall()
-                    .text_color(color)
-                    .into_any_element()
-            } else {
-                div()
-                    .w_4()
-                    .flex_none()
-                    .font_family(theme.mono_font_family.clone())
-                    .text_color(color)
-                    .child(letter.to_string())
-                    .into_any_element()
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .when(in_wip, |d| {
-                        let folder = match (&old_path, name_only) {
-                            (Some(old), _) => format!("{old} \u{2192} "),
-                            (None, false) if !dir.is_empty() => format!("{dir}/"),
-                            _ => String::new(),
-                        };
-                        d.gap_0()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(theme.muted_foreground)
-                                    .child(folder),
-                            )
-                            .child(div().flex_none().child(name.clone()))
-                    })
-                    .when(!in_wip, |d| {
-                        d.child(div().flex_none().child(name)).child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(muted_part),
-                        )
-                    }),
+                    .text_color(status_color(f.status, &theme)),
             )
-            .when(!in_wip, |d| {
-                d.child(div().flex_none().text_xs().child(counts))
-            })
+            .child(folder_and_name(folder, between, name, &theme).text_color(theme.foreground))
             // The button to stage or unstage shows under the pointer.
             .children(action.map(|b| {
                 div()
@@ -976,126 +832,6 @@ impl CommitDetailsView {
             }
         }
     }
-
-    fn commit_view(&mut self, d: &CommitDetails, cx: &mut Context<Self>) -> gpui_kit::gpui::Div {
-        let theme = cx.theme().clone();
-        let muted = theme.muted_foreground;
-        let mono = theme.mono_font_family.clone();
-
-        let mut top = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap_2()
-            .text_xs()
-            .font_family(mono.clone())
-            .text_color(muted)
-            .child(div().flex_1().child(format!("commit {}", d.short)));
-        for (i, p) in d.parents.iter().enumerate() {
-            let short: String = p.chars().take(d.short.len().max(7)).collect();
-            let full = p.clone();
-            top = top.child(
-                div()
-                    .id(("parent", i))
-                    .cursor_pointer()
-                    .text_color(theme.blue)
-                    .hover(|s| s.underline())
-                    .child(format!("parent {short}"))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.select_commit(full.clone(), cx)
-                    })),
-            );
-        }
-
-        let mut message = div()
-            .p_2()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(d.subject.clone()),
-            );
-        if !d.body.trim().is_empty() {
-            message = message.child(
-                div()
-                    .id("commit-body")
-                    .max_h(zpx(180.0))
-                    .overflow_y_scroll()
-                    .text_sm()
-                    .text_color(muted)
-                    .flex()
-                    .flex_col()
-                    .children(
-                        d.body
-                            .lines()
-                            // flex_none: in the scrolling box, lines must keep their wrapped
-                            // height instead of shrinking onto each other.
-                            .map(|l| div().flex_none().min_h(zpx(8.0)).child(l.to_string())),
-                    ),
-            );
-        }
-
-        let mut author = div().flex().flex_col().child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(d.author.clone()),
-        );
-        author = author.child(
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child(format!("authored {}", when(&d.date))),
-        );
-        if d.committer != d.author {
-            author = author.child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(format!("committed by {}", d.committer)),
-            );
-        }
-
-        let task = self
-            .shown
-            .as_ref()
-            .and_then(|s| {
-                self.model
-                    .read(cx)
-                    .task_for_commit_subject(s.project, &d.subject)
-            })
-            .map(|t| (t.id, t.agent.clone(), t.title.clone()));
-
-        let mut col = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(top)
-            .child(message)
-            .child(author);
-        if let Some((id, agent, title)) = task {
-            col = col.child(
-                div()
-                    .id("commit-task")
-                    .cursor_pointer()
-                    .text_sm()
-                    .text_color(theme.blue)
-                    .hover(|s| s.underline())
-                    .child(format!("Halyard task: {agent} \u{b7} {title}"))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.model.update(cx, |m, cx| m.select_task(Some(id), cx));
-                    })),
-            );
-        }
-        self.ensure_all_files(&d.id, cx);
-        col.child(self.files_section(&d.files, d, cx))
-    }
 }
 
 /// Commit message from the two inputs: `None` for a blank summary, otherwise the trimmed
@@ -1111,6 +847,27 @@ fn commit_message(summary: &str, description: &str) -> Option<String> {
     } else {
         format!("{summary}\n\n{description}")
     })
+}
+
+/// "folder/name" with the folder muted. A long folder is shortened, but keeps what stands `between`.
+fn folder_and_name(
+    folder: String,
+    between: &'static str,
+    name: String,
+    theme: &Theme,
+) -> gpui_kit::gpui::Div {
+    let muted = theme.muted_foreground;
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .when(!folder.is_empty(), |d| {
+            d.child(div().min_w_0().truncate().text_color(muted).child(folder))
+                .child(div().flex_none().text_color(muted).child(between))
+        })
+        .child(div().flex_none().child(name))
 }
 
 fn status_icon(status: char) -> IconName {
@@ -1137,12 +894,11 @@ fn same_data(a: &Data, b: &Data) -> bool {
     }
 }
 
-/// "3d ago · 2024-05-01 14:30" for an ISO 8601 time.
+/// "2024-05-01 14:30", in local time, for an ISO 8601 time.
 fn when(iso: &str) -> String {
-    let abs = DateTime::parse_from_rfc3339(iso)
+    DateTime::parse_from_rfc3339(iso)
         .map(|t| t.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
-        .unwrap_or_default();
-    format!("{} \u{b7} {abs}", relative_time(iso))
+        .unwrap_or_default()
 }
 
 /// (files, added, removed); binary files add nothing to the line counts.
@@ -1183,7 +939,8 @@ impl Render for CommitDetailsView {
                 .text_color(theme.muted_foreground)
                 .child("Loading\u{2026}"),
             Some(Err(e)) => body.text_sm().text_color(theme.red).child(e),
-            Some(Ok(Data::Commit(d))) => body.child(self.commit_view(&d, cx)),
+            // Its list scrolls by itself.
+            Some(Ok(Data::Commit(d))) => return self.commit_view(&d, cx).into_any_element(),
             Some(Ok(Data::Wip(state, _)))
                 if state.staged.is_empty() && state.unstaged.is_empty() =>
             {

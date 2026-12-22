@@ -12,6 +12,7 @@ What changed for the people who use Halyard, newest build first. New entries go 
 - **Zoom:** the footer shows the zoom at the right; click it to change it.
 - **Shell:** every project has its own shell, which starts in the project's folder instead of your home folder and keeps running while you look at another project.
 - **Uncommitted changes** have a new layout in the Inspector: separate lists for unstaged and staged files, and a commit box below that you can resize. New there: let the AI write the commit message, amend the previous commit, and discard all changes (with an undo).
+- **Commits** in the Inspector have the same new layout: the message in a box that you can resize, the author with picture, and below it the list of files, which now scrolls by itself. The file filter is behind the magnifier.
 
 ## Build 8 (2026-12-22)
 

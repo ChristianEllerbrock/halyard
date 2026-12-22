@@ -520,22 +520,23 @@ fn more_refs(commit: &str, more: Vec<RefPill>, color: Hsla, theme: &Theme) -> im
 
 /// Who made a commit: the agent's letter as on the Board, or the person's picture, else
 /// their initials.
-fn avatar(
-    commit: &GraphCommit,
+pub(super) fn avatar(
+    author: &str,
+    email: &str,
     agent: Option<&str>,
-    pictures: bool,
+    size: f32,
     theme: &Theme,
     cx: &mut App,
 ) -> impl IntoElement + use<> {
-    let person = person_key(&commit.author, &commit.email);
+    let person = person_key(author, email);
     let (text, fill) = match agent {
         Some(agent) => (
             initials(agent).chars().take(1).collect(),
             agent_color(agent, theme),
         ),
-        None => (initials(&commit.author), person_color(&person, theme)),
+        None => (initials(author), person_color(&person, theme)),
     };
-    let picture = (pictures && agent.is_none())
+    let picture = (agent.is_none() && Avatars::enabled(cx))
         .then(|| Avatars::global(cx).update(cx, |a, cx| a.get(&person, cx)))
         .flatten();
     let fg = theme.background;
@@ -547,13 +548,13 @@ fn avatar(
             .flex()
             .items_center()
             .justify_center()
-            .text_size(zpx(9.))
+            .text_size(zpx(size * 0.45))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(fg)
             .child(text.clone())
             .into_any_element()
     };
-    div().flex_none().size(zpx(AVATAR)).child(match picture {
+    div().flex_none().size(zpx(size)).child(match picture {
         Some(picture) => img(picture)
             .size_full()
             .rounded_full()
@@ -743,7 +744,6 @@ impl Render for HistoryPanel {
                 let selected = this.selected_index(cx);
                 let off = this.wip_offset();
                 let project = this.project;
-                let pictures = Avatars::enabled(cx);
                 range
                     .map(|ix| {
                         let row = this.rows[ix].clone();
@@ -883,7 +883,14 @@ impl Render for HistoryPanel {
                                 .items_center()
                                 .gap_2()
                                 .w_full()
-                                .child(avatar(c, task_commit.as_deref(), pictures, &theme, cx))
+                                .child(avatar(
+                                    &c.author,
+                                    &c.email,
+                                    task_commit.as_deref(),
+                                    AVATAR,
+                                    &theme,
+                                    cx,
+                                ))
                                 .child(
                                     div()
                                         .flex_1()
