@@ -62,6 +62,14 @@ const PATH_KEYS: &[&str] = &[
     "notebook_path",
 ];
 
+/// Whether the tool keeps the agent's list of steps.
+pub fn is_plan(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "todowrite" | "update_steps" | "update_plan"
+    )
+}
+
 /// Classify a tool call by its name and input.
 pub fn classify(name: &str, input: &Value) -> ToolInfo {
     let lower = name.to_ascii_lowercase();
@@ -83,7 +91,7 @@ pub fn classify(name: &str, input: &Value) -> ToolInfo {
         "webfetch" | "web_fetch" | "websearch" | "web_search" | "read_url_content" => {
             ToolKind::Fetch
         }
-        "todowrite" | "update_steps" | "update_plan" => ToolKind::Plan,
+        _ if is_plan(name) => ToolKind::Plan,
         _ => ToolKind::Other,
     };
     let path = field(input, PATH_KEYS);

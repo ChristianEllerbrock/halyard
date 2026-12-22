@@ -20,6 +20,7 @@ mod run_clock;
 mod settings_dialog;
 pub mod state;
 mod stats;
+mod steps;
 mod tab_menu;
 mod tag_dialog;
 mod updater;
