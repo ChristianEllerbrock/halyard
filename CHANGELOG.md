@@ -3,7 +3,7 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
-## Next build
+## Build 8 (2026-12-22)
 
 - **Fetch:** the Graph has a Fetch button that shows when the last fetch was. The project you are looking at is also fetched by itself every 5 minutes; Settings → Git changes that to 1 or 10 minutes, or turns it off.
 - **Graph lines:** a branch keeps its own line and color down to the commit it started from, with rounder bends.
