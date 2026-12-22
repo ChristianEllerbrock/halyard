@@ -248,6 +248,16 @@ impl TerminalSession {
         let _ = self.writer.send(Msg::Input(Cow::Owned(bytes.into())));
     }
 
+    /// Send pasted text, marked as such if the program asked for that.
+    pub fn paste(&self, text: &str) {
+        let bracketed = self
+            .term
+            .lock()
+            .mode()
+            .contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE);
+        self.write(paste_bytes(text, bracketed));
+    }
+
     pub fn resize(&self, size: Size) {
         let mut current = self.size.lock().expect("size lock");
         if *current == size || size.cols == 0 || size.rows == 0 {
@@ -447,6 +457,18 @@ impl TerminalSession {
 impl Drop for TerminalSession {
     fn drop(&mut self) {
         let _ = self.writer.send(Msg::Shutdown);
+    }
+}
+
+/// In brackets, a program takes line breaks as text instead of running each line. The pasted
+/// text must not be able to end the brackets itself, so it loses its escape characters.
+/// Without brackets, a line break is what the Enter key sends.
+fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let text = text.replace("\r\n", "\n");
+    if bracketed {
+        format!("\x1b[200~{}\x1b[201~", text.replace(['\x1b', '\x03'], "")).into_bytes()
+    } else {
+        text.replace('\n', "\r").into_bytes()
     }
 }
 
