@@ -3,7 +3,7 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
-## Next build
+## Build 9 (2026-12-22)
 
 - **Explain a commit:** right-click it in the Graph and choose Explain. The AI you chose as orchestrator describes in a dialog what the commit changes and why.
 - **Reset a branch:** right-click a commit in the Graph to reset the branch you are on to it: soft, mixed or hard. Hard asks first and says what would be lost. "Undo reset" above the Graph takes it back, with discarded changes.
