@@ -6,13 +6,14 @@ use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::dock::Panel;
 use gpui_kit::gpui::{
-    App, Bounds, Context, EventEmitter, FocusHandle, Focusable, Font, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render,
-    SharedString, Styled as _, Window, canvas, div, font, prelude::FluentBuilder as _, px, rgb,
+    App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, Font, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, SharedString,
+    Styled as _, Window, canvas, div, font, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_kit::gpui::{ElementInputHandler, EntityInputHandler, UTF16Selection};
 use orch_core::model::ProjectId;
-use orch_pty::{PtyEvent, ScrollTo, Size, SpawnOptions, TerminalSession};
+use orch_pty::{PtyEvent, ScreenPos, ScrollTo, SelectBy, Size, SpawnOptions, TerminalSession};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -23,7 +24,10 @@ use std::time::Duration;
 /// the program in the terminal, as in Zed.
 const CONTEXT: &str = "Terminal";
 
-gpui_kit::gpui::actions!(terminal, [SendTab, SendBackTab, SendInterrupt]);
+gpui_kit::gpui::actions!(
+    terminal,
+    [SendTab, SendBackTab, SendInterrupt, CopySelection]
+);
 
 pub fn init(cx: &mut App) {
     use gpui_kit::gpui::KeyBinding;
@@ -31,6 +35,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("tab", SendTab, Some(CONTEXT)),
         KeyBinding::new("shift-tab", SendBackTab, Some(CONTEXT)),
         KeyBinding::new("ctrl-c", SendInterrupt, Some(CONTEXT)),
+        // Ctrl-C belongs to the program, so Copy takes Shift where there is no Cmd key.
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-c", CopySelection, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-c", CopySelection, Some(CONTEXT)),
     ]);
 }
 
@@ -117,6 +126,8 @@ pub struct TerminalPanel {
     marked_text: Option<String>,
     /// Wheel movement not yet worth a whole line.
     scroll_rest: f32,
+    /// Where the pointer is while text is being selected with the mouse.
+    selecting: Option<Point<Pixels>>,
     /// Whether the tab shows a close button (the shared shell's does not).
     closable: bool,
 }
@@ -137,6 +148,7 @@ impl TerminalPanel {
             last_bounds: None,
             marked_text: None,
             scroll_rest: 0.,
+            selecting: None,
             closable: true,
         };
         this.start_polling(cx);
@@ -180,6 +192,7 @@ impl TerminalPanel {
         self.last_bounds = None;
         self.marked_text = None;
         self.scroll_rest = 0.;
+        self.selecting = None;
         cx.notify();
     }
 
@@ -200,13 +213,16 @@ impl TerminalPanel {
     /// Redraw on new output (~60 fps at most).
     fn start_polling(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            loop {
+            for tick in 0u64.. {
                 cx.background_executor()
                     .timer(Duration::from_millis(16))
                     .await;
                 let alive = this.update(cx, |this, cx| {
                     if this.program.update() {
                         cx.notify();
+                    }
+                    if tick % 3 == 0 {
+                        this.scroll_selecting(cx);
                     }
                     for program in this.hidden.values_mut() {
                         program.update();
@@ -262,6 +278,7 @@ impl TerminalPanel {
 
     fn send(&mut self, bytes: &[u8]) {
         if let Some(s) = &self.program.session {
+            s.clear_selection();
             s.write(bytes.to_vec());
         }
     }
@@ -287,6 +304,7 @@ impl TerminalPanel {
         }
         let app_cursor = s.snapshot().app_cursor;
         if let Some(bytes) = key_to_bytes(ev, app_cursor) {
+            s.clear_selection();
             s.scroll(ScrollTo::Bottom);
             s.write(bytes);
             cx.stop_propagation();
@@ -315,17 +333,15 @@ impl TerminalPanel {
         let snap = s.snapshot();
         if snap.mouse_report {
             // The cell under the pointer, 1-based, as mouse reports count.
-            let origin = self.last_bounds.map(|b| b.origin).unwrap_or_default();
-            let cell = f32::from(self.cell_width.map_or(px(8.), |(w, _)| w));
-            let x = f32::from(ev.position.x - origin.x) - padding();
-            let y = f32::from(ev.position.y - origin.y) - padding();
-            let col = ((x / cell).max(0.) as u16).min(snap.size.cols.saturating_sub(1)) + 1;
-            let row =
-                ((y / line_height()).max(0.) as u16).min(snap.size.rows.saturating_sub(1)) + 1;
+            let at = self.screen_pos(ev.position, snap.size);
+            let (col, row) = (at.col as u16 + 1, at.row as u16 + 1);
             let report = wheel_report(lines > 0, col, row, snap.sgr_mouse);
+            // The program draws other text in the same place.
+            s.clear_selection();
             s.write(report.repeat(lines.unsigned_abs() as usize));
         } else if snap.alt_screen {
             if snap.alternate_scroll {
+                s.clear_selection();
                 let key: &[u8] = match (lines > 0, snap.app_cursor) {
                     (true, true) => b"\x1bOA",
                     (true, false) => b"\x1b[A",
@@ -339,6 +355,99 @@ impl TerminalPanel {
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    /// The cell of the screen at `position`; the nearest one if it is outside.
+    fn screen_pos(&self, position: Point<Pixels>, size: Size) -> ScreenPos {
+        let origin = self.last_bounds.map(|b| b.origin).unwrap_or_default();
+        screen_pos(
+            f32::from(position.x - origin.x) - padding(),
+            f32::from(position.y - origin.y) - padding(),
+            f32::from(self.cell_width.map_or(px(8.), |(w, _)| w)),
+            line_height(),
+            size,
+        )
+    }
+
+    /// A drag selects text, a double click a word, a triple click a line, and Shift extends
+    /// the selection. Programs never get clicks, so this works in all of them, also in those
+    /// that ask for the mouse (Claude Code's full-screen interface).
+    fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+        let Some(s) = &self.program.session else {
+            return;
+        };
+        let at = self.screen_pos(ev.position, s.size());
+        if ev.modifiers.shift {
+            s.select_to(at);
+        } else {
+            s.select(
+                match ev.click_count {
+                    0 | 1 => SelectBy::Cell,
+                    2 => SelectBy::Word,
+                    _ => SelectBy::Line,
+                },
+                at,
+            );
+        }
+        self.selecting = Some(ev.position);
+        cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.selecting.is_none() {
+            return;
+        }
+        if !ev.dragging() {
+            // Released where we were not told.
+            self.selecting = None;
+            return;
+        }
+        self.selecting = Some(ev.position);
+        self.select_to_pointer(cx);
+    }
+
+    fn select_to_pointer(&mut self, cx: &mut Context<Self>) {
+        if let (Some(position), Some(s)) = (self.selecting, &self.program.session) {
+            s.select_to(self.screen_pos(position, s.size()));
+            cx.notify();
+        }
+    }
+
+    /// While selecting above or below the terminal, move the view there.
+    fn scroll_selecting(&mut self, cx: &mut Context<Self>) {
+        let (Some(position), Some(bounds)) = (self.selecting, self.last_bounds) else {
+            return;
+        };
+        let lines = if position.y < bounds.top() {
+            1
+        } else if position.y > bounds.bottom() {
+            -1
+        } else {
+            return;
+        };
+        if let Some(s) = &self.program.session {
+            s.scroll(ScrollTo::Lines(lines));
+        }
+        self.select_to_pointer(cx);
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        let session = self.program.session.as_ref();
+        if let Some(text) = session.and_then(|s| s.selected_text()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+}
+
+/// The cell at (`x`, `y`) from the top left one; the nearest one if there is none.
+fn screen_pos(x: f32, y: f32, cell_width: f32, line_height: f32, size: Size) -> ScreenPos {
+    let last_col = size.cols.saturating_sub(1) as usize;
+    let col = (x / cell_width).max(0.);
+    ScreenPos {
+        row: ((y / line_height).max(0.) as usize).min(size.rows.saturating_sub(1) as usize),
+        col: (col as usize).min(last_col),
+        right_half: col as usize > last_col || col.fract() >= 0.5,
     }
 }
 
@@ -451,6 +560,7 @@ impl EntityInputHandler for TerminalPanel {
         if let Some(s) = &self.program.session
             && !text.is_empty()
         {
+            s.clear_selection();
             s.scroll(ScrollTo::Bottom);
             s.write(text.as_bytes().to_vec());
         }
@@ -549,6 +659,7 @@ impl Render for TerminalPanel {
         // The terminal sits on the app's own background (as in Zed); cells that
         // use the program's default background are left unpainted.
         let bg = cx.theme().background;
+        let selection_bg = cx.theme().selection;
         let default_bg = snapshot.as_ref().map(|s| s.background);
         let scrolled = snapshot
             .as_ref()
@@ -556,6 +667,7 @@ impl Render for TerminalPanel {
             .map(|s| (s.display_offset, s.history));
         let focused = self.focus_handle.is_focused(window);
         let entity = cx.entity().downgrade();
+        let (moved, released) = (entity.clone(), entity.clone());
         let input_entity = cx.entity();
         let focus = self.focus_handle.clone();
 
@@ -584,11 +696,12 @@ impl Render for TerminalPanel {
                         let cur: String = chars[at..=at].iter().collect();
                         let after: String = chars[at + 1..].iter().collect();
                         line = line
-                            .child(span_el(&before, span, false, default_bg))
-                            .child(span_el(&cur, span, true, default_bg))
-                            .child(span_el(&after, span, false, default_bg));
+                            .child(span_el(&before, span, false, default_bg, selection_bg))
+                            .child(span_el(&cur, span, true, default_bg, selection_bg))
+                            .child(span_el(&after, span, false, default_bg, selection_bg));
                     } else {
-                        line = line.child(span_el(&span.text, span, false, default_bg));
+                        line =
+                            line.child(span_el(&span.text, span, false, default_bg, selection_bg));
                     }
                     col += len;
                 }
@@ -605,12 +718,8 @@ impl Render for TerminalPanel {
             .on_action(cx.listener(|this, _: &SendInterrupt, _, _| this.send(&[3])))
             .on_key_down(cx.listener(Self::on_key))
             .on_scroll(cx.listener(Self::on_scroll))
-            .on_mouse_down(
-                gpui_kit::gpui::MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.focus_handle.focus(window, cx);
-                }),
-            )
+            .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy(cx)))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .size_full()
             .relative()
             .overflow_hidden()
@@ -630,9 +739,22 @@ impl Render for TerminalPanel {
                             ElementInputHandler::new(bounds, input_entity.clone()),
                             cx,
                         );
+                        // On the window, as a drag may leave the terminal.
+                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                            if phase.bubble() {
+                                let _ = moved.update(cx, |this, cx| this.on_mouse_move(ev, cx));
+                            }
+                        });
+                        window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                            if phase.capture() && ev.button == MouseButton::Left {
+                                let _ = released.update(cx, |this, _| this.selecting = None);
+                            }
+                        });
                     },
                 )
                 .absolute()
+                .top_0()
+                .left_0()
                 .size_full(),
             )
             .when_some(self.program.error.clone(), |el, e| {
@@ -673,6 +795,7 @@ fn span_el(
     span: &orch_pty::Span,
     inverted: bool,
     default_bg: Option<orch_pty::Rgb>,
+    selection_bg: gpui_kit::gpui::Hsla,
 ) -> impl IntoElement {
     let (fg, bg) = if inverted {
         (span.bg, span.fg)
@@ -683,6 +806,7 @@ fn span_el(
     div()
         .text_color(color(fg))
         .when(paint_bg, |d| d.bg(color(bg)))
+        .when(span.selected && !inverted, |d| d.bg(selection_bg))
         .when(span.bold, |d| d.font_weight(FontWeight::BOLD))
         .when(span.italic, |d| d.italic())
         .when(span.underline, |d| d.underline())
@@ -767,6 +891,28 @@ mod tests {
         assert_eq!(key("5", Some("["), alt), None);
         // Nothing composed: Meta prefix.
         assert_eq!(key("b", Some("b"), alt), Some(b"\x1bb".to_vec()));
+    }
+}
+
+#[cfg(test)]
+mod select_tests {
+    use super::screen_pos;
+    use orch_pty::{ScreenPos, Size};
+
+    #[test]
+    fn finds_the_cell_under_the_pointer() {
+        let size = Size { cols: 10, rows: 3 };
+        let at = |x, y| screen_pos(x, y, 8., 18., size);
+        let pos = |row, col, right_half| ScreenPos {
+            row,
+            col,
+            right_half,
+        };
+        assert_eq!(at(0., 0.), pos(0, 0, false));
+        assert_eq!(at(21., 19.), pos(1, 2, true));
+        // Outside: the nearest cell, all of it to the right of the last one.
+        assert_eq!(at(-30., -5.), pos(0, 0, false));
+        assert_eq!(at(81., 500.), pos(2, 9, true));
     }
 }
 
