@@ -285,7 +285,7 @@ impl Workspace {
         self.board = PanelId::from(board.entity_id());
         let inspector = cx.new(InspectorPanel::new);
         self.inspector = PanelId::from(inspector.entity_id());
-        let shell = cx.new(|cx| TerminalPanel::shell("Shell", shell_cwd(), cx));
+        let shell = cx.new(|cx| TerminalPanel::shell("Shell", cx));
         self.shell = PanelId::from(shell.entity_id());
 
         dock.update(cx, |area, cx| {
@@ -1830,7 +1830,7 @@ impl Render for Workspace {
     }
 }
 
-/// Where the bottom shell starts: the launch directory, unless the app was
+/// Where the bottom shell starts without a project: the launch directory, unless the app was
 /// started from Finder or a launcher (cwd `/`), then the home directory.
 pub(crate) fn shell_cwd() -> Option<std::path::PathBuf> {
     let cwd = std::env::current_dir().ok();

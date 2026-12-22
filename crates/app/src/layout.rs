@@ -299,7 +299,7 @@ pub fn register(cx: &mut App) {
         panel_handle(cx.new(BoardPanel::new))
     });
     register_panel(cx, "terminal", |_, _, cx| {
-        panel_handle(cx.new(|cx| TerminalPanel::shell("Shell", crate::workspace::shell_cwd(), cx)))
+        panel_handle(cx.new(|cx| TerminalPanel::shell("Shell", cx)))
     });
     register_panel(cx, "thread", |ctx, window, cx| {
         let task = info::<ThreadInfo>(ctx.state())
