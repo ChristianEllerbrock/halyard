@@ -1429,3 +1429,78 @@ fn interactive_rebase_onto_another_line_leaves_merges_out() {
         assert!(repo.root().join(f).exists(), "{f}");
     }
 }
+
+#[test]
+fn deletes_a_commit_and_keeps_later_merges() {
+    let (_t, repo, _) = with_remote();
+    let root = repo.head_commit().unwrap();
+    let commit = |name: &str, text: &str| {
+        commit_file(&repo, name, text);
+        repo.head_commit().unwrap()
+    };
+    let one = commit("one.txt", "1\n");
+    repo.push("main").unwrap();
+    sh(repo.root(), &["switch", "-q", "-c", "side"]);
+    commit("side.txt", "1\n");
+    sh(repo.root(), &["switch", "-q", "main"]);
+    let two = commit("two.txt", "1\n");
+    sh(
+        repo.root(),
+        &["merge", "-q", "--no-ff", "--no-edit", "side"],
+    );
+    let merge = repo.head_commit().unwrap();
+    let three = commit("two.txt", "2\n");
+    sh(repo.root(), &["config", "rebase.updateRefs", "true"]);
+    sh(
+        repo.root(),
+        &["config", "rebase.rebaseMerges", "rebase-cousins"],
+    );
+    let has = |f: &str| repo.root().join(f).exists();
+    let counts = |c: &str| {
+        let r = repo.deletion(c).unwrap();
+        (r.commits, r.pushed)
+    };
+
+    // The side branch does not build on "two".
+    assert_eq!(counts(&two), (3, 0));
+    assert_eq!(counts(&one), (5, 1));
+    assert_eq!(counts(&three), (1, 0));
+
+    let refused = |branch: &str, commit: &str, why: &str| {
+        let before = repo.head_commit().unwrap();
+        let e = repo.delete_commit(branch, commit).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+        assert_eq!(repo.head_commit().unwrap(), before);
+        assert_eq!(repo.current_branch().unwrap(), "main");
+        assert!(repo.working_changes().unwrap().is_empty());
+    };
+    refused("main", &two, "conflicts in two.txt");
+    refused("main", &merge, "merge commit");
+    refused("main", &root, "first commit");
+    refused("side", &two, "checked out");
+
+    // One in the middle: the merge stays one, and the side branch where it is.
+    let undo = repo.delete_commit("main", &one).unwrap();
+    assert!(undo.is_delete() && !undo.is_rebase());
+    assert!(!has("one.txt") && has("two.txt") && has("side.txt"));
+    let range = repo.rebase_range(&root).unwrap();
+    assert_eq!((range.commits.len(), range.merges), (3, 1));
+    sh(repo.root(), &["merge-base", "--is-ancestor", &one, "side"]);
+    refused("main", &one, "does not contain");
+    repo.undo_reset(&undo).unwrap();
+    assert_eq!(repo.head_commit().unwrap(), three);
+
+    // The newest one.
+    let undo = repo.delete_commit("main", &three).unwrap();
+    assert_eq!(repo.head_commit().unwrap(), merge);
+    repo.undo_reset(&undo).unwrap();
+
+    // One that a later commit took back: both go.
+    sh(repo.root(), &["revert", "--no-edit", &three]);
+    repo.delete_commit("main", &three).unwrap();
+    assert_eq!(repo.head_commit().unwrap(), merge);
+
+    fs::write(repo.root().join("two.txt"), "draft\n").unwrap();
+    let e = repo.delete_commit("main", &two).unwrap_err().to_string();
+    assert!(e.contains("uncommitted changes"), "{e}");
+}

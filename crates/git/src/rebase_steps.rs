@@ -1,5 +1,7 @@
 //! Interactive rebase: the commits after another one reordered, reworded, squashed or dropped.
 
+use crate::branches::How;
+use crate::rebase::KEEP_BRANCHES;
 use crate::{GitError, Repo, ResetUndo, Result, git, git_env};
 use std::collections::HashSet;
 use std::path::Path;
@@ -173,10 +175,11 @@ impl Repo {
         std::fs::write(&file, todo)?;
         let editor = format!("cp {}", quoted(&file));
         let args = [
+            KEEP_BRANCHES[0],
+            KEEP_BRANCHES[1],
             "rebase",
             "--interactive",
             "--quiet",
-            "--no-update-refs",
             "--no-rebase-merges",
             "--no-autosquash",
             // Dropping one that became empty would amend the commit before it instead.
@@ -185,15 +188,8 @@ impl Repo {
         ];
         let env = [("GIT_SEQUENCE_EDITOR", &*editor), ("GIT_EDITOR", "true")];
         if let Err(e) = git_env(self.root(), &args, &env) {
-            let args = ["log", "-1", "--format=%s", "REBASE_HEAD", "--"];
-            let at = git(self.root(), &args).unwrap_or_default();
-            let files = self.abort(&["rebase", "--abort"]);
-            if !files.is_empty() {
-                return Err(GitError::Refused(format!(
-                    "\"{}\" conflicts in {}. Everything is as before.",
-                    at.trim(),
-                    files.join(", ")
-                )));
+            if let Some(conflict) = self.abort_rebase() {
+                return Err(conflict);
             }
             if e.to_string().contains("--allow-empty") {
                 return Err(GitError::Refused(
@@ -204,7 +200,8 @@ impl Repo {
             }
             return Err(e);
         }
-        Ok(ResetUndo::rebase(
+        Ok(ResetUndo::rewritten(
+            How::Rebase,
             range.branch.clone(),
             range.head.clone(),
             self.head_commit()?,

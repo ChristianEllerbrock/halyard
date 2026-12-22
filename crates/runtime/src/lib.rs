@@ -1375,6 +1375,23 @@ impl Runtime {
         Ok(repo.rebase(branch, commit)?)
     }
 
+    /// The commits `delete_commit` would replace.
+    pub fn deletion(&self, project: ProjectId, commit: &str) -> Result<Rewrite> {
+        Ok(Repo::open(&self.project(project)?.root)?.deletion(commit)?)
+    }
+
+    /// Take a commit out of the branch checked out; see `Repo::delete_commit`.
+    pub fn delete_commit(
+        &self,
+        project: ProjectId,
+        branch: &str,
+        commit: &str,
+    ) -> Result<ResetUndo> {
+        let repo = Repo::open(&self.project(project)?.root)?;
+        let _tree = self.tree_lock.lock().expect("tree lock");
+        Ok(repo.delete_commit(branch, commit)?)
+    }
+
     /// The commits an interactive rebase onto `onto` can change; see `Repo::rebase_range`.
     pub fn rebase_range(&self, project: ProjectId, onto: &str) -> Result<RebaseRange> {
         Ok(Repo::open(&self.project(project)?.root)?.rebase_range(onto)?)

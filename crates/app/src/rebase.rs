@@ -1,5 +1,5 @@
-//! "Rebase develop onto this commit" in the Graph's right-click menu. Runs at once, unless it
-//! replaces commits that others may build on: then it asks first.
+//! "Rebase develop onto this commit" and "Delete commit" in the Graph's right-click menu. Runs at once, unless it
+//! replaces commits that others may build on: then it asks first. Deleting always asks.
 
 use crate::reset::Target;
 use crate::state::AppModel;
@@ -39,14 +39,56 @@ pub fn concerns(branch: &str, rewrite: Rewrite, tasks: usize) -> Vec<String> {
             if tasks == 1 { "it" } else { "them" }
         ));
     }
-    if !out.is_empty() {
-        out.push(
-            "\"Undo rebase\" above the Graph takes it back, until the branch moves on or Halyard \
-             quits."
-                .into(),
-        );
-    }
     out
+}
+
+fn undo_hint(what: &str) -> String {
+    format!(
+        "\"Undo {what}\" above the Graph takes it back, until the branch moves on or Halyard quits."
+    )
+}
+
+/// "Delete commit" for a commit of the branch checked out.
+pub fn delete(t: Target, subject: String, window: &mut Window, cx: &mut App) {
+    let model = AppModel::global(cx).read(cx);
+    let read = model.deletion(t.project, t.commit.clone());
+    let tasks = model.tasks_under_way_from(t.project, &t.branch);
+    window
+        .spawn(cx, async move |cx| {
+            let read = read.await;
+            let _ = cx.update(|window, cx| {
+                let mut lines = vec![format!("\u{201c}{subject}\u{201d}")];
+                match read {
+                    // It will be refused, so there is nothing to decide.
+                    Ok(r) if r.dirty => lines.clear(),
+                    Ok(r) => {
+                        lines.push(deletes(&t.branch, r.commits));
+                        lines.extend(concerns(&t.branch, r, tasks));
+                    }
+                    Err(e) => lines.push(format!("Could not check which commits change: {e:#}")),
+                }
+                let title = format!("Delete commit {}?", t.short);
+                ask(title, "Delete", lines, window, cx, move |cx| {
+                    let t = t.clone();
+                    AppModel::global(cx).update(cx, |m, cx| {
+                        m.delete_commit(t.project, t.branch, t.commit, cx)
+                    })
+                });
+            });
+        })
+        .detach();
+}
+
+/// `commits` are those that change, the deleted one included.
+fn deletes(branch: &str, commits: usize) -> String {
+    let after = match commits.saturating_sub(1) {
+        0 => String::new(),
+        1 => " The commit after it is made again without them.".into(),
+        n => format!(" The {n} commits after it are made again without them."),
+    };
+    format!(
+        "Its changes disappear from {branch}.{after} Other branches and tags that have it keep it."
+    )
 }
 
 fn rebase(t: Target, cx: &mut App) {
@@ -58,7 +100,8 @@ fn rebase(t: Target, cx: &mut App) {
 /// Run it: at once if there is nothing to know before, else after a dialog that says it.
 pub fn ask(
     title: String,
-    concerns: Vec<String>,
+    ok: &'static str,
+    mut concerns: Vec<String>,
     window: &mut Window,
     cx: &mut App,
     run: impl Fn(&mut App) + 'static,
@@ -67,6 +110,7 @@ pub fn ask(
         // Later: the caller may be in the middle of updating what `run` updates.
         return cx.defer(run);
     }
+    concerns.push(undo_hint(&ok.to_lowercase()));
     let run = Rc::new(run);
     window.open_alert_dialog(cx, move |alert, _, _| {
         let run = run.clone();
@@ -81,7 +125,7 @@ pub fn ask(
                     .children(concerns.iter().map(|l| div().child(l.clone()))),
             )
             .show_cancel(true)
-            .ok_text("Rebase")
+            .ok_text(ok)
             .ok_variant(ButtonVariant::Danger)
             .on_ok(move |_, _, cx| {
                 run(cx);
@@ -102,7 +146,9 @@ pub fn start(t: Target, window: &mut Window, cx: &mut App) {
             };
             let _ = cx.update(|window, cx| {
                 let title = format!("Rebase {} onto {}?", t.branch, t.short);
-                ask(title, concerns, window, cx, move |cx| rebase(t.clone(), cx));
+                ask(title, "Rebase", concerns, window, cx, move |cx| {
+                    rebase(t.clone(), cx)
+                });
             });
         })
         .detach();
@@ -129,8 +175,11 @@ mod tests {
         assert!(concerns("main", dirty, 1).is_empty());
         let c = concerns("main", rewrite(3, 2), 0);
         assert!(c[0].starts_with("2 commits of main are already on a remote"));
-        assert_eq!(c.len(), 2);
+        assert_eq!(c.len(), 1);
         let c = concerns("main", rewrite(3, 0), 1);
         assert!(c[0].starts_with("1 open task started from main. Merging it later"));
+        assert!(!deletes("main", 1).contains("after it"));
+        assert!(deletes("main", 2).contains("The commit after it is"));
+        assert!(deletes("main", 4).contains("The 3 commits after it are"));
     }
 }

@@ -367,13 +367,21 @@ pub fn bar(
                 "Undo discard"
             } else if r.is_rebase() {
                 "Undo rebase"
+            } else if r.is_delete() {
+                "Undo delete"
             } else {
                 "Undo reset"
             })
             .tooltip(if r.is_discard() {
                 "Bring the discarded changes back".to_string()
             } else {
-                let what = if r.is_rebase() { "rebase" } else { "reset" };
+                let what = if r.is_rebase() {
+                    "rebase"
+                } else if r.is_delete() {
+                    "commit was deleted"
+                } else {
+                    "reset"
+                };
                 format!("Put {} back to {short}, as before the {what}", r.branch)
             })
             .disabled(AppModel::global(cx).read(cx).switching().is_some())

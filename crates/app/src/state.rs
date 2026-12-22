@@ -1486,6 +1486,33 @@ impl AppModel {
         });
     }
 
+    /// Take a commit out of the branch checked out, on a worker thread. Undone like a reset.
+    pub fn delete_commit(
+        &mut self,
+        project: ProjectId,
+        branch: String,
+        commit: String,
+        cx: &mut Context<Self>,
+    ) {
+        let run = move |rt: &Runtime| rt.delete_commit(project, &branch, &commit);
+        self.move_head(project, "Not deleted.", cx, run, move |this, undo| {
+            this.resets.entry(project).or_default().push(undo);
+        });
+    }
+
+    /// See `Runtime::deletion`; on a worker thread.
+    pub fn deletion(
+        &self,
+        project: ProjectId,
+        commit: String,
+    ) -> impl Future<Output = Result<orch_git::Rewrite>> + use<> {
+        let rt = self.rt.clone();
+        let job = self
+            .tokio
+            .spawn_blocking(move || rt.deletion(project, &commit));
+        async move { job.await.map_err(|e| anyhow!("{e}"))? }
+    }
+
     /// See `Runtime::rebase_range`; on a worker thread.
     pub fn rebase_range(
         &self,

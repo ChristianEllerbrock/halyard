@@ -1273,6 +1273,9 @@ impl Render for HistoryPanel {
                         let is_head = checked_out;
                         // A commit the branch has already is no new base for it.
                         let can_rebase = !this.contained.contains(&c.id);
+                        // Not a merge, nor the first commit.
+                        let can_delete = !can_rebase && c.parents.len() == 1;
+                        let subject = c.subject.clone();
                         let tag = crate::tag_dialog::Target {
                             project,
                             commit: c.id.clone(),
@@ -1377,8 +1380,22 @@ impl Render for HistoryPanel {
                                     format!("Reset {} to this commit", reset.branch),
                                     window,
                                     cx,
-                                    move |menu, _, _| crate::reset::menu(menu, &reset),
+                                    {
+                                        let reset = reset.clone();
+                                        move |menu, _, _| crate::reset::menu(menu, &reset)
+                                    },
                                 );
+                                if can_delete {
+                                    let subject = subject.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new("Delete commit\u{2026}")
+                                            .icon(IconName::Trash)
+                                            .on_click(move |_, window, cx| {
+                                                let (t, subject) = (reset.clone(), subject.clone());
+                                                crate::rebase::delete(t, subject, window, cx)
+                                            }),
+                                    );
+                                }
                             }
                             menu
                         })

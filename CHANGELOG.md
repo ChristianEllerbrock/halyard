@@ -3,6 +3,11 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
+## Next build
+
+- **Delete a commit:** right-click a commit of the branch you are on in the Graph. The commits after it stay, without its changes. "Undo delete" takes it back.
+- **Rebase with an older git:** rebasing now also works with git before 2.38, such as the one in Ubuntu 22.04.
+
 ## Build 12 (2026-12-22)
 
 - **Interactive rebase:** right-click a commit in the Graph to rearrange the commits after it: pick, reword, squash or drop each one, and drag them into another order. "Undo rebase" takes it back.

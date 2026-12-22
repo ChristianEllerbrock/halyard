@@ -106,7 +106,7 @@ impl Repo {
             to,
             mode,
             kept,
-            rebased: false,
+            how: How::Reset,
         }))
     }
 
@@ -178,7 +178,15 @@ pub struct ResetUndo {
     /// Mixed: the tree of the index before. Hard: the uncommitted changes as a stash commit that
     /// is not in the stash list; empty if there were none.
     kept: String,
-    rebased: bool,
+    how: How,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum How {
+    Reset,
+    Rebase,
+    /// A commit was deleted.
+    Delete,
 }
 
 impl ResetUndo {
@@ -190,24 +198,28 @@ impl ResetUndo {
             to: head,
             mode: ResetMode::Hard,
             kept,
-            rebased: false,
+            how: How::Reset,
         }
     }
 
-    /// The branch was rebased, with no uncommitted changes.
-    pub(crate) fn rebase(branch: String, from: String, to: String) -> Self {
+    /// The branch got new commits by `how`, with no uncommitted changes.
+    pub(crate) fn rewritten(how: How, branch: String, from: String, to: String) -> Self {
         Self {
             branch,
             from,
             to,
             mode: ResetMode::Hard,
             kept: String::new(),
-            rebased: true,
+            how,
         }
     }
 
     pub fn is_rebase(&self) -> bool {
-        self.rebased
+        self.how == How::Rebase
+    }
+
+    pub fn is_delete(&self) -> bool {
+        self.how == How::Delete
     }
 
     /// Only uncommitted changes were discarded; the branch stayed where it is.
