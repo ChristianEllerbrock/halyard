@@ -12,6 +12,7 @@ mod layout;
 mod links;
 mod note_dialog;
 mod panels;
+mod rebase;
 mod reset;
 mod run_clock;
 mod settings_dialog;
@@ -117,6 +118,7 @@ gpui_kit::assets::icon_assets!(
         CircleAlert,
         CircleCheck,
         Clock,
+        Cloud,
         Code,
         Columns2,
         FileDiff,
@@ -126,9 +128,12 @@ gpui_kit::assets::icon_assets!(
         FolderSearch,
         FolderPlus,
         GitBranch,
+        GitBranchPlus,
         GitCommitHorizontal,
         GitGraph,
         GitMerge,
+        GitPullRequestArrow,
+        Laptop,
         Layers,
         List,
         ListTodo,

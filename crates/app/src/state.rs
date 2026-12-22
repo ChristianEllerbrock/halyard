@@ -1447,8 +1447,12 @@ impl AppModel {
         to: orch_git::SwitchTo,
         cx: &mut Context<Self>,
     ) {
+        let failed = match to {
+            orch_git::SwitchTo::New(_) | orch_git::SwitchTo::NewAt { .. } => "Branch not created.",
+            _ => "Not switched.",
+        };
         let run = move |rt: &Runtime| rt.switch_branch(project, &to);
-        self.move_head(project, "Not switched.", cx, run, |_, _| {});
+        self.move_head(project, failed, cx, run, |_, _| {});
     }
 
     /// Move the branch checked out in the project folder to a commit, on a worker thread.
@@ -1464,6 +1468,42 @@ impl AppModel {
         self.move_head(project, "Not reset.", cx, run, move |this, undo| {
             this.resets.entry(project).or_default().extend(undo);
         });
+    }
+
+    /// Rebase the branch checked out in the project folder, on a worker thread. Undone like a reset.
+    pub fn rebase_branch(
+        &mut self,
+        project: ProjectId,
+        branch: String,
+        commit: String,
+        cx: &mut Context<Self>,
+    ) {
+        let run = move |rt: &Runtime| rt.rebase_branch(project, &branch, &commit);
+        self.move_head(project, "Not rebased.", cx, run, move |this, undo| {
+            this.resets.entry(project).or_default().push(undo);
+        });
+    }
+
+    /// See `Runtime::rewrite`; on a worker thread.
+    pub fn rewrite(
+        &self,
+        project: ProjectId,
+        commit: String,
+    ) -> impl Future<Output = Result<orch_git::Rewrite>> + use<> {
+        let rt = self.rt.clone();
+        let job = self
+            .tokio
+            .spawn_blocking(move || rt.rewrite(project, &commit));
+        async move { job.await.map_err(|e| anyhow!("{e}"))? }
+    }
+
+    /// How many tasks have work that started from `branch` and is not merged yet.
+    pub fn tasks_under_way_from(&self, project: ProjectId, branch: &str) -> usize {
+        self.tasks_of(project)
+            .into_iter()
+            .filter(|t| matches!(t.state, TaskState::Running | TaskState::Review))
+            .filter(|t| t.base.as_deref() == Some(branch))
+            .count()
     }
 
     /// The second half of a pull, after the fetch (`fetch.rs`), on a worker thread.

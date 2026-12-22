@@ -347,13 +347,16 @@ pub fn bar(
             .icon(IconName::Undo2)
             .label(if r.is_discard() {
                 "Undo discard"
+            } else if r.is_rebase() {
+                "Undo rebase"
             } else {
                 "Undo reset"
             })
             .tooltip(if r.is_discard() {
                 "Bring the discarded changes back".to_string()
             } else {
-                format!("Put {} back to {short}, as before the reset", r.branch)
+                let what = if r.is_rebase() { "rebase" } else { "reset" };
+                format!("Put {} back to {short}, as before the {what}", r.branch)
             })
             .disabled(AppModel::global(cx).read(cx).switching().is_some())
             .on_click(move |_, _, cx| {

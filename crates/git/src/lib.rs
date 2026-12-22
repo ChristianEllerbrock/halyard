@@ -3,6 +3,7 @@
 mod branches;
 mod fetch;
 mod history;
+mod rebase;
 mod staging;
 mod sync;
 mod tags;
@@ -10,6 +11,7 @@ mod tags;
 pub use branches::{Branches, ResetMode, ResetUndo, SwitchTo};
 pub use fetch::{FetchError, FetchInfo};
 pub use history::{CommitDetails, Comparison, FileChange, GraphCommit, RefKind, RefLabel};
+pub use rebase::Rewrite;
 pub use staging::{LastCommit, WorkingState};
 pub use sync::{PushTo, Sync};
 

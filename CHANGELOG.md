@@ -3,6 +3,12 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
+## Build 11 (2026-12-22)
+
+- **Local and remote branches in one label:** when a branch and its remote one are on the same commit, the Graph shows the name once. A laptop icon means the branch is on this computer, a cloud that it is on the remote.
+- **Create a branch at any commit:** right-click it in the Graph, choose "Create branch here" and type the name at the left of its row. The new branch is checked out at once.
+- **Rebase:** right-click a commit in the Graph to rebase the branch you are on onto it. It asks first if that replaces commits you have pushed already. With conflicts everything stays as it was, and "Undo rebase" above the Graph takes it back.
+
 ## Build 10 (2026-12-22)
 
 - **Tags:** right-click a commit in the Graph to create a tag there, with a message if you want an annotated one, and to push it in the same step. A tag that exists already can be pushed from the same menu.

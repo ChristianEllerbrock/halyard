@@ -19,7 +19,9 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::Theme;
 use gpui_kit::component::dock::Panel;
 use gpui_kit::component::hover_card::HoverCard;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     Anchor, App, AppContext as _, ClickEvent, Context, Div, DragMoveEvent, ElementId, Entity,
@@ -30,6 +32,7 @@ use gpui_kit::gpui::{
 };
 use orch_core::model::{ProjectId, TaskId};
 use orch_git::{FetchInfo, FileChange, GraphCommit, RefKind, RefLabel, Repo, SwitchTo};
+use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
@@ -40,6 +43,9 @@ const LANE_W: f32 = 18.;
 const AVATAR: f32 = 20.;
 /// How much of the branch color is behind a branch or tag that is not checked out.
 const REF_TINT: f32 = 0.35;
+/// The width of the field for the name of a new branch, unless its column is wider, and the least.
+const NAME_W: f32 = 220.;
+const NAME_MIN_W: f32 = 140.;
 const MAX_LANES: usize = 12;
 const MAX_COMMITS: usize = 1000;
 const WIP_ID: &str = "WIP";
@@ -68,6 +74,27 @@ fn with_wip(commits: &[GraphCommit], wip: bool) -> Vec<(String, Vec<String>)> {
     out
 }
 
+/// The commits that the one checked out contains, itself included. Newer ones come first in
+/// `commits`, so one pass finds them.
+fn contained(commits: &[GraphCommit]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for c in commits {
+        let head = c.refs.iter().any(|r| {
+            matches!(
+                r.kind,
+                RefKind::Local { current: true } | RefKind::DetachedHead
+            )
+        });
+        if head {
+            out.insert(c.id.clone());
+        }
+        if out.contains(&c.id) {
+            out.extend(c.parents.iter().cloned());
+        }
+    }
+    out
+}
+
 /// The branches of a commit that can be checked out. A remote branch counts only without a
 /// local one of its name: that one may be at another commit.
 fn checkouts(refs: &[RefLabel], commits: &[GraphCommit]) -> Vec<(String, SwitchTo)> {
@@ -93,6 +120,23 @@ fn checkouts(refs: &[RefLabel], commits: &[GraphCommit]) -> Vec<(String, SwitchT
                 return None;
             }
             Some((r.name.clone(), to))
+        })
+        .collect()
+}
+
+/// The labels of a commit, each with the remote branches of the same name that are there too: a
+/// branch and its `origin/` one are shown as one.
+fn with_remotes(refs: &[RefLabel]) -> Vec<(RefLabel, Vec<String>)> {
+    let local = |r: &RefLabel| matches!(r.kind, RefKind::Local { .. });
+    let of = |remote: &RefLabel, name: &str| {
+        remote.kind == RefKind::Remote
+            && remote.name.split_once('/').is_some_and(|(_, n)| n == name)
+    };
+    refs.iter()
+        .filter(|r| !refs.iter().any(|l| local(l) && of(r, &l.name)))
+        .map(|r| {
+            let remotes = refs.iter().filter(|o| local(r) && of(o, &r.name));
+            (r.clone(), remotes.map(|o| o.name.clone()).collect())
         })
         .collect()
 }
@@ -167,6 +211,16 @@ enum Load {
     Ready,
 }
 
+/// The field for the name of a branch to create, at the left of its commit's row.
+struct NewBranch {
+    commit: String,
+    name: Entity<InputState>,
+    /// Being created.
+    busy: bool,
+    /// The last try failed; the bar above the table says why.
+    failed: bool,
+}
+
 pub struct HistoryPanel {
     model: Entity<AppModel>,
     project: ProjectId,
@@ -174,6 +228,8 @@ pub struct HistoryPanel {
     scroll: UniformListScrollHandle,
     load: Load,
     commits: Vec<GraphCommit>,
+    /// The commits of the branch checked out, among `commits`.
+    contained: HashSet<String>,
     wip: Vec<FileChange>,
     /// Layout of `with_wip(commits, !wip.is_empty())`.
     rows: Vec<Row>,
@@ -186,6 +242,7 @@ pub struct HistoryPanel {
     in_center: bool,
     /// The commit selected before a second one was added to compare them.
     first: Option<String>,
+    new_branch: Option<NewBranch>,
     _poll: Task<()>,
 }
 
@@ -226,8 +283,10 @@ impl HistoryPanel {
             cx,
         );
         self.project = project;
+        self.new_branch = None;
         self.load = Load::Loading;
         self.commits.clear();
+        self.contained.clear();
         self.wip.clear();
         self.rows.clear();
         self.fingerprint = None;
@@ -237,28 +296,36 @@ impl HistoryPanel {
         cx.notify();
     }
 
-    pub fn new(project: ProjectId, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(project: ProjectId, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = AppModel::global(cx);
         cx.observe(&Avatars::global(cx), |_, _, cx| cx.notify())
             .detach();
         cx.observe(&Fetcher::global(cx), |_, _, cx| cx.notify())
             .detach();
-        cx.subscribe(&model, |this, _, ev: &ModelEvent, cx| match ev {
-            ModelEvent::SelectionChanged => {
-                // Two were clicked here: the list must not jump to one of them.
-                let two = matches!(
-                    this.model.read(cx).selected_commit(),
-                    Some(s) if matches!(s.rev, HistoryRev::Compare { .. })
-                );
-                if let Some(ix) = this.selected_index(cx).filter(|_| !two) {
-                    this.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        cx.subscribe_in(
+            &model,
+            window,
+            |this, _, ev: &ModelEvent, window, cx| match ev {
+                ModelEvent::SelectionChanged => {
+                    // Two were clicked here: the list must not jump to one of them.
+                    let two = matches!(
+                        this.model.read(cx).selected_commit(),
+                        Some(s) if matches!(s.rev, HistoryRev::Compare { .. })
+                    );
+                    if let Some(ix) = this.selected_index(cx).filter(|_| !two) {
+                        this.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+                    }
+                    cx.notify();
                 }
-                cx.notify();
-            }
-            ModelEvent::RepoChanged(p) if *p == this.project => this.reload(cx),
-            ModelEvent::GraphColumnsChanged | ModelEvent::BranchSwitch => cx.notify(),
-            _ => {}
-        })
+                ModelEvent::RepoChanged(p) if *p == this.project => this.reload(cx),
+                ModelEvent::BranchSwitch => {
+                    this.branch_created(window, cx);
+                    cx.notify();
+                }
+                ModelEvent::GraphColumnsChanged => cx.notify(),
+                _ => {}
+            },
+        )
         .detach();
         let poll = cx.spawn(async move |this, cx| {
             loop {
@@ -271,12 +338,14 @@ impl HistoryPanel {
         let mut this = Self {
             in_center: true,
             first: None,
+            new_branch: None,
             model,
             project,
             focus_handle: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             load: Load::Loading,
             commits: Vec::new(),
+            contained: HashSet::new(),
             wip: Vec::new(),
             rows: Vec::new(),
             fingerprint: None,
@@ -322,6 +391,7 @@ impl HistoryPanel {
                             this.rows = graph::layout(
                                 list.iter().map(|(id, p)| (id.as_str(), p.as_slice())),
                             );
+                            this.contained = contained(&commits);
                             this.commits = commits;
                             this.wip = wip;
                             this.fingerprint = Some(fp);
@@ -393,7 +463,85 @@ impl HistoryPanel {
         });
     }
 
+    /// "Create branch here": ask for the name in the commit's row.
+    fn ask_new_branch(&mut self, commit: String, window: &mut Window, cx: &mut Context<Self>) {
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Enter branch name"));
+        cx.subscribe_in(&name, window, |this, name, ev: &InputEvent, window, cx| {
+            // One that was opened before.
+            if this.new_branch.as_ref().is_none_or(|n| n.name != *name) {
+                return;
+            }
+            match ev {
+                InputEvent::PressEnter { .. } => this.create_branch(window, cx),
+                // A click elsewhere cancels, but not a look into another app.
+                InputEvent::Blur if window.is_window_active() => this.close_new_branch(cx),
+                _ => {}
+            }
+        })
+        .detach();
+        self.new_branch = Some(NewBranch {
+            commit,
+            name: name.clone(),
+            busy: false,
+            failed: false,
+        });
+        cx.notify();
+        // At once: the menu gives the focus back as it closes, unless it has moved on by then.
+        window.focus(&name.focus_handle(cx), cx);
+    }
+
+    fn create_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(new) = &mut self.new_branch else {
+            return;
+        };
+        let name = new.name.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.close_new_branch(cx);
+            return window.focus(&self.focus_handle, cx);
+        }
+        if new.busy || self.model.read(cx).switching().is_some() {
+            return;
+        }
+        new.busy = true;
+        let commit = new.commit.clone();
+        let project = self.project;
+        self.model.update(cx, |m, cx| {
+            m.switch_branch(project, SwitchTo::NewAt { name, commit }, cx)
+        });
+    }
+
+    /// After a switch: close the field if that created its branch, else leave it for another try.
+    fn branch_created(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        let Some(new) = self.new_branch.as_mut().filter(|n| n.busy) else {
+            return;
+        };
+        if model.switching().is_some() {
+            return;
+        }
+        new.busy = false;
+        new.failed = model.switch_error(self.project).is_some();
+        if !new.failed {
+            self.new_branch = None;
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    fn close_new_branch(&mut self, cx: &mut Context<Self>) {
+        if self.new_branch.as_ref().is_some_and(|n| n.busy) {
+            return;
+        }
+        if self.new_branch.take().is_some_and(|n| n.failed) {
+            self.model.update(cx, |m, cx| m.dismiss_switch_error(cx));
+        }
+        cx.notify();
+    }
+
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        // The arrow keys belong to the field while it is open.
+        if self.new_branch.is_some() {
+            return;
+        }
         let count = self.rows.len();
         if count == 0 {
             return;
@@ -480,6 +628,8 @@ fn lane_x(col: usize) -> f32 {
 #[derive(Clone)]
 struct RefPill {
     label: RefLabel,
+    /// The remote branches it stands for besides a local one.
+    remotes: Vec<String>,
     /// The task of a task branch, and what the pill says instead of the branch's name.
     task: Option<(TaskId, String)>,
     /// What a double-click checks out.
@@ -498,10 +648,24 @@ impl RefPill {
         let text = match (&self.task, &self.label.kind) {
             (Some((_, title)), _) => title.clone(),
             (None, RefKind::DetachedHead) => "HEAD".into(),
+            // The cloud says that it is there; another remote keeps its name.
+            (None, RefKind::Remote) => {
+                let name = &self.label.name;
+                name.strip_prefix("origin/").unwrap_or(name).to_string()
+            }
             (None, _) => self.label.name.clone(),
         };
+        let is_local = matches!(self.label.kind, RefKind::Local { .. });
+        let on_remote = self.label.kind == RefKind::Remote || !self.remotes.is_empty();
+        let names: Vec<&str> = std::iter::once(&self.label.name)
+            .chain(&self.remotes)
+            .map(String::as_str)
+            .collect();
+        let names = SharedString::from(names.join(", "));
+        let icon = |i: IconName| Icon::new(i).xsmall().flex_none();
         div()
             .id(id)
+            .tooltip(move |window, cx| Tooltip::new(names.clone()).build(window, cx))
             .flex()
             .items_center()
             .gap_1()
@@ -526,7 +690,12 @@ impl RefPill {
                 RefKind::Tag => d.child("\u{25c6}"),
                 _ => d,
             })
-            .child(div().truncate().child(text))
+            .child(div().min_w_0().truncate().child(text))
+            // Where the branch is, as in GitKraken. A task's branch is always here.
+            .when(is_local && self.task.is_none(), |d| {
+                d.child(icon(IconName::Laptop))
+            })
+            .when(on_remote, |d| d.child(icon(IconName::Cloud)))
             .map(|d| match (self.task, self.to) {
                 (Some((task, _)), _) => d.cursor_pointer().on_click(move |_, _, cx| {
                     cx.stop_propagation();
@@ -843,8 +1012,9 @@ impl Render for HistoryPanel {
                             .flat_map(|c| &c.refs)
                             .find(|r| r.kind == RefKind::Local { current: true })
                             .map(|r| r.name.clone());
-                        let pill = |r: &RefLabel| RefPill {
+                        let pill = |(r, remotes): &(RefLabel, Vec<String>)| RefPill {
                             label: r.clone(),
+                            remotes: remotes.clone(),
                             task: matches!(r.kind, RefKind::Local { .. })
                                 .then(|| model.task_for_branch(project, &r.name))
                                 .flatten()
@@ -856,7 +1026,7 @@ impl Render for HistoryPanel {
                             color,
                             project,
                         };
-                        if let Some((first, more)) = refs.split_first() {
+                        if let Some((first, more)) = with_remotes(refs).split_first() {
                             pills = pills.child(pill(first).render(("ref", ix), &theme));
                             if let Some(c) = commit.as_ref().filter(|_| !more.is_empty()) {
                                 let more: Vec<RefPill> = more.iter().map(pill).collect();
@@ -1011,6 +1181,33 @@ impl Render for HistoryPanel {
                             })
                             .collect();
 
+                        let new = this.new_branch.as_ref();
+                        let new = new.filter(|n| commit.as_ref().is_some_and(|c| c.id == n.commit));
+                        // Over the row, so that a narrow or hidden column does not matter.
+                        let name_field = new.map(|n| {
+                            let shown = |c| if cols.shown(c) { cols.width(c, gw) } else { 0. };
+                            let refs = shown(Column::Refs);
+                            // The message stays readable, if that leaves enough room to type.
+                            let free = NAME_W.min(refs + shown(Column::Graph)).max(NAME_MIN_W);
+                            div()
+                                .absolute()
+                                .left(zpx(4.))
+                                .top_0()
+                                .h_full()
+                                .w(zpx(refs.max(free) - 6.))
+                                .flex()
+                                .items_center()
+                                .occlude()
+                                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                    if ev.keystroke.key == "escape" {
+                                        this.close_new_branch(cx);
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.stop_propagation();
+                                    }
+                                }))
+                                .child(Input::new(&n.name).small().bg(theme.background))
+                        });
+
                         let hover = theme.list_hover;
                         let is_selected = selected.0 == Some(ix) || selected.1 == Some(ix);
                         let line = div()
@@ -1024,7 +1221,9 @@ impl Render for HistoryPanel {
                             .when(is_selected, |e| e.bg(selection_bg(&theme)))
                             .when(!is_selected, |e| e.hover(move |s| s.bg(hover)))
                             .pr(zpx(6.))
+                            .relative()
                             .children(cells)
+                            .children(name_field)
                             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                 window.focus(&this.focus_handle, cx);
                                 let keys = ev.modifiers();
@@ -1051,6 +1250,8 @@ impl Render for HistoryPanel {
                             commit: c.id.clone(),
                             short: c.short.clone(),
                         });
+                        // A commit the branch has already is no new base for it.
+                        let can_rebase = !this.contained.contains(&c.id);
                         let tag = crate::tag_dialog::Target {
                             project,
                             commit: c.id.clone(),
@@ -1068,6 +1269,7 @@ impl Render for HistoryPanel {
                             (name, c.id.clone(), cx.entity().downgrade())
                         });
                         let about = (c.id, c.short, c.subject);
+                        let graph = cx.entity().downgrade();
                         line.context_menu(move |mut menu, window, cx| {
                             let about = about.clone();
                             menu = menu.item(
@@ -1102,9 +1304,35 @@ impl Render for HistoryPanel {
                                         }),
                                 );
                             }
-                            menu = crate::tag_dialog::menu(menu.separator(), &tag, &tags);
+                            let (graph, commit) = (graph.clone(), tag.commit.clone());
+                            menu = menu.separator().item(
+                                PopupMenuItem::new("Create branch here")
+                                    .icon(IconName::GitBranchPlus)
+                                    .on_click(move |_, window, cx| {
+                                        let commit = commit.clone();
+                                        let _ = graph.update(cx, |this, cx| {
+                                            this.ask_new_branch(commit, window, cx)
+                                        });
+                                    }),
+                            );
+                            menu = crate::tag_dialog::menu(menu, &tag, &tags);
                             if let Some(reset) = reset.clone() {
-                                menu = menu.separator().submenu_with_icon(
+                                menu = menu.separator();
+                                if can_rebase {
+                                    let to = reset.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(format!(
+                                                "Rebase {} onto this commit",
+                                                to.branch
+                                            ))
+                                            .icon(IconName::GitPullRequestArrow)
+                                            .on_click(move |_, window, cx| {
+                                                crate::rebase::start(to.clone(), window, cx)
+                                            }),
+                                        );
+                                }
+                                menu = menu.submenu_with_icon(
                                     Some(IconName::RotateCcw.into()),
                                     format!("Reset {} to this commit", reset.branch),
                                     window,
@@ -1260,6 +1488,56 @@ mod tests {
             added: None,
             removed: None,
         }
+    }
+
+    #[test]
+    fn knows_the_commits_of_the_branch_checked_out() {
+        let main = RefLabel {
+            name: "main".into(),
+            kind: RefKind::Local { current: true },
+        };
+        // d is on another branch; m merges b and c.
+        let commits = [
+            commit("d", &["a"], vec![]),
+            commit("m", &["b", "c"], vec![main]),
+            commit("c", &["a"], vec![]),
+            commit("b", &["a"], vec![]),
+            commit("a", &[], vec![]),
+        ];
+        let mut ids: Vec<_> = contained(&commits).into_iter().collect();
+        ids.sort();
+        assert_eq!(ids, ["a", "b", "c", "m"]);
+    }
+
+    #[test]
+    fn a_branch_and_its_remote_one_are_one_label() {
+        let r = |name: &str, kind| RefLabel {
+            name: name.into(),
+            kind,
+        };
+        let refs = [
+            r("main", RefKind::Local { current: true }),
+            r("feature/x", RefKind::Local { current: false }),
+            r("origin/feature/x", RefKind::Remote),
+            r("origin/main", RefKind::Remote),
+            r("origin/other", RefKind::Remote),
+            r("upstream/main", RefKind::Remote),
+            r("main", RefKind::Tag),
+        ];
+        let shown: Vec<_> = with_remotes(&refs)
+            .into_iter()
+            .map(|(l, remotes)| (l.name, remotes.join(" ")))
+            .collect();
+        let shown: Vec<_> = shown.iter().map(|(a, b)| (&a[..], &b[..])).collect();
+        assert_eq!(
+            shown,
+            [
+                ("main", "origin/main upstream/main"),
+                ("feature/x", "origin/feature/x"),
+                ("origin/other", ""),
+                ("main", ""),
+            ]
+        );
     }
 
     #[test]

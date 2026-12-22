@@ -759,6 +759,32 @@ fn lists_and_switches_branches() {
     assert!(r.switch(&SwitchTo::Local("feature/x".into())).is_err());
     assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "mine\n");
     assert!(r.switch(&SwitchTo::New("not valid".into())).is_err());
+    fs::remove_file(dir.join("b.txt")).unwrap();
+
+    // A new branch at an older commit.
+    let first = r.head_commit().unwrap();
+    fs::write(dir.join("c.txt"), "c\n").unwrap();
+    let second = r.commit_all(&dir, "c").unwrap().unwrap();
+    let at = |name: &str| {
+        r.switch(&SwitchTo::NewAt {
+            name: name.into(),
+            commit: first.clone(),
+        })
+        .map_err(|e| e.to_string())
+    };
+    assert!(at("main").unwrap_err().contains("already a branch"));
+    assert!(at("a b").unwrap_err().contains("can't be the name"));
+    // Refused too when it would overwrite a change; then there is no branch either.
+    fs::write(dir.join("c.txt"), "mine\n").unwrap();
+    assert!(at("early").is_err());
+    assert_eq!(r.branches().unwrap().current.as_deref(), Some("main"));
+    assert!(!r.branches().unwrap().local.contains(&"early".to_string()));
+    fs::write(dir.join("c.txt"), "c\n").unwrap();
+    at("early").unwrap();
+    assert_eq!(r.head_commit().unwrap(), first);
+    assert_eq!(r.branches().unwrap().current.as_deref(), Some("early"));
+    r.switch(&SwitchTo::Local(main.clone())).unwrap();
+    assert_eq!(r.head_commit().unwrap(), second);
 
     sh(&dir, &["checkout", "-q", "--detach"]);
     assert_eq!(r.branches().unwrap().current, None);
@@ -1103,6 +1129,74 @@ fn pulls_by_fast_forward_merge_or_rebase() {
             .contains("under way")
     );
     assert!(repo.root().join(".git/MERGE_HEAD").exists());
+}
+
+#[test]
+fn rebases_the_current_branch_onto_a_commit() {
+    let (_t, repo, _) = with_remote();
+    let first = repo.head_commit().unwrap();
+    // Two commits on main, two on the branch; the first of those is pushed.
+    sh(repo.root(), &["switch", "-q", "-c", "feature"]);
+    commit_file(&repo, "f1.txt", "1\n");
+    repo.push("feature").unwrap();
+    sh(repo.root(), &["branch", "middle"]);
+    let middle = repo.head_commit().unwrap();
+    commit_file(&repo, "f2.txt", "2\n");
+    let before = repo.head_commit().unwrap();
+    sh(repo.root(), &["switch", "-q", "main"]);
+    commit_file(&repo, "m.txt", "m\n");
+    let base = repo.head_commit().unwrap();
+    commit_file(&repo, "f2.txt", "other\n");
+    let conflicting = repo.head_commit().unwrap();
+    sh(repo.root(), &["switch", "-q", "feature"]);
+    sh(repo.root(), &["config", "rebase.updateRefs", "true"]);
+
+    let rewrite = repo.rewrite(&base).unwrap();
+    assert_eq!((rewrite.commits, rewrite.pushed), (2, 1));
+
+    // Refused: another branch, a commit it has already, uncommitted changes.
+    let refused = |branch: &str, commit: &str, why: &str| {
+        let e = repo.rebase(branch, commit).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+        assert_eq!(repo.head_commit().unwrap(), before);
+        assert_eq!(repo.current_branch().unwrap(), "feature");
+    };
+    refused("main", &base, "checked out");
+    refused("feature", &first, "already contains");
+    fs::write(repo.root().join("f1.txt"), "draft\n").unwrap();
+    refused("feature", &base, "uncommitted changes");
+    fs::write(repo.root().join("f1.txt"), "1\n").unwrap();
+
+    // A conflict in the second commit leaves everything as it was.
+    refused("feature", &conflicting, "in f2.txt");
+    assert!(repo.working_changes().unwrap().is_empty());
+
+    // A file git does not know stays.
+    fs::write(repo.root().join("new.txt"), "new\n").unwrap();
+    let undo = repo.rebase("feature", &base).unwrap();
+    assert!(undo.is_rebase() && !undo.is_discard());
+    assert_eq!(repo.commits_after(&base).unwrap(), 2);
+    assert_eq!(repo.rewrite(&base).unwrap().pushed, 0);
+    for f in ["f1.txt", "f2.txt", "m.txt", "new.txt"] {
+        assert!(repo.root().join(f).exists(), "{f}");
+    }
+    let out = Command::new("git")
+        .current_dir(repo.root())
+        .args(["rev-parse", "middle"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), middle);
+
+    repo.undo_reset(&undo).unwrap();
+    assert_eq!(repo.head_commit().unwrap(), before);
+    assert!(!repo.root().join("m.txt").exists());
+    assert!(repo.root().join("new.txt").exists());
+
+    // Without commits of its own the branch just moves forward.
+    sh(repo.root(), &["switch", "-q", "-c", "behind", &first]);
+    assert_eq!(repo.rewrite(&base).unwrap(), Default::default());
+    repo.rebase("behind", &base).unwrap();
+    assert_eq!(repo.head_commit().unwrap(), base);
 }
 
 #[test]

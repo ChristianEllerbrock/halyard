@@ -168,20 +168,7 @@ impl Repo {
     pub fn merge_upstream(&self, branch: &str) -> Result<()> {
         self.check_branch(branch)?;
         let run = |args: &[&str]| git(self.root(), args).map(|s| s.trim().to_string());
-        // Aborting below must never end something the user began.
-        for name in [
-            "MERGE_HEAD",
-            "CHERRY_PICK_HEAD",
-            "rebase-merge",
-            "rebase-apply",
-        ] {
-            let path = run(&["rev-parse", "--git-path", name])?;
-            if self.root().join(path).exists() {
-                return Err(GitError::Refused(
-                    "A merge or rebase is under way here. Finish or abort it first.".into(),
-                ));
-            }
-        }
+        self.check_nothing_under_way()?;
         let set = |key: &str| run(&["config", key]).unwrap_or_default();
         let ahead = run(&["rev-list", "--count", "@{upstream}..HEAD", "--"])? != "0";
         let own = set(&format!("branch.{branch}.rebase"));
@@ -208,16 +195,14 @@ impl Repo {
             ),
         };
         let Err(e) = run(args) else { return Ok(()) };
-        let files = run(&["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
-        // Fails when git refused before it began; then there is nothing to put back.
-        let _ = run(&abort);
+        let files = self.abort(&abort);
         if files.is_empty() {
             return Err(e);
         }
         Err(GitError::Refused(format!(
             "Your commits and those of the remote conflict in {}. Everything is as before; pull \
              in the shell to solve it.",
-            files.lines().collect::<Vec<_>>().join(", ")
+            files.join(", ")
         )))
     }
 }
