@@ -759,6 +759,32 @@ fn lists_and_switches_branches() {
     assert!(r.switch(&SwitchTo::Local("feature/x".into())).is_err());
     assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "mine\n");
     assert!(r.switch(&SwitchTo::New("not valid".into())).is_err());
+    fs::remove_file(dir.join("b.txt")).unwrap();
+
+    // A new branch at an older commit.
+    let first = r.head_commit().unwrap();
+    fs::write(dir.join("c.txt"), "c\n").unwrap();
+    let second = r.commit_all(&dir, "c").unwrap().unwrap();
+    let at = |name: &str| {
+        r.switch(&SwitchTo::NewAt {
+            name: name.into(),
+            commit: first.clone(),
+        })
+        .map_err(|e| e.to_string())
+    };
+    assert!(at("main").unwrap_err().contains("already a branch"));
+    assert!(at("a b").unwrap_err().contains("can't be the name"));
+    // Refused too when it would overwrite a change; then there is no branch either.
+    fs::write(dir.join("c.txt"), "mine\n").unwrap();
+    assert!(at("early").is_err());
+    assert_eq!(r.branches().unwrap().current.as_deref(), Some("main"));
+    assert!(!r.branches().unwrap().local.contains(&"early".to_string()));
+    fs::write(dir.join("c.txt"), "c\n").unwrap();
+    at("early").unwrap();
+    assert_eq!(r.head_commit().unwrap(), first);
+    assert_eq!(r.branches().unwrap().current.as_deref(), Some("early"));
+    r.switch(&SwitchTo::Local(main.clone())).unwrap();
+    assert_eq!(r.head_commit().unwrap(), second);
 
     sh(&dir, &["checkout", "-q", "--detach"]);
     assert_eq!(r.branches().unwrap().current, None);

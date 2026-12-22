@@ -127,6 +127,7 @@ gpui_kit::assets::icon_assets!(
         FolderSearch,
         FolderPlus,
         GitBranch,
+        GitBranchPlus,
         GitCommitHorizontal,
         GitGraph,
         GitMerge,

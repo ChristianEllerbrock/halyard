@@ -1447,8 +1447,12 @@ impl AppModel {
         to: orch_git::SwitchTo,
         cx: &mut Context<Self>,
     ) {
+        let failed = match to {
+            orch_git::SwitchTo::New(_) | orch_git::SwitchTo::NewAt { .. } => "Branch not created.",
+            _ => "Not switched.",
+        };
         let run = move |rt: &Runtime| rt.switch_branch(project, &to);
-        self.move_head(project, "Not switched.", cx, run, |_, _| {});
+        self.move_head(project, failed, cx, run, |_, _| {});
     }
 
     /// Move the branch checked out in the project folder to a commit, on a worker thread.

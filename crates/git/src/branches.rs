@@ -19,6 +19,11 @@ pub enum SwitchTo {
     Remote(String),
     /// A new branch at the current commit.
     New(String),
+    /// A new branch at another commit.
+    NewAt {
+        name: String,
+        commit: String,
+    },
 }
 
 impl Repo {
@@ -61,10 +66,14 @@ impl Repo {
     /// Check out another branch in the main working tree. Uncommitted changes come along; git
     /// refuses when the switch would overwrite them.
     pub fn switch(&self, to: &SwitchTo) -> Result<()> {
+        if let SwitchTo::New(name) | SwitchTo::NewAt { name, .. } = to {
+            self.check_new_name("branch", "refs/heads/", name)?;
+        }
         let args = match to {
             SwitchTo::Local(b) => vec!["switch", "--no-guess", b],
             SwitchTo::Remote(b) => vec!["switch", "--track", b],
             SwitchTo::New(b) => vec!["switch", "-c", b],
+            SwitchTo::NewAt { name, commit } => vec!["switch", "-c", name, commit],
         };
         git(self.root(), &args)?;
         Ok(())

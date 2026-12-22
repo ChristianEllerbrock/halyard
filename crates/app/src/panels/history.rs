@@ -19,6 +19,7 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::Theme;
 use gpui_kit::component::dock::Panel;
 use gpui_kit::component::hover_card::HoverCard;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
@@ -41,6 +42,9 @@ const LANE_W: f32 = 18.;
 const AVATAR: f32 = 20.;
 /// How much of the branch color is behind a branch or tag that is not checked out.
 const REF_TINT: f32 = 0.35;
+/// The width of the field for the name of a new branch, unless its column is wider, and the least.
+const NAME_W: f32 = 220.;
+const NAME_MIN_W: f32 = 140.;
 const MAX_LANES: usize = 12;
 const MAX_COMMITS: usize = 1000;
 const WIP_ID: &str = "WIP";
@@ -189,6 +193,16 @@ enum Load {
     Ready,
 }
 
+/// The field for the name of a branch to create, at the left of its commit's row.
+struct NewBranch {
+    commit: String,
+    name: Entity<InputState>,
+    /// Being created.
+    busy: bool,
+    /// The last try failed; the bar above the table says why.
+    failed: bool,
+}
+
 pub struct HistoryPanel {
     model: Entity<AppModel>,
     project: ProjectId,
@@ -210,6 +224,7 @@ pub struct HistoryPanel {
     in_center: bool,
     /// The commit selected before a second one was added to compare them.
     first: Option<String>,
+    new_branch: Option<NewBranch>,
     _poll: Task<()>,
 }
 
@@ -250,6 +265,7 @@ impl HistoryPanel {
             cx,
         );
         self.project = project;
+        self.new_branch = None;
         self.load = Load::Loading;
         self.commits.clear();
         self.contained.clear();
@@ -262,28 +278,36 @@ impl HistoryPanel {
         cx.notify();
     }
 
-    pub fn new(project: ProjectId, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(project: ProjectId, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = AppModel::global(cx);
         cx.observe(&Avatars::global(cx), |_, _, cx| cx.notify())
             .detach();
         cx.observe(&Fetcher::global(cx), |_, _, cx| cx.notify())
             .detach();
-        cx.subscribe(&model, |this, _, ev: &ModelEvent, cx| match ev {
-            ModelEvent::SelectionChanged => {
-                // Two were clicked here: the list must not jump to one of them.
-                let two = matches!(
-                    this.model.read(cx).selected_commit(),
-                    Some(s) if matches!(s.rev, HistoryRev::Compare { .. })
-                );
-                if let Some(ix) = this.selected_index(cx).filter(|_| !two) {
-                    this.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        cx.subscribe_in(
+            &model,
+            window,
+            |this, _, ev: &ModelEvent, window, cx| match ev {
+                ModelEvent::SelectionChanged => {
+                    // Two were clicked here: the list must not jump to one of them.
+                    let two = matches!(
+                        this.model.read(cx).selected_commit(),
+                        Some(s) if matches!(s.rev, HistoryRev::Compare { .. })
+                    );
+                    if let Some(ix) = this.selected_index(cx).filter(|_| !two) {
+                        this.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+                    }
+                    cx.notify();
                 }
-                cx.notify();
-            }
-            ModelEvent::RepoChanged(p) if *p == this.project => this.reload(cx),
-            ModelEvent::GraphColumnsChanged | ModelEvent::BranchSwitch => cx.notify(),
-            _ => {}
-        })
+                ModelEvent::RepoChanged(p) if *p == this.project => this.reload(cx),
+                ModelEvent::BranchSwitch => {
+                    this.branch_created(window, cx);
+                    cx.notify();
+                }
+                ModelEvent::GraphColumnsChanged => cx.notify(),
+                _ => {}
+            },
+        )
         .detach();
         let poll = cx.spawn(async move |this, cx| {
             loop {
@@ -296,6 +320,7 @@ impl HistoryPanel {
         let mut this = Self {
             in_center: true,
             first: None,
+            new_branch: None,
             model,
             project,
             focus_handle: cx.focus_handle(),
@@ -420,7 +445,85 @@ impl HistoryPanel {
         });
     }
 
+    /// "Create branch here": ask for the name in the commit's row.
+    fn ask_new_branch(&mut self, commit: String, window: &mut Window, cx: &mut Context<Self>) {
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Enter branch name"));
+        cx.subscribe_in(&name, window, |this, name, ev: &InputEvent, window, cx| {
+            // One that was opened before.
+            if this.new_branch.as_ref().is_none_or(|n| n.name != *name) {
+                return;
+            }
+            match ev {
+                InputEvent::PressEnter { .. } => this.create_branch(window, cx),
+                // A click elsewhere cancels, but not a look into another app.
+                InputEvent::Blur if window.is_window_active() => this.close_new_branch(cx),
+                _ => {}
+            }
+        })
+        .detach();
+        self.new_branch = Some(NewBranch {
+            commit,
+            name: name.clone(),
+            busy: false,
+            failed: false,
+        });
+        cx.notify();
+        // At once: the menu gives the focus back as it closes, unless it has moved on by then.
+        window.focus(&name.focus_handle(cx), cx);
+    }
+
+    fn create_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(new) = &mut self.new_branch else {
+            return;
+        };
+        let name = new.name.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.close_new_branch(cx);
+            return window.focus(&self.focus_handle, cx);
+        }
+        if new.busy || self.model.read(cx).switching().is_some() {
+            return;
+        }
+        new.busy = true;
+        let commit = new.commit.clone();
+        let project = self.project;
+        self.model.update(cx, |m, cx| {
+            m.switch_branch(project, SwitchTo::NewAt { name, commit }, cx)
+        });
+    }
+
+    /// After a switch: close the field if that created its branch, else leave it for another try.
+    fn branch_created(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        let Some(new) = self.new_branch.as_mut().filter(|n| n.busy) else {
+            return;
+        };
+        if model.switching().is_some() {
+            return;
+        }
+        new.busy = false;
+        new.failed = model.switch_error(self.project).is_some();
+        if !new.failed {
+            self.new_branch = None;
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    fn close_new_branch(&mut self, cx: &mut Context<Self>) {
+        if self.new_branch.as_ref().is_some_and(|n| n.busy) {
+            return;
+        }
+        if self.new_branch.take().is_some_and(|n| n.failed) {
+            self.model.update(cx, |m, cx| m.dismiss_switch_error(cx));
+        }
+        cx.notify();
+    }
+
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        // The arrow keys belong to the field while it is open.
+        if self.new_branch.is_some() {
+            return;
+        }
         let count = self.rows.len();
         if count == 0 {
             return;
@@ -1038,6 +1141,33 @@ impl Render for HistoryPanel {
                             })
                             .collect();
 
+                        let new = this.new_branch.as_ref();
+                        let new = new.filter(|n| commit.as_ref().is_some_and(|c| c.id == n.commit));
+                        // Over the row, so that a narrow or hidden column does not matter.
+                        let name_field = new.map(|n| {
+                            let shown = |c| if cols.shown(c) { cols.width(c, gw) } else { 0. };
+                            let refs = shown(Column::Refs);
+                            // The message stays readable, if that leaves enough room to type.
+                            let free = NAME_W.min(refs + shown(Column::Graph)).max(NAME_MIN_W);
+                            div()
+                                .absolute()
+                                .left(zpx(4.))
+                                .top_0()
+                                .h_full()
+                                .w(zpx(refs.max(free) - 6.))
+                                .flex()
+                                .items_center()
+                                .occlude()
+                                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                    if ev.keystroke.key == "escape" {
+                                        this.close_new_branch(cx);
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.stop_propagation();
+                                    }
+                                }))
+                                .child(Input::new(&n.name).small().bg(theme.background))
+                        });
+
                         let hover = theme.list_hover;
                         let is_selected = selected.0 == Some(ix) || selected.1 == Some(ix);
                         let line = div()
@@ -1051,7 +1181,9 @@ impl Render for HistoryPanel {
                             .when(is_selected, |e| e.bg(selection_bg(&theme)))
                             .when(!is_selected, |e| e.hover(move |s| s.bg(hover)))
                             .pr(zpx(6.))
+                            .relative()
                             .children(cells)
+                            .children(name_field)
                             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                 window.focus(&this.focus_handle, cx);
                                 let keys = ev.modifiers();
@@ -1097,6 +1229,7 @@ impl Render for HistoryPanel {
                             (name, c.id.clone(), cx.entity().downgrade())
                         });
                         let about = (c.id, c.short, c.subject);
+                        let graph = cx.entity().downgrade();
                         line.context_menu(move |mut menu, window, cx| {
                             let about = about.clone();
                             menu = menu.item(
@@ -1131,7 +1264,18 @@ impl Render for HistoryPanel {
                                         }),
                                 );
                             }
-                            menu = crate::tag_dialog::menu(menu.separator(), &tag, &tags);
+                            let (graph, commit) = (graph.clone(), tag.commit.clone());
+                            menu = menu.separator().item(
+                                PopupMenuItem::new("Create branch here")
+                                    .icon(IconName::GitBranchPlus)
+                                    .on_click(move |_, window, cx| {
+                                        let commit = commit.clone();
+                                        let _ = graph.update(cx, |this, cx| {
+                                            this.ask_new_branch(commit, window, cx)
+                                        });
+                                    }),
+                            );
+                            menu = crate::tag_dialog::menu(menu, &tag, &tags);
                             if let Some(reset) = reset.clone() {
                                 menu = menu.separator();
                                 if can_rebase {
