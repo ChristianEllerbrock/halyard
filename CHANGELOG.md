@@ -3,7 +3,7 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
-## Next build
+## Build 17 (2026-12-23)
 
 - **Sub-agents are visible:** when a task's agent starts sub-agents, its card on the Board says how many are working, and the thread groups what each one does under its own line: what it was asked, its tool calls and its report. Claude and Copilot report all of that, Grok only the start and the report, Antigravity only the start.
 
