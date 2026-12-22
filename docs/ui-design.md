@@ -120,6 +120,8 @@ Clicking a commit (or WIP) in the Graph, or moving to it with the arrow keys, sh
 - Change summary with icons: ✎ N modified, + N added, − N deleted, → N renamed; the line totals; a magnifier that shows the filter (and in the tree one that opens or closes all folders).
 - Sort A→Z / Z→A, **Path | Tree**, **View all files** (every file of the commit, unchanged ones muted; folders start folded). The three options are kept across restarts. Clicking an unchanged file opens it as it was in that commit (tab "name @ c73e6ec", read-only); its header's "Open current version" opens the file on disk.
 
+**Two commits** (`panels/commit_details/compare.rs`, `Repo::compare`): with one selected, a click on another with Cmd (Ctrl on Linux) or Shift, or "Compare with 26dec7a" in its right-click menu, selects both (`HistoryRev::Compare`). A third such click replaces the second; one on a selected commit takes it out. The Inspector shows "0d641b6 → 26dec7a", the two commits (a click shows one alone), and the same file list as for a commit. The one further down in the Graph is always "From", and the files are those that differ between the two states, also for commits on different branches. The uncommitted changes can't be compared this way.
+
 **File lists** (commits and uncommitted changes):
 
 - Rows read "folder/**name**" behind the status icon, without line counts; only the list scrolls.

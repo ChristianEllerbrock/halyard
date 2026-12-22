@@ -183,15 +183,20 @@ impl DiffPanel {
                         }
                         OpenTarget::CommitDiff {
                             commit,
+                            base,
                             path,
                             old_path,
                             ..
                         } => {
                             let root = root.ok_or("project not found")?;
                             let repo = Repo::open(&root).map_err(|e| e.to_string())?;
-                            match path {
-                                Some(path) => repo.show_file(&commit, &path, old_path.as_deref()),
-                                None => repo.show(&commit),
+                            let old = old_path.as_deref();
+                            match (base, path) {
+                                (Some(base), path) => {
+                                    repo.compare_patch(&base, &commit, path.as_deref(), old)
+                                }
+                                (None, Some(path)) => repo.show_file(&commit, &path, old),
+                                (None, None) => repo.show(&commit),
                             }
                             .map_err(|e| e.to_string())?
                         }

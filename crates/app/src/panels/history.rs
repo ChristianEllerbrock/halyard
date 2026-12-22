@@ -97,6 +97,41 @@ fn checkouts(refs: &[RefLabel], commits: &[GraphCommit]) -> Vec<(String, SwitchT
         .collect()
 }
 
+/// What a click that adds to the selection makes of it. `keep` is the commit that stays when two
+/// are selected already; `row` is a commit's place in the list, where older ones are further down.
+fn add_to_selection(
+    selected: Option<&HistoryRev>,
+    keep: Option<&str>,
+    clicked: &str,
+    row: impl Fn(&str) -> Option<usize>,
+) -> HistoryRev {
+    let other = match selected {
+        Some(HistoryRev::Commit(id)) if id != clicked => id,
+        Some(HistoryRev::Compare { base, to }) => {
+            // A click on one of the two takes it out.
+            if clicked == base {
+                return HistoryRev::Commit(to.clone());
+            }
+            if clicked == to {
+                return HistoryRev::Commit(base.clone());
+            }
+            if keep == Some(to) { to } else { base }
+        }
+        _ => return HistoryRev::Commit(clicked.into()),
+    };
+    // One that is not listed is older than all that are.
+    let place = |id: &str| row(id).unwrap_or(usize::MAX);
+    let (base, to) = if place(other) > place(clicked) {
+        (other.as_str(), clicked)
+    } else {
+        (clicked, other.as_str())
+    };
+    HistoryRev::Compare {
+        base: base.into(),
+        to: to.into(),
+    }
+}
+
 /// (modified incl. renamed/type changes, added incl. untracked, deleted).
 fn wip_counts(files: &[FileChange]) -> (usize, usize, usize) {
     let mut m = (0, 0, 0);
@@ -149,6 +184,8 @@ pub struct HistoryPanel {
     /// In the center tabs. A Graph docked at a side is not "what the middle shows", so it
     /// does not report its view (the workspace keeps this current).
     in_center: bool,
+    /// The commit selected before a second one was added to compare them.
+    first: Option<String>,
     _poll: Task<()>,
 }
 
@@ -208,7 +245,12 @@ impl HistoryPanel {
             .detach();
         cx.subscribe(&model, |this, _, ev: &ModelEvent, cx| match ev {
             ModelEvent::SelectionChanged => {
-                if let Some(ix) = this.selected_index(cx) {
+                // Two were clicked here: the list must not jump to one of them.
+                let two = matches!(
+                    this.model.read(cx).selected_commit(),
+                    Some(s) if matches!(s.rev, HistoryRev::Compare { .. })
+                );
+                if let Some(ix) = this.selected_index(cx).filter(|_| !two) {
                     this.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
                 }
                 cx.notify();
@@ -228,6 +270,7 @@ impl HistoryPanel {
         });
         let mut this = Self {
             in_center: true,
+            first: None,
             model,
             project,
             focus_handle: cx.focus_handle(),
@@ -306,20 +349,40 @@ impl HistoryPanel {
         }
     }
 
-    fn selected_index(&self, cx: &App) -> Option<usize> {
+    fn selected_rev<'a>(&self, cx: &'a App) -> Option<&'a HistoryRev> {
         let sel = self.model.read(cx).selected_commit()?;
-        if sel.project != self.project {
-            return None;
-        }
+        (sel.project == self.project).then_some(&sel.rev)
+    }
+
+    /// The selected row, of two commits the newer one; and the row of the other.
+    fn selected_rows(&self, cx: &App) -> (Option<usize>, Option<usize>) {
         let off = self.wip_offset();
-        match &sel.rev {
-            HistoryRev::Wip => (off == 1).then_some(0),
-            HistoryRev::Commit(id) => self
-                .commits
-                .iter()
-                .position(|c| c.id == *id)
-                .map(|i| i + off),
+        let row = |id: &str| Some(self.commits.iter().position(|c| c.id == id)? + off);
+        match self.selected_rev(cx) {
+            None => (None, None),
+            Some(HistoryRev::Wip) => ((off == 1).then_some(0), None),
+            Some(HistoryRev::Commit(id)) => (row(id), None),
+            Some(HistoryRev::Compare { base, to }) => (row(to), row(base)),
         }
+    }
+
+    fn selected_index(&self, cx: &App) -> Option<usize> {
+        self.selected_rows(cx).0
+    }
+
+    /// Compare the commit `id` with the selected one, or take it out of the two selected.
+    fn add(&mut self, id: &str, cx: &mut Context<Self>) {
+        let rev = {
+            let row = |id: &str| self.commits.iter().position(|c| c.id == id);
+            add_to_selection(self.selected_rev(cx), self.first.as_deref(), id, row)
+        };
+        if let Some(HistoryRev::Commit(first)) = self.selected_rev(cx) {
+            self.first = Some(first.clone());
+        }
+        let project = self.project;
+        self.model.update(cx, |m, cx| {
+            m.show_commit(CommitSelection { project, rev }, cx)
+        });
     }
 
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -741,7 +804,12 @@ impl Render for HistoryPanel {
             self.rows.len(),
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                 let theme = cx.theme().clone();
-                let selected = this.selected_index(cx);
+                let selected = this.selected_rows(cx);
+                // The one another commit can be compared with, from its menu.
+                let single = match this.selected_rev(cx) {
+                    Some(HistoryRev::Commit(id)) => Some(id.clone()),
+                    _ => None,
+                };
                 let off = this.wip_offset();
                 let project = this.project;
                 range
@@ -944,6 +1012,7 @@ impl Render for HistoryPanel {
                             .collect();
 
                         let hover = theme.list_hover;
+                        let is_selected = selected.0 == Some(ix) || selected.1 == Some(ix);
                         let line = div()
                             .id(("hrow", ix))
                             .flex()
@@ -952,13 +1021,26 @@ impl Render for HistoryPanel {
                             .w_full()
                             .text_sm()
                             .cursor_pointer()
-                            .when(selected == Some(ix), |e| e.bg(selection_bg(&theme)))
-                            .when(selected != Some(ix), |e| e.hover(move |s| s.bg(hover)))
+                            .when(is_selected, |e| e.bg(selection_bg(&theme)))
+                            .when(!is_selected, |e| e.hover(move |s| s.bg(hover)))
                             .pr(zpx(6.))
                             .children(cells)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                 window.focus(&this.focus_handle, cx);
-                                this.select(ix, cx);
+                                let keys = ev.modifiers();
+                                match this.rev_at(ix) {
+                                    Some(HistoryRev::Commit(id))
+                                        if keys.secondary(cx) || keys.shift =>
+                                    {
+                                        // The second click of a double click must not take
+                                        // back what the first one did. Remote control
+                                        // programs send clicks with a count of 0.
+                                        if ev.click_count() <= 1 {
+                                            this.add(&id, cx)
+                                        }
+                                    }
+                                    _ => this.select(ix, cx),
+                                }
                             }));
                         let Some(c) = commit else {
                             return line.into_any_element();
@@ -981,6 +1063,10 @@ impl Render for HistoryPanel {
                             .filter(|r| r.kind == RefKind::Tag)
                             .map(|r| r.name.clone())
                             .collect();
+                        let compare = single.clone().filter(|id| *id != c.id).map(|id| {
+                            let name: String = id.chars().take(c.short.len()).collect();
+                            (name, c.id.clone(), cx.entity().downgrade())
+                        });
                         let about = (c.id, c.short, c.subject);
                         line.context_menu(move |mut menu, window, cx| {
                             let about = about.clone();
@@ -991,6 +1077,15 @@ impl Render for HistoryPanel {
                                         crate::explain::open(project, about.clone(), window, cx)
                                     }),
                             );
+                            if let Some((name, id, graph)) = compare.clone() {
+                                menu = menu.item(
+                                    PopupMenuItem::new(format!("Compare with {name}"))
+                                        .icon(IconName::FileDiff)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = graph.update(cx, |this, cx| this.add(&id, cx));
+                                        }),
+                                );
+                            }
                             if !targets.is_empty() {
                                 menu = menu.separator();
                             }
@@ -1077,6 +1172,33 @@ impl HistoryPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_commit_is_compared_with_the_first() {
+        // Newest first, as in the list.
+        let row = |id: &str| ["d", "c", "b", "a"].iter().position(|c| *c == id);
+        let one = |id: &str| HistoryRev::Commit(id.into());
+        let two = |base: &str, to: &str| HistoryRev::Compare {
+            base: base.into(),
+            to: to.into(),
+        };
+        let add = |sel: Option<HistoryRev>, keep, clicked| {
+            add_to_selection(sel.as_ref(), keep, clicked, row)
+        };
+        // The older one is the base, whichever was clicked first.
+        assert_eq!(add(Some(one("a")), None, "c"), two("a", "c"));
+        assert_eq!(add(Some(one("c")), None, "a"), two("a", "c"));
+        assert_eq!(add(Some(one("gone")), None, "a"), two("gone", "a"));
+        // Nothing to compare with.
+        assert_eq!(add(None, None, "a"), one("a"));
+        assert_eq!(add(Some(one("a")), None, "a"), one("a"));
+        assert_eq!(add(Some(HistoryRev::Wip), None, "a"), one("a"));
+        // A third takes the place of the second; a click on one of the two takes it out.
+        assert_eq!(add(Some(two("a", "c")), Some("c"), "d"), two("c", "d"));
+        assert_eq!(add(Some(two("a", "c")), Some("a"), "d"), two("a", "d"));
+        assert_eq!(add(Some(two("a", "c")), Some("a"), "c"), one("a"));
+        assert_eq!(add(Some(two("a", "c")), Some("a"), "a"), one("c"));
+    }
 
     #[test]
     fn offers_the_branches_that_can_be_checked_out() {

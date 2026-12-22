@@ -477,6 +477,32 @@ fn commit_details_and_working_changes_list_files() {
     let patch = repo.show_file(&d.id, "renamed.txt", Some("a.txt")).unwrap();
     assert!(patch.contains("rename from a.txt"), "{patch}");
 
+    // Two commits: everything between them, in either direction.
+    let c = repo.compare("HEAD~2", "HEAD").unwrap();
+    assert_eq!((c.base.subject.as_str(), &c.to.id), ("init", &d.id));
+    let got = |files: &[orch_git::FileChange]| {
+        let list = files.iter().map(|f| (f.path.clone(), f.status));
+        list.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        got(&c.files),
+        [("bin.dat".into(), 'A'), ("renamed.txt".into(), 'R')]
+    );
+    let old = c.files[1].old_path.as_deref();
+    let one = repo.compare_patch(&c.base.id, &c.to.id, Some("renamed.txt"), old);
+    let one = one.unwrap();
+    assert!(one.contains("rename from a.txt") && one.contains("+two"));
+    assert!(!one.contains("bin.dat"));
+    let all = repo
+        .compare_patch(&c.base.id, &c.to.id, None, None)
+        .unwrap();
+    assert!(all.contains("bin.dat") && all.contains("rename from a.txt"));
+    let back = repo.compare("HEAD", "HEAD~2").unwrap();
+    assert_eq!(
+        got(&back.files),
+        [("a.txt".into(), 'R'), ("bin.dat".into(), 'D')]
+    );
+
     // working tree: a modification, a deletion and an untracked file
     fs::write(root.join("renamed.txt"), "one\n").unwrap();
     fs::remove_file(root.join("bin.dat")).unwrap();
