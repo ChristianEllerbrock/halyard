@@ -5,8 +5,14 @@
 - Work happens on `develop` (directly or through feature branches). `main` only gets merges:
   `git switch main && git merge --no-ff develop && git push`.
 - Every push to `main` publishes a release (`.github/workflows/release.yml`): checks, then a
-  macOS .dmg for Apple chips and a Linux x86_64 .AppImage and .deb, tagged `build-<N>`. Its notes list the
-  commits since the last build.
+  macOS .dmg for Apple chips and a Linux x86_64 .AppImage and .deb, tagged `build-<N>`. Its notes are
+  the newest section of `CHANGELOG.md` (`scripts/release-notes.sh`), or the commits since the last
+  build if that section is out already.
+- **Changelog:** a change that users notice adds a line to "Next build" in `CHANGELOG.md`, in the
+  same commit and in their words. Before merging into `main`, rename "Next build" to
+  "Build N (date)" on `develop`; N is one more than the last run of the Release workflow
+  (`gh run list --workflow release.yml --limit 1 --json number`). The first change after that
+  starts a new "Next build". The app shows the file under Settings → What's new.
 - **Build number instead of a version:** N goes up by one with every push to `main`. The
   workflow passes it as `HALYARD_BUILD_NUMBER`; About and `halyard --version` show it with the
   commit. Anything built elsewhere is a "development build". The version in `Cargo.toml` is not

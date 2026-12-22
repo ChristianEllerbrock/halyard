@@ -2,7 +2,9 @@
 //! project. Opening it again only switches the page of the open one. Project settings live with the project (see `panels/project_settings.rs`), not here.
 
 use crate::format::selection_bg;
-use crate::panels::{AboutPanel, AppearancePanel, GitPanel, SettingsPanel, ToolsPanel};
+use crate::panels::{
+    AboutPanel, AppearancePanel, ChangelogPanel, GitPanel, SettingsPanel, ToolsPanel,
+};
 use crate::zoom::zpx;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::WindowExt as _;
@@ -21,15 +23,17 @@ pub enum Section {
     Agents,
     Git,
     Tools,
+    Changelog,
     About,
 }
 
 impl Section {
-    const ALL: [Section; 5] = [
+    const ALL: [Section; 6] = [
         Section::Appearance,
         Section::Agents,
         Section::Git,
         Section::Tools,
+        Section::Changelog,
         Section::About,
     ];
 
@@ -39,6 +43,7 @@ impl Section {
             Section::Agents => "AIs",
             Section::Git => "Git",
             Section::Tools => "Tools",
+            Section::Changelog => "What's new",
             Section::About => "About",
         }
     }
@@ -107,6 +112,7 @@ pub struct SettingsView {
     agents: Entity<SettingsPanel>,
     git: Entity<GitPanel>,
     tools: Entity<ToolsPanel>,
+    changelog: Entity<ChangelogPanel>,
     about: Entity<AboutPanel>,
 }
 
@@ -118,6 +124,7 @@ impl SettingsView {
             agents: cx.new(|cx| SettingsPanel::new(window, cx)),
             git: cx.new(|_| GitPanel::default()),
             tools: cx.new(|_| ToolsPanel::new()),
+            changelog: cx.new(|_| ChangelogPanel::default()),
             about: cx.new(AboutPanel::new),
         }
     }
@@ -183,6 +190,7 @@ impl Render for SettingsView {
             Section::Agents => self.agents.clone().into_any_element(),
             Section::Git => self.git.clone().into_any_element(),
             Section::Tools => self.tools.clone().into_any_element(),
+            Section::Changelog => self.changelog.clone().into_any_element(),
             Section::About => self.about.clone().into_any_element(),
         };
         div()

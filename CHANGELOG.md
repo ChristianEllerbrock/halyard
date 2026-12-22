@@ -1,0 +1,54 @@
+# Changelog
+
+What changed for the people who use Halyard, newest build first. New entries go under
+"Next build"; see `docs/packaging.md` for what happens at a release.
+
+## Next build
+
+- **Fetch:** the Graph has a Fetch button that shows when the last fetch was. The project you are looking at is also fetched by itself every 5 minutes; Settings → Git changes that to 1 or 10 minutes, or turns it off.
+- **Graph lines:** a branch keeps its own line and color down to the commit it started from, with rounder bends.
+- **Branch and tag labels** have the color of their branch. Pointing at "+2" lists the other branches and tags of a commit.
+- **What's new:** this list, in the settings and with a click on the build number in the footer.
+- Fixed: clicking a commit in the Graph shows it in the Inspector, also when a task's thread was open there.
+
+## Build 7 (2026-12-22)
+
+- **Zoom:** the whole interface at 100, 110, 125 or 150 % (Settings → Appearance).
+- **Running time:** the Board's cards show to the second how long a running task's agent has worked.
+- **Graph:** only colored dots on the lines; the picture of who made a commit stands before its message.
+
+## Build 6 (2026-12-22)
+
+- **Merging a task** adds no merge commit when it can do without one (fast-forward). A project setting brings the merge commit back.
+- **Footer** with the build number; a new build is installed with one click, restart included.
+- **Global settings** open as a dialog over the main window instead of a window of their own.
+- **Graph:** the ring around a picture has the color of its branch.
+
+## Build 5 (2026-12-21)
+
+- **Graph:** authors have their Gravatar picture, or their initials in a color that is the same in every project. Right-click the table's header to turn the pictures off.
+
+## Build 4 (2026-12-21)
+
+- **Switch branches** in the sidebar and in the Graph. A task remembers the branch it was started from and merges into that one.
+- **Credentials for test environments:** agents can use them without seeing the values, which are kept in memory only. They can belong to a project or to a workspace with all its repositories.
+
+## Build 3 (2026-12-21)
+
+- **Mac:** the package is for Apple chips only. Builds 1 and 2 on a Mac can't update by themselves to it: install it by hand once.
+
+## Build 2 (2026-12-21)
+
+- No changes in the app.
+
+## Build 1 (2026-12-21)
+
+The first build.
+
+- **Orchestrator and workers:** one AI splits the work into tasks, others do them, each in its own git worktree. Works with Claude Code, Grok, Antigravity and GitHub Copilot CLI.
+- **Board** with every task's state and dependencies, **threads** to follow an agent and send follow-ups, and **merges** that need your approval unless you allow automatic ones.
+- **Graph** and **Inspector** for commits, changed files and diffs.
+- **Workspaces:** one orchestrator for several repositories.
+- **Notes** for bugs and ideas, and a **wrap-up** that leaves a handoff note for the next session.
+- **Stats** of tokens and cost per project.
+- Packages for macOS and Linux, which look for new builds by themselves.

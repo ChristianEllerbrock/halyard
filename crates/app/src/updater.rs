@@ -2,6 +2,7 @@
 //! footer and the About page show the state. The work itself is in the `orch-update` crate.
 
 use crate::panels::build_number;
+use crate::settings_dialog::{self, Section};
 use crate::state::AppModel;
 use crate::zoom::zpx;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -318,7 +319,7 @@ pub fn button(cx: &App) -> Option<AnyElement> {
     })
 }
 
-/// The main window's footer: on the right the running build, and next to it the update button
+/// The main window's footer: on the right the running build (a click shows what is new), and next to it the update button
 /// with what went wrong.
 pub fn footer(cx: &App) -> impl IntoElement + use<> {
     let theme = cx.theme();
@@ -349,7 +350,14 @@ pub fn footer(cx: &App) -> impl IntoElement + use<> {
         .text_color(theme.muted_foreground)
         .children(error.map(|e| div().min_w_0().truncate().text_color(theme.danger).child(e)))
         .children(button.map(|b| div().flex_none().child(b)))
-        .child(div().flex_none().child(build))
+        .child(
+            Button::new("build")
+                .ghost()
+                .xsmall()
+                .label(build)
+                .tooltip("What's new")
+                .on_click(|_, window, cx| settings_dialog::open_at(Section::Changelog, window, cx)),
+        )
 }
 
 #[cfg(test)]

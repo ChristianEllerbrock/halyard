@@ -3,6 +3,7 @@
 mod about;
 mod appearance;
 mod board;
+mod changelog;
 pub(crate) mod code;
 mod commit_details;
 mod credentials;
@@ -25,6 +26,7 @@ mod wrap_up;
 pub use about::{AboutPanel, build_number, version};
 pub use appearance::AppearancePanel;
 pub use board::BoardPanel;
+pub use changelog::ChangelogPanel;
 pub use code::CodePanel;
 pub use diff::DiffPanel;
 pub use git::GitPanel;
