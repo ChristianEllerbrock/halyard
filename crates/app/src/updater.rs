@@ -319,9 +319,9 @@ pub fn button(cx: &App) -> Option<AnyElement> {
     })
 }
 
-/// The main window's footer: on the right the running build (a click shows what is new), and next to it the update button
-/// with what went wrong.
-pub fn footer(cx: &App) -> impl IntoElement + use<> {
+/// The main window's footer: on the left the summary of the tasks, on the right the running
+/// build (a click shows what is new), and next to it the update button with what went wrong.
+pub fn footer(tasks: Option<String>, cx: &App) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let button = button(cx);
     let error = Updater::global(cx)
@@ -341,13 +341,14 @@ pub fn footer(cx: &App) -> impl IntoElement + use<> {
         .flex()
         .flex_row()
         .items_center()
-        .justify_end()
         .gap_3()
         .bg(theme.title_bar)
         .border_t_1()
         .border_color(theme.border)
         .text_xs()
         .text_color(theme.muted_foreground)
+        .children(tasks.map(|t| div().flex_none().child(t)))
+        .child(div().flex_1())
         .children(error.map(|e| div().min_w_0().truncate().text_color(theme.danger).child(e)))
         .children(button.map(|b| div().flex_none().child(b)))
         .child(

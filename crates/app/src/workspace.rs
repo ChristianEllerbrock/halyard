@@ -1674,13 +1674,10 @@ impl Workspace {
         }
     }
 
-    fn toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The tasks of the selected project or workspace in one line, for the footer.
+    fn task_summary(&self, cx: &gpui_kit::gpui::App) -> Option<String> {
         let model = self.model.read(cx);
-        let theme = cx.theme().clone();
-        // The selected project or workspace, its name and its orchestrator agent.
-        let scope = model
-            .scope()
-            .and_then(|s| Some((s, model.scope_name(s)?, model.scope_agent(s)?)));
+        model.scope()?;
         let (mut working, mut needs_you, mut cost, mut tokens) = (0, 0, 0.0, 0u64);
         for t in model.visible_tasks() {
             match Lane::of(t, model) {
@@ -1698,6 +1695,16 @@ impl Workspace {
         if tokens > 0 {
             summary.push_str(&format!(" · {}", fmt_tokens(tokens)));
         }
+        Some(summary)
+    }
+
+    fn toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let model = self.model.read(cx);
+        let theme = cx.theme().clone();
+        // The selected project or workspace, its name and its orchestrator agent.
+        let scope = model
+            .scope()
+            .and_then(|s| Some((s, model.scope_name(s)?, model.scope_agent(s)?)));
         let term = scope
             .as_ref()
             .and_then(|(s, ..)| self.orchestrator_terms.get(s));
@@ -1737,14 +1744,6 @@ impl Workspace {
                 )
             })
             .child(div().flex_1())
-            .when(scope.is_some(), |el| {
-                el.child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(summary),
-                )
-            })
             .when_some(self.error.clone(), |el, e| {
                 el.child(div().text_sm().text_color(theme.danger).child(e))
             })
@@ -1827,7 +1826,7 @@ impl Render for Workspace {
             .flex_col()
             .child(self.toolbar(cx))
             .child(div().flex_1().min_h_0().child(self.dock.clone()))
-            .child(crate::updater::footer(cx))
+            .child(crate::updater::footer(self.task_summary(cx), cx))
     }
 }
 
