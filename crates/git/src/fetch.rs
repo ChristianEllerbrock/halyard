@@ -18,6 +18,8 @@ pub struct FetchInfo {
     pub last: Option<SystemTime>,
     /// The branch checked out against its remote one.
     pub sync: Option<Sync>,
+    /// The remote that tags are pushed to.
+    pub tag_remote: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +44,7 @@ impl Repo {
             has_remotes,
             last,
             sync: if has_remotes { self.sync()? } else { None },
+            tag_remote: self.tag_remote()?,
         })
     }
 

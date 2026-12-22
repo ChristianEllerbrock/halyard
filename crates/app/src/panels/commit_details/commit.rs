@@ -33,7 +33,11 @@ fn dragged_height(y: f32, view: f32) -> f32 {
 impl CommitDetailsView {
     pub(super) fn commit_view(&mut self, d: &CommitDetails, cx: &mut Context<Self>) -> Div {
         self.ensure_all_files(&d.id, cx);
-        let list = self.file_list(&d.files, Some(d), RowKind::Plain, cx);
+        let source = Source {
+            commit: &d.id,
+            base: None,
+        };
+        let list = self.file_list(&d.files, Some(&source), RowKind::Plain, cx);
         div()
             .size_full()
             .flex()
@@ -68,14 +72,30 @@ impl CommitDetailsView {
 
     /// "commit: 26dec7a", and all changes in one diff.
     fn commit_header(&self, d: &CommitDetails, cx: &mut Context<Self>) -> Div {
-        let theme = cx.theme().clone();
         let all_changes = OpenTarget::CommitDiff {
             project: self.shown.as_ref().map(|s| s.project).unwrap_or_default(),
             commit: d.id.clone(),
+            base: None,
             title: format!("{} {}", d.short, d.subject),
             path: None,
             old_path: None,
         };
+        let muted = cx.theme().muted_foreground;
+        let title = div()
+            .flex()
+            .gap_1()
+            .child(div().text_color(muted).child("commit:"))
+            .child(d.short.clone());
+        self.header(title, all_changes, cx)
+    }
+
+    /// A line with `title` in the middle, and a button that shows `all_changes`.
+    pub(super) fn header(
+        &self,
+        title: Div,
+        all_changes: OpenTarget,
+        cx: &mut Context<Self>,
+    ) -> Div {
         div()
             .flex_none()
             .h(zpx(HEADER))
@@ -83,19 +103,11 @@ impl CommitDetailsView {
             .flex()
             .items_center()
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(cx.theme().border)
             .text_sm()
             // As wide as the button, so that the text is in the middle.
             .child(div().flex_none().w(zpx(24.)))
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .justify_center()
-                    .gap_1()
-                    .child(div().text_color(theme.muted_foreground).child("commit:"))
-                    .child(d.short.clone()),
-            )
+            .child(div().flex_1().flex().justify_center().child(title))
             .child(
                 div().flex_none().w(zpx(24.)).flex().justify_end().child(
                     Button::new("view-all-changes")
@@ -255,7 +267,7 @@ impl CommitDetailsView {
 
     /// "✎ 2 modified + 1 added" and the line totals; sort, Path or Tree, "View all files"; the
     /// filter's field once it is asked for.
-    fn files_header(&mut self, files: &[FileChange], cx: &mut Context<Self>) -> Div {
+    pub(super) fn files_header(&mut self, files: &[FileChange], cx: &mut Context<Self>) -> Div {
         let theme = cx.theme().clone();
         let (_, added, removed) = totals(files);
         let counts = Counts::of(files);

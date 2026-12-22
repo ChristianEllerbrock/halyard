@@ -477,6 +477,32 @@ fn commit_details_and_working_changes_list_files() {
     let patch = repo.show_file(&d.id, "renamed.txt", Some("a.txt")).unwrap();
     assert!(patch.contains("rename from a.txt"), "{patch}");
 
+    // Two commits: everything between them, in either direction.
+    let c = repo.compare("HEAD~2", "HEAD").unwrap();
+    assert_eq!((c.base.subject.as_str(), &c.to.id), ("init", &d.id));
+    let got = |files: &[orch_git::FileChange]| {
+        let list = files.iter().map(|f| (f.path.clone(), f.status));
+        list.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        got(&c.files),
+        [("bin.dat".into(), 'A'), ("renamed.txt".into(), 'R')]
+    );
+    let old = c.files[1].old_path.as_deref();
+    let one = repo.compare_patch(&c.base.id, &c.to.id, Some("renamed.txt"), old);
+    let one = one.unwrap();
+    assert!(one.contains("rename from a.txt") && one.contains("+two"));
+    assert!(!one.contains("bin.dat"));
+    let all = repo
+        .compare_patch(&c.base.id, &c.to.id, None, None)
+        .unwrap();
+    assert!(all.contains("bin.dat") && all.contains("rename from a.txt"));
+    let back = repo.compare("HEAD", "HEAD~2").unwrap();
+    assert_eq!(
+        got(&back.files),
+        [("a.txt".into(), 'R'), ("bin.dat".into(), 'D')]
+    );
+
     // working tree: a modification, a deletion and an untracked file
     fs::write(root.join("renamed.txt"), "one\n").unwrap();
     fs::remove_file(root.join("bin.dat")).unwrap();
@@ -1077,4 +1103,67 @@ fn pulls_by_fast_forward_merge_or_rebase() {
             .contains("under way")
     );
     assert!(repo.root().join(".git/MERGE_HEAD").exists());
+}
+
+#[test]
+fn creates_and_pushes_tags() {
+    let (_t, repo, theirs) = with_remote();
+    let out = |repo: &Repo, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(repo.root())
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let first = repo.head_commit().unwrap();
+    commit_file(&repo, "one.txt", "1\n");
+    // Set by the user: a plain tag must not open an editor for the message of a signature.
+    sh(repo.root(), &["config", "tag.gpgSign", "true"]);
+    repo.create_tag("plain", &first, "  \n").unwrap();
+    sh(repo.root(), &["config", "tag.gpgSign", "false"]);
+    assert_eq!(out(&repo, &["cat-file", "-t", "plain"]), "commit");
+    assert_eq!(out(&repo, &["rev-parse", "plain"]), first);
+
+    let text = "Version 1\n\n#12 is fixed";
+    repo.create_tag("v1.0", &first, text).unwrap();
+    assert_eq!(out(&repo, &["cat-file", "-t", "v1.0"]), "tag");
+    assert_eq!(out(&repo, &["rev-parse", "v1.0^{commit}"]), first);
+    let kept = out(
+        &repo,
+        &["for-each-ref", "--format=%(contents)", "refs/tags/v1.0"],
+    );
+    assert_eq!(kept, text);
+
+    for (name, says) in [
+        ("", "name"),
+        ("a b", "can't be"),
+        ("-d", "can't be"),
+        ("v1.0", "already"),
+    ] {
+        let e = repo.create_tag(name, &first, "").unwrap_err().to_string();
+        assert!(e.contains(says), "{name}: {e}");
+    }
+
+    // Only the tag asked for goes out, whatever git is set to.
+    sh(repo.root(), &["config", "push.followTags", "true"]);
+    let to = repo.tag_remote().unwrap().unwrap();
+    assert_eq!(to, "origin");
+    repo.push_tag(&to, "plain").unwrap();
+    assert_eq!(
+        out(&repo, &["ls-remote", "--tags", "origin"])
+            .lines()
+            .count(),
+        1
+    );
+    repo.push_tag(&to, "v1.0").unwrap();
+    repo.push_tag(&to, "v1.0").unwrap();
+
+    // Another tag of that name is there: never replaced.
+    let eve = theirs.head_commit().unwrap();
+    theirs.create_tag("v1.0", &eve, "Eve's").unwrap();
+    match theirs.push_tag("origin", "v1.0") {
+        Err(orch_git::FetchError::Other(e)) => assert!(e.contains("another tag"), "{e}"),
+        other => panic!("{other:?}"),
+    }
 }

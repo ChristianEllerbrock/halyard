@@ -102,11 +102,16 @@ pub enum CenterView {
     Target(OpenTarget),
 }
 
-/// A row of the History view: the uncommitted changes, or a commit.
+/// What is selected in the History view: the uncommitted changes, a commit, or two commits.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum HistoryRev {
     Wip,
     Commit(String),
+    /// What differs from `base` (the older one) to `to`.
+    Compare {
+        base: String,
+        to: String,
+    },
 }
 
 /// The selected History row; the inspector shows its details.
@@ -133,10 +138,13 @@ pub enum OpenTarget {
         path: Option<String>,
     },
     /// What one commit changed: all files, or one (`old_path` is a rename's source).
+    /// With `base`, what differs from that commit to `commit` instead.
     /// `title` is shown on the tab (e.g. short id + subject, or the file name).
     CommitDiff {
         project: ProjectId,
         commit: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
         title: String,
         path: Option<String>,
         old_path: Option<String>,
@@ -1526,6 +1534,26 @@ impl AppModel {
             });
         })
         .detach();
+    }
+
+    /// Tag a commit, on a worker thread: signing the tag may ask for a passphrase.
+    pub fn create_tag(
+        &self,
+        project: ProjectId,
+        name: String,
+        commit: String,
+        message: String,
+    ) -> impl Future<Output = Result<(), String>> + use<> {
+        let rt = self.rt.clone();
+        let job = self
+            .tokio
+            .spawn_blocking(move || rt.create_tag(project, &name, &commit, &message));
+        async move {
+            match job.await {
+                Ok(res) => res.map_err(|e| switch_error(&e)),
+                Err(e) => Err(e.to_string()),
+            }
+        }
     }
 
     /// See `Runtime::hard_reset_loss`; on a worker thread.

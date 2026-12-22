@@ -1,4 +1,5 @@
-//! Pushing the branch checked out, and bringing the commits of its remote branch into it.
+//! Pushing the branch checked out or a tag, and bringing the commits of its remote branch into
+//! the branch.
 
 use crate::fetch::{LIMIT, remote_git, why};
 use crate::{FetchError, GitError, Repo, Result, git};
@@ -59,16 +60,8 @@ impl Repo {
             None => 0,
         };
 
-        let remotes = run(&["remote"])?;
-        let remotes: Vec<&str> = remotes.lines().collect();
-        let remote = [push_remote, "origin"]
-            .into_iter()
-            .find(|r| remotes.contains(r))
-            .or(match remotes.as_slice() {
-                [one] => Some(one),
-                _ => None,
-            });
-        let push = match remote {
+        let remote = self.remote_or_default(push_remote)?;
+        let push = match remote.as_deref() {
             None => Err("There is no remote to push to".to_string()),
             Some(remote) => {
                 let same = has_upstream && remote == up_remote;
@@ -109,6 +102,34 @@ impl Repo {
             behind,
             push,
         }))
+    }
+
+    /// `wanted` if there is such a remote, else `origin`, else the only one.
+    fn remote_or_default(&self, wanted: &str) -> Result<Option<String>> {
+        let remotes = git(self.root(), &["remote"])?;
+        let remotes: Vec<&str> = remotes.lines().collect();
+        let remote = [wanted, "origin"]
+            .into_iter()
+            .find(|r| remotes.contains(r))
+            .or(match remotes.as_slice() {
+                [one] => Some(one),
+                _ => None,
+            });
+        Ok(remote.map(str::to_string))
+    }
+
+    /// Where tags are pushed to; `None` without a remote, or when it is not clear which.
+    pub fn tag_remote(&self) -> Result<Option<String>> {
+        let set = git(self.root(), &["config", "remote.pushDefault"]).unwrap_or_default();
+        self.remote_or_default(set.trim())
+    }
+
+    /// Push one tag, with the commits it needs. Never replaces another tag of that name there.
+    /// Blocks until done.
+    pub fn push_tag(&self, remote: &str, name: &str) -> std::result::Result<(), FetchError> {
+        let refs = format!("refs/tags/{name}:refs/tags/{name}");
+        let args = ["push", "--quiet", "--no-follow-tags", remote, &refs];
+        remote_git(self.root(), &args, LIMIT)?.map_err(|stderr| why_not_pushed(&stderr))
     }
 
     fn sync_of(&self, branch: &str) -> std::result::Result<Sync, FetchError> {
@@ -204,6 +225,9 @@ impl Repo {
 fn why_not_pushed(stderr: &str) -> FetchError {
     if stderr.contains("(fetch first)") || stderr.contains("(non-fast-forward)") {
         return FetchError::Other("the remote has commits that you don't have. Pull first.".into());
+    }
+    if stderr.contains("(already exists)") {
+        return FetchError::Other("the remote has another tag with this name.".into());
     }
     let refused = stderr.lines().find(|l| l.contains("[remote rejected]"));
     if let Some(reason) = refused.and_then(|l| l.rsplit_once(" (")) {

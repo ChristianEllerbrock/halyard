@@ -13,7 +13,7 @@ use gpui_kit::gpui::{
 };
 use orch_core::model::ProjectId;
 use orch_git::{FetchError, FetchInfo, Repo, ResetUndo, Sync};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, SystemTime};
 
 /// What the settings offer, in minutes; 0 is off.
@@ -30,6 +30,7 @@ pub enum Job {
     Fetch,
     Pull(String),
     Push(String),
+    PushTag { remote: String, tag: String },
 }
 
 impl Job {
@@ -38,7 +39,16 @@ impl Job {
             Job::Fetch => repo.fetch(),
             Job::Pull(branch) => repo.fetch_upstream(branch),
             Job::Push(branch) => repo.push(branch),
+            Job::PushTag { remote, tag } => repo.push_tag(remote, tag),
         }
+    }
+
+    /// Whether the message of `failed` stays after this job went well: a tag that was pushed says
+    /// nothing about another push, and it may have been waiting for that one.
+    fn leaves(&self, failed: &Job) -> bool {
+        matches!(self, Job::PushTag { .. })
+            && matches!(failed, Job::Push(_) | Job::PushTag { .. })
+            && self != failed
     }
 }
 
@@ -48,6 +58,10 @@ struct State {
     /// When the last job from here ended, and why it failed if it did.
     ended: Option<SystemTime>,
     error: Option<(Job, FetchError)>,
+    /// Tags to push once the running job is done.
+    waiting: VecDeque<Job>,
+    /// The tag the last job pushed. Nothing else in the Graph shows that it worked.
+    pushed: Option<String>,
 }
 
 impl State {
@@ -165,16 +179,21 @@ impl Fetcher {
         .detach();
     }
 
-    /// One job at a time for each project.
+    /// One job at a time for each project. While one runs, a tag to push waits for it (it may be
+    /// the automatic fetch); anything else is dropped, its button is off then.
     pub fn start(&mut self, project: ProjectId, job: Job, cx: &mut Context<Self>) {
         let Some(root) = AppModel::global(cx).read(cx).project_root(project) else {
             return;
         };
         let state = self.projects.entry(project).or_default();
         if state.running.is_some() {
+            if matches!(job, Job::PushTag { .. }) {
+                state.waiting.push_back(job);
+            }
             return;
         }
         state.running = Some(job.clone());
+        state.pushed = None;
         cx.notify();
         // It can take minutes: a thread of its own, not one of the few for background work.
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -198,7 +217,14 @@ impl Fetcher {
                     (Job::Pull(branch), Ok(())) => Some(branch.clone()),
                     _ => None,
                 };
-                state.error = res.err().map(|e| (job.clone(), e));
+                if let (Job::PushTag { remote, tag }, Ok(())) = (&job, &res) {
+                    state.pushed = Some(format!("Tag {tag} pushed to {remote}"));
+                }
+                let before = state.error.take();
+                state.error = match res {
+                    Err(e) => Some((job.clone(), e)),
+                    Ok(()) => before.filter(|(failed, _)| job.leaves(failed)),
+                };
                 if merge.is_some() && model.read(cx).switching().is_some() {
                     let e = "the branch was being changed. Press Pull again.";
                     state.error = Some((job, FetchError::Other(e.into())));
@@ -211,6 +237,10 @@ impl Fetcher {
                         m.merge_upstream(project, branch, cx);
                     }
                 });
+                let state = this.projects.entry(project).or_default();
+                if let Some(next) = state.waiting.pop_front() {
+                    this.start(project, next, cx);
+                }
             });
         })
         .detach();
@@ -222,8 +252,13 @@ fn explain(job: &Job, error: &FetchError) -> String {
         Job::Fetch => ("Not fetched", "Fetch"),
         Job::Pull(_) => ("Not pulled", "Pull"),
         Job::Push(_) => ("Not pushed", "Push"),
+        Job::PushTag { tag, .. } => (&*format!("Tag {tag} not pushed"), "Push"),
     };
     match error {
+        FetchError::Login if matches!(job, Job::PushTag { .. }) => format!(
+            "{not}: the remote refused the login, or git has none for it. Push once in a terminal, \
+             then right-click the tag's commit to push the tag."
+        ),
         FetchError::Login => format!(
             "{not}: the remote refused the login, or git has none for it. {button} once in a \
              terminal, then press {button}."
@@ -338,11 +373,15 @@ pub fn bar(
                 Job::Fetch => "Fetching\u{2026}",
                 Job::Pull(_) => "Pulling\u{2026}",
                 Job::Push(_) => "Pushing\u{2026}",
+                Job::PushTag { tag, .. } => &format!("Pushing tag {tag}\u{2026}"),
             };
             (text.to_string(), theme.muted_foreground)
         }
         (_, Some((job, e @ FetchError::Offline)), _) => (explain(job, e), theme.muted_foreground),
         (_, Some((job, e)), _) => (explain(job, e), theme.warning),
+        (_, None, _) if let Some(text) = state.and_then(|s| s.pushed.clone()) => {
+            (text, theme.muted_foreground)
+        }
         (_, None, Some(t)) => {
             let ago = relative_time(&chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
             (format!("Last fetch {ago}"), theme.muted_foreground)
@@ -450,6 +489,7 @@ mod tests {
             running: None,
             ended,
             error: error.map(|e| (Job::Fetch, e)),
+            ..Default::default()
         };
         assert!(state(None, None).due(None, every, now));
         assert!(
@@ -472,5 +512,18 @@ mod tests {
             ..Default::default()
         };
         assert!(push.due(None, every, now));
+    }
+
+    #[test]
+    fn a_pushed_tag_does_not_hide_another_push_that_failed() {
+        let tag = |name: &str| Job::PushTag {
+            remote: "origin".into(),
+            tag: name.into(),
+        };
+        assert!(tag("v2").leaves(&tag("v1")));
+        assert!(tag("v2").leaves(&Job::Push("main".into())));
+        assert!(!tag("v1").leaves(&tag("v1")), "the second try worked");
+        assert!(!tag("v1").leaves(&Job::Fetch));
+        assert!(!Job::Fetch.leaves(&tag("v1")));
     }
 }

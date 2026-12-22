@@ -1,5 +1,5 @@
-//! Inspector content for a selected History row: a commit's message, author and changed
-//! files, or the uncommitted changes.
+//! Inspector content for what is selected in the History: a commit's message, author and changed
+//! files, what differs between two commits, or the uncommitted changes.
 
 use crate::avatars::Avatars;
 use crate::format::{selection_bg, status_color};
@@ -22,18 +22,27 @@ use gpui_kit::gpui::{
     ClickEvent, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
 };
-use orch_git::{CommitDetails, FileChange, Repo, WorkingState};
+use orch_git::{CommitDetails, Comparison, FileChange, Repo, WorkingState};
 use std::collections::HashSet;
 use std::time::Duration;
 
 mod commit;
+mod compare;
 mod wip;
 
 #[derive(Clone)]
 enum Data {
     Commit(Box<CommitDetails>),
+    Compare(Box<Comparison>),
     /// With the branch checked out; `None` when there is none.
     Wip(WorkingState, Option<String>),
+}
+
+/// Where a file list comes from, unless it is the uncommitted changes: a commit, or what differs
+/// from `base` to it.
+struct Source<'a> {
+    commit: &'a str,
+    base: Option<&'a str>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -236,6 +245,9 @@ impl CommitDetailsView {
                         HistoryRev::Commit(id) => {
                             repo.commit_details(&id).map(|d| Data::Commit(Box::new(d)))
                         }
+                        HistoryRev::Compare { base, to } => {
+                            repo.compare(&base, &to).map(|c| Data::Compare(Box::new(c)))
+                        }
                         HistoryRev::Wip => repo.working_state().map(|s| {
                             let branch = repo.current_branch().ok().filter(|b| b != "HEAD");
                             Data::Wip(s, branch)
@@ -426,15 +438,15 @@ impl CommitDetailsView {
     fn file_list(
         &mut self,
         files: &[FileChange],
-        commit: Option<&CommitDetails>,
+        source: Option<&Source>,
         kind: RowKind,
         cx: &mut Context<Self>,
     ) -> gpui_kit::gpui::Div {
         let theme = cx.theme().clone();
         let muted = theme.muted_foreground;
         let filter = self.filter_text(cx);
-        let all = match (commit, self.view_all, &self.all_files) {
-            (Some(c), true, Some((id, Ok(all)))) if *id == c.id => Some(all.clone()),
+        let all = match (source, self.view_all, &self.all_files) {
+            (Some(s), true, Some((id, Ok(all)))) if *id == s.commit => Some(all.clone()),
             (Some(_), true, Some((_, Err(e)))) => {
                 return div().text_sm().text_color(muted).child(e.clone());
             }
@@ -454,7 +466,7 @@ impl CommitDetailsView {
                     }
                     shown += 1;
                     list =
-                        list.child(self.entry_row(files, &entries[i], 0, false, commit, kind, cx));
+                        list.child(self.entry_row(files, &entries[i], 0, false, source, kind, cx));
                 }
             }
             ListMode::Tree => {
@@ -482,7 +494,7 @@ impl CommitDetailsView {
                             &entries[entry],
                             depth,
                             true,
-                            commit,
+                            source,
                             kind,
                             cx,
                         )),
@@ -584,13 +596,13 @@ impl CommitDetailsView {
         entry: &Entry,
         depth: usize,
         name_only: bool,
-        commit: Option<&CommitDetails>,
+        source: Option<&Source>,
         kind: RowKind,
         cx: &mut Context<Self>,
     ) -> gpui_kit::gpui::AnyElement {
         if let Some(i) = entry.change {
             return self
-                .file_row(files, i, depth, name_only, commit, kind, cx)
+                .file_row(files, i, depth, name_only, source, kind, cx)
                 .into_any_element();
         }
         let theme = cx.theme().clone();
@@ -600,11 +612,11 @@ impl CommitDetailsView {
             None => (String::new(), entry.path.clone()),
         };
         // Opens the file as it was in this commit.
-        let target = match (&self.shown, commit) {
+        let target = match (&self.shown, source) {
             (Some(sel), Some(c)) => Some(OpenTarget::File {
                 project: sel.project,
                 path: entry.path.clone(),
-                rev: Some(c.id.clone()),
+                rev: Some(c.commit.to_string()),
             }),
             _ => None,
         };
@@ -646,7 +658,7 @@ impl CommitDetailsView {
         index: usize,
         depth: usize,
         name_only: bool,
-        commit: Option<&CommitDetails>,
+        source: Option<&Source>,
         kind: RowKind,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -662,10 +674,11 @@ impl CommitDetailsView {
             (None, false) => (dir, "/"),
             (None, true) => (String::new(), ""),
         };
-        let target = match (&self.shown, commit) {
+        let target = match (&self.shown, source) {
             (Some(sel), Some(c)) => Some(OpenTarget::CommitDiff {
                 project: sel.project,
-                commit: c.id.clone(),
+                commit: c.commit.to_string(),
+                base: c.base.map(str::to_string),
                 title: name.clone(),
                 path: Some(f.path.clone()),
                 old_path: f.old_path.clone(),
@@ -740,6 +753,7 @@ impl CommitDetailsView {
                     .group_hover(row_group.clone(), |s| s.visible())
                     .child(b)
             }))
+            .children(line_counts(f, &theme))
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 if let Some(t) = target.clone() {
                     this.toggle_file(t, ev, cx);
@@ -866,7 +880,27 @@ fn commit_message(summary: &str, description: &str) -> Option<String> {
     })
 }
 
-/// "folder/name" with the folder muted. A long folder is shortened, but keeps what stands `between`.
+/// "+254 −0" at the end of a file's row; nothing for a binary file, which has no lines.
+fn line_counts(f: &FileChange, theme: &Theme) -> Option<gpui_kit::gpui::Div> {
+    let (added, removed) = (f.added?, f.removed?);
+    Some(
+        div()
+            .flex_none()
+            .flex()
+            .gap_1()
+            .pr_1()
+            .text_xs()
+            .child(div().text_color(theme.green).child(format!("+{added}")))
+            .child(
+                div()
+                    .text_color(theme.red)
+                    .child(format!("\u{2212}{removed}")),
+            ),
+    )
+}
+
+/// "folder/name" with the folder muted. A long folder is shortened, but keeps what stands `between`;
+/// the name only once little is left of the folder.
 fn folder_and_name(
     folder: String,
     between: &'static str,
@@ -881,10 +915,19 @@ fn folder_and_name(
         .overflow_hidden()
         .whitespace_nowrap()
         .when(!folder.is_empty(), |d| {
-            d.child(div().min_w_0().truncate().text_color(muted).child(folder))
+            // A long one keeps a stub, "s\u{2026}/", so that no bare "/" stands before the name.
+            let stub = if folder.chars().count() > 3 { 22. } else { 0. };
+            let mut short = div()
+                .min_w(zpx(stub))
+                .truncate()
+                .text_color(muted)
+                .child(folder);
+            // Gives way long before the name does.
+            short.style().flex_shrink = Some(1000.);
+            d.child(short)
                 .child(div().flex_none().text_color(muted).child(between))
         })
-        .child(div().flex_none().child(name))
+        .child(div().min_w_0().truncate().child(name))
 }
 
 fn status_icon(status: char) -> IconName {
@@ -906,6 +949,7 @@ fn unstage_paths(f: &FileChange) -> Vec<String> {
 fn same_data(a: &Data, b: &Data) -> bool {
     match (a, b) {
         (Data::Commit(a), Data::Commit(b)) => a == b,
+        (Data::Compare(a), Data::Compare(b)) => a == b,
         (Data::Wip(a, on), Data::Wip(b, now)) => a == b && on == now,
         _ => false,
     }
@@ -958,6 +1002,7 @@ impl Render for CommitDetailsView {
             Some(Err(e)) => body.text_sm().text_color(theme.red).child(e),
             // Its list scrolls by itself.
             Some(Ok(Data::Commit(d))) => return self.commit_view(&d, cx).into_any_element(),
+            Some(Ok(Data::Compare(c))) => return self.compare_view(&c, cx).into_any_element(),
             Some(Ok(Data::Wip(state, _)))
                 if state.staged.is_empty() && state.unstaged.is_empty() =>
             {

@@ -1,7 +1,7 @@
 //! Repository history for the History view: commits across all refs with their labels,
 //! the files a commit (or the working tree) changes, and single-file patches.
 
-use crate::{GitError, Repo, Result, git, git_allow_1};
+use crate::{GitError, Repo, Result, git};
 use std::collections::HashMap;
 
 /// git's well-known empty tree, the "parent" of a root commit.
@@ -69,6 +69,15 @@ pub struct CommitDetails {
     /// The message after the subject line, trimmed.
     pub body: String,
     /// Relative to the first parent (what a merge brought in).
+    pub files: Vec<FileChange>,
+}
+
+/// What differs between two commits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comparison {
+    /// Both without their own `files`.
+    pub base: CommitDetails,
+    pub to: CommitDetails,
     pub files: Vec<FileChange>,
 }
 
@@ -263,6 +272,35 @@ impl Repo {
 
     /// Metadata and changed files of one commit.
     pub fn commit_details(&self, rev: &str) -> Result<CommitDetails> {
+        let mut d = self.commit_info(rev)?;
+        let base = d.parents.first().map(String::as_str).unwrap_or(EMPTY_TREE);
+        d.files = self.changes(&[base, &d.id])?;
+        Ok(d)
+    }
+
+    /// Two commits, and the files that differ from `base` to `to`. They need not be related.
+    pub fn compare(&self, base: &str, to: &str) -> Result<Comparison> {
+        let (base, to) = (self.commit_info(base)?, self.commit_info(to)?);
+        let files = self.changes(&[&base.id, &to.id])?;
+        Ok(Comparison { base, to, files })
+    }
+
+    /// The patch from `base` to `to`: of all files, or of one (`old_path` as in `show_file`).
+    pub fn compare_patch(
+        &self,
+        base: &str,
+        to: &str,
+        path: Option<&str>,
+        old_path: Option<&str>,
+    ) -> Result<String> {
+        let mut args = vec!["diff", "-M", "--no-color", base, to, "--"];
+        args.extend(old_path);
+        args.extend(path);
+        git(&self.root, &args)
+    }
+
+    /// Metadata of one commit, without its files.
+    fn commit_info(&self, rev: &str) -> Result<CommitDetails> {
         let out = git(
             &self.root,
             &[
@@ -290,8 +328,6 @@ impl Repo {
             return Err(GitError::Parse(out));
         };
         let parents: Vec<String> = parents.split_whitespace().map(String::from).collect();
-        let base = parents.first().map(String::as_str).unwrap_or(EMPTY_TREE);
-        let files = self.changes(&[base, id])?;
         Ok(CommitDetails {
             id: id.into(),
             short: short.into(),
@@ -303,7 +339,7 @@ impl Repo {
             commit_date: commit_date.into(),
             subject: subject.into(),
             body: body.trim().into(),
-            files,
+            files: Vec::new(),
         })
     }
 
@@ -412,14 +448,7 @@ impl Repo {
     /// rename source as `old_path` so the patch shows a rename, not a new file.
     pub fn show_file(&self, commit: &str, path: &str, old_path: Option<&str>) -> Result<String> {
         let parents = git(&self.root, &["rev-list", "--parents", "-n", "1", commit])?;
-        let base = parents
-            .split_whitespace()
-            .nth(1)
-            .unwrap_or(EMPTY_TREE)
-            .to_string();
-        let mut args = vec!["diff", "-M", "--no-color", &base, commit, "--"];
-        args.extend(old_path);
-        args.push(path);
-        git_allow_1(&self.root, &args)
+        let base = parents.split_whitespace().nth(1).unwrap_or(EMPTY_TREE);
+        self.compare_patch(base, commit, Some(path), old_path)
     }
 }

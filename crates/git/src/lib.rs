@@ -5,10 +5,11 @@ mod fetch;
 mod history;
 mod staging;
 mod sync;
+mod tags;
 
 pub use branches::{Branches, ResetMode, ResetUndo, SwitchTo};
 pub use fetch::{FetchError, FetchInfo};
-pub use history::{CommitDetails, FileChange, GraphCommit, RefKind, RefLabel};
+pub use history::{CommitDetails, Comparison, FileChange, GraphCommit, RefKind, RefLabel};
 pub use staging::{LastCommit, WorkingState};
 pub use sync::{PushTo, Sync};
 

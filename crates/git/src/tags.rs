@@ -1,0 +1,36 @@
+//! Creating tags. Pushing them is in `sync.rs`.
+
+use crate::{GitError, Repo, Result, git};
+
+impl Repo {
+    /// Tag `commit`. With a message the tag is annotated (and signed, if the user's git is set to
+    /// sign tags); without one it is a plain name for the commit.
+    pub fn create_tag(&self, name: &str, commit: &str, message: &str) -> Result<()> {
+        let run = |args: &[&str]| git(self.root(), args);
+        let full = format!("refs/tags/{name}");
+        if name.is_empty() {
+            return Err(GitError::Refused("Give the tag a name.".into()));
+        }
+        if name.starts_with('-') || run(&["check-ref-format", &full]).is_err() {
+            return Err(GitError::Refused(format!(
+                "\"{name}\" can't be the name of a tag. Spaces and some special characters are \
+                 not allowed."
+            )));
+        }
+        if run(&["show-ref", "--verify", "--quiet", &full]).is_ok() {
+            return Err(GitError::Refused(format!(
+                "There is already a tag \"{name}\"."
+            )));
+        }
+        let message = message.trim();
+        if message.is_empty() {
+            // Signing would need a message, and git would open an editor for it.
+            run(&["tag", "--no-sign", name, commit])?;
+        } else {
+            // Else git drops lines that start with "#", such as "#12 is fixed".
+            let keep = "--cleanup=whitespace";
+            run(&["tag", "-a", keep, "-m", message, name, commit])?;
+        }
+        Ok(())
+    }
+}
