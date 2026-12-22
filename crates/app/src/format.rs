@@ -1,5 +1,6 @@
 //! Small display formatting helpers.
 
+use crate::zoom::zpx;
 use chrono::{DateTime, Utc};
 use gpui_kit::component::Theme;
 use gpui_kit::gpui::Hsla;
@@ -31,11 +32,11 @@ pub fn number_pill(
     label: impl Into<gpui_kit::gpui::SharedString>,
     theme: &Theme,
 ) -> gpui_kit::gpui::Div {
-    use gpui_kit::gpui::{ParentElement as _, Styled as _, div, px};
+    use gpui_kit::gpui::{ParentElement as _, Styled as _, div};
     div()
         .flex_none()
-        .px(px(5.))
-        .rounded(px(4.))
+        .px(zpx(5.))
+        .rounded(zpx(4.))
         // Tinted with the text color so it shows on every surface (cards, sidebar, header).
         .bg(theme.muted_foreground.opacity(0.18))
         .text_xs()

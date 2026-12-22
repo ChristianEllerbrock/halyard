@@ -3,11 +3,12 @@
 
 use crate::panels::build_number;
 use crate::state::AppModel;
+use crate::zoom::zpx;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::gpui::{
     AnyElement, App, AppContext as _, Context, Entity, Global, IntoElement, ParentElement as _,
-    Styled as _, div, px,
+    Styled as _, div,
 };
 use orch_update::{Install, Release, Source};
 use std::path::PathBuf;
@@ -333,7 +334,7 @@ pub fn footer(cx: &App) -> impl IntoElement + use<> {
     };
     div()
         .flex_none()
-        .h(px(26.))
+        .h(zpx(26.))
         .w_full()
         .px_3()
         .flex()

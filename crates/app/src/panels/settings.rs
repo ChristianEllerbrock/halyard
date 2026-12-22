@@ -3,6 +3,7 @@
 //! The orchestrator agent is chosen on the toolbar's Start orchestrator button.
 
 use crate::state::{AppModel, ModelEvent};
+use crate::zoom::zpx;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Sizable as _;
@@ -13,7 +14,7 @@ use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window,
-    div, px,
+    div,
 };
 use orch_agents::mcp_link::McpLink;
 use orch_agents::models::Models;
@@ -229,7 +230,7 @@ impl SettingsPanel {
             .flex_row()
             .items_center()
             .gap_2()
-            .child(div().w(px(110.)).text_sm().child(title));
+            .child(div().w(zpx(110.)).text_sm().child(title));
         match card.and_then(|c| c.models.as_ref()) {
             None => {
                 row = row.child(
@@ -407,7 +408,7 @@ impl Render for SettingsPanel {
 
         let mut col = div()
             .w_full()
-            .max_w(px(720.))
+            .max_w(zpx(720.))
             .flex_none()
             .p_4()
             .flex()

@@ -1,6 +1,7 @@
 //! The About page of the settings dialog: the app's name, build number and commit, and updates.
 
 use crate::updater::{self, State, Updater};
+use crate::zoom::zpx;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
@@ -8,7 +9,7 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::gpui::{
     ClipboardItem, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    Render, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
 /// Goes up with every release; empty for a development build (see `build.rs`).
@@ -141,7 +142,7 @@ impl Render for AboutPanel {
                 .flex()
                 .gap_2()
                 .text_sm()
-                .child(div().w(px(80.)).flex_none().text_color(muted).child(label))
+                .child(div().w(zpx(80.)).flex_none().text_color(muted).child(label))
                 .child(div().min_w_0().child(value))
         };
         let number = if NUMBER.is_empty() {

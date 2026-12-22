@@ -4,6 +4,7 @@
 use crate::format::fmt_tokens;
 use crate::panels::tool_view::{self, ToolKind};
 use crate::state::{AppModel, CenterView, Lane, ModelEvent, OpenTarget};
+use crate::zoom::zpx;
 use chrono::{DateTime, Utc};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
@@ -384,7 +385,7 @@ impl BoardPanel {
             .text_ellipsis()
             .child(truncate(&task.title, 80));
         let (title, title_below) = match repo {
-            Some(_) => (div().flex_1(), Some(title.flex_none().pl(px(28.)))),
+            Some(_) => (div().flex_1(), Some(title.flex_none().pl(zpx(28.)))),
             None => (title, None),
         };
 
@@ -415,7 +416,7 @@ impl BoardPanel {
                     .child(
                         div()
                             .flex_none()
-                            .size(px(20.))
+                            .size(zpx(20.))
                             .rounded_md()
                             .flex()
                             .items_center()
@@ -447,7 +448,7 @@ impl BoardPanel {
                         .flex_row()
                         .items_center()
                         .gap_1()
-                        .pl(px(28.))
+                        .pl(zpx(28.))
                         .text_xs()
                         .text_color(muted)
                         .child(Icon::new(IconName::GitBranch).xsmall().text_color(muted))
@@ -468,7 +469,7 @@ impl BoardPanel {
                         .flex()
                         .flex_row()
                         .gap_2()
-                        .pl(px(28.))
+                        .pl(zpx(28.))
                         .text_xs()
                         .text_color(muted)
                         .children(meta),
@@ -482,7 +483,7 @@ impl BoardPanel {
                         .flex_row()
                         .items_center()
                         .gap_1()
-                        .pl(px(28.))
+                        .pl(zpx(28.))
                         .text_xs()
                         .text_color(if merged > 0 { theme.warning } else { muted })
                         .child(Icon::new(IconName::GitMerge).xsmall())
@@ -497,7 +498,7 @@ impl BoardPanel {
                     .flex_wrap()
                     .gap_1()
                     .items_center()
-                    .pl(px(28.))
+                    .pl(zpx(28.))
                     .text_xs()
                     .child(div().text_color(muted).child("after"));
                 for (dep_id, title, done, dep_lane) in deps.iter().take(3) {
@@ -527,7 +528,7 @@ impl BoardPanel {
                                     .into_any_element()
                             } else {
                                 div()
-                                    .size(px(6.))
+                                    .size(zpx(6.))
                                     .rounded_full()
                                     .bg(lane_color(*dep_lane, theme))
                                     .into_any_element()
@@ -746,7 +747,7 @@ impl Render for BoardPanel {
                     .flex()
                     .flex_col()
                     .flex_1()
-                    .min_w(px(180.))
+                    .min_w(zpx(180.))
                     .h_full()
                     .border_r_1()
                     .border_color(border)
@@ -760,7 +761,7 @@ impl Render for BoardPanel {
                             .py_2()
                             .border_b_1()
                             .border_color(border)
-                            .child(div().size(px(8.)).rounded_full().bg(dot))
+                            .child(div().size(zpx(8.)).rounded_full().bg(dot))
                             .child(div().text_sm().text_color(foreground).child(lane.title()))
                             .child(div().flex_1())
                             .when(!watch.is_empty(), |d| {

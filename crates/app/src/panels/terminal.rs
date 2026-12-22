@@ -1,5 +1,6 @@
 //! A terminal panel: draws an `orch_pty::TerminalSession` and forwards keyboard input.
 
+use crate::zoom::{self, zpx};
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::dock::Panel;
@@ -34,13 +35,28 @@ const FONT_SIZE: f32 = 13.;
 const LINE_HEIGHT: f32 = 18.;
 const PADDING: f32 = 6.;
 
+// The same at the current zoom.
+fn font_size() -> f32 {
+    FONT_SIZE * zoom::factor()
+}
+
+/// Whole pixels, so that no gaps show between colored lines.
+fn line_height() -> f32 {
+    (LINE_HEIGHT * zoom::factor()).round()
+}
+
+fn padding() -> f32 {
+    PADDING * zoom::factor()
+}
+
 pub struct TerminalPanel {
     title: SharedString,
     session: Option<Arc<TerminalSession>>,
     error: Option<String>,
     exited: Option<Option<i32>>,
     focus_handle: FocusHandle,
-    cell_width: Option<Pixels>,
+    /// Measured at the zoom (in percent) next to it.
+    cell_width: Option<(Pixels, u32)>,
     last_bounds: Option<Bounds<Pixels>>,
     /// Text an input method is composing (dead key, IME), not yet sent.
     marked_text: Option<String>,
@@ -150,16 +166,21 @@ impl TerminalPanel {
     }
 
     fn cell_width(&mut self, window: &mut Window, cx: &App) -> Pixels {
-        if let Some(w) = self.cell_width {
+        let zoom = zoom::percent();
+        if let Some((w, at)) = self.cell_width
+            && at == zoom
+        {
             return w;
         }
+        // Other rows and columns fit into the same bounds now.
+        self.last_bounds = None;
         let ts = window.text_system();
         let id = ts.resolve_font(&Self::mono_font(cx));
         let w = ts
-            .advance(id, px(FONT_SIZE), 'm')
+            .advance(id, px(font_size()), 'm')
             .map(|s| s.width)
-            .unwrap_or(px(FONT_SIZE * 0.6));
-        self.cell_width = Some(w);
+            .unwrap_or(px(font_size() * 0.6));
+        self.cell_width = Some((w, zoom));
         w
     }
 
@@ -170,10 +191,10 @@ impl TerminalPanel {
         }
         self.last_bounds = Some(bounds);
         let Some(s) = &self.session else { return };
-        let w = f32::from(bounds.size.width) - 2. * PADDING;
-        let h = f32::from(bounds.size.height) - 2. * PADDING;
+        let w = f32::from(bounds.size.width) - 2. * padding();
+        let h = f32::from(bounds.size.height) - 2. * padding();
         let cols = (w / f32::from(cell_width)).floor().max(10.) as u16;
-        let rows = (h / LINE_HEIGHT).floor().max(3.) as u16;
+        let rows = (h / line_height()).floor().max(3.) as u16;
         s.resize(Size { cols, rows });
     }
 
@@ -218,9 +239,9 @@ impl TerminalPanel {
         cx: &mut Context<Self>,
     ) {
         let Some(s) = &self.session else { return };
-        let dy = f32::from(ev.delta.pixel_delta(px(LINE_HEIGHT)).y) + self.scroll_rest;
-        let lines = (dy / LINE_HEIGHT).trunc();
-        self.scroll_rest = dy - lines * LINE_HEIGHT;
+        let dy = f32::from(ev.delta.pixel_delta(px(line_height())).y) + self.scroll_rest;
+        let lines = (dy / line_height()).trunc();
+        self.scroll_rest = dy - lines * line_height();
         if lines == 0. {
             return;
         }
@@ -229,11 +250,12 @@ impl TerminalPanel {
         if snap.mouse_report {
             // The cell under the pointer, 1-based, as mouse reports count.
             let origin = self.last_bounds.map(|b| b.origin).unwrap_or_default();
-            let cell = f32::from(self.cell_width.unwrap_or(px(8.)));
-            let x = f32::from(ev.position.x - origin.x) - PADDING;
-            let y = f32::from(ev.position.y - origin.y) - PADDING;
+            let cell = f32::from(self.cell_width.map_or(px(8.), |(w, _)| w));
+            let x = f32::from(ev.position.x - origin.x) - padding();
+            let y = f32::from(ev.position.y - origin.y) - padding();
             let col = ((x / cell).max(0.) as u16).min(snap.size.cols.saturating_sub(1)) + 1;
-            let row = ((y / LINE_HEIGHT).max(0.) as u16).min(snap.size.rows.saturating_sub(1)) + 1;
+            let row =
+                ((y / line_height()).max(0.) as u16).min(snap.size.rows.saturating_sub(1)) + 1;
             let report = wheel_report(lines > 0, col, row, snap.sgr_mouse);
             s.write(report.repeat(lines.unsigned_abs() as usize));
         } else if snap.alt_screen {
@@ -389,7 +411,7 @@ impl EntityInputHandler for TerminalPanel {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         // Where the IME candidate window goes: the cursor cell.
-        let cell = self.cell_width.unwrap_or(px(8.));
+        let cell = self.cell_width.map_or(px(8.), |(w, _)| w);
         let (row, col) = self
             .session
             .as_ref()
@@ -398,10 +420,10 @@ impl EntityInputHandler for TerminalPanel {
         Some(Bounds::new(
             element_bounds.origin
                 + gpui_kit::gpui::point(
-                    px(PADDING) + cell * col as f32,
-                    px(PADDING + LINE_HEIGHT * row as f32),
+                    px(padding()) + cell * col as f32,
+                    px(padding() + line_height() * row as f32),
                 ),
-            gpui_kit::gpui::size(cell, px(LINE_HEIGHT)),
+            gpui_kit::gpui::size(cell, px(line_height())),
         ))
     }
 
@@ -476,7 +498,7 @@ impl Render for TerminalPanel {
                 let mut line = div()
                     .flex()
                     .flex_row()
-                    .h(px(LINE_HEIGHT))
+                    .h(px(line_height()))
                     .whitespace_nowrap();
                 let mut col = 0usize;
                 for span in row {
@@ -526,10 +548,10 @@ impl Render for TerminalPanel {
             .relative()
             .overflow_hidden()
             .bg(bg)
-            .p(px(PADDING))
+            .p(px(padding()))
             .font(mono)
-            .text_size(px(FONT_SIZE))
-            .line_height(px(LINE_HEIGHT))
+            .text_size(px(font_size()))
+            .line_height(px(line_height()))
             .child(
                 canvas(
                     move |bounds, _, cx| {
@@ -554,10 +576,10 @@ impl Render for TerminalPanel {
                 el.child(
                     div()
                         .absolute()
-                        .top(px(6.))
-                        .right(px(10.))
+                        .top(zpx(6.))
+                        .right(zpx(10.))
                         .px_2()
-                        .py(px(2.))
+                        .py(zpx(2.))
                         .rounded_md()
                         .bg(cx.theme().secondary)
                         .text_color(cx.theme().muted_foreground)

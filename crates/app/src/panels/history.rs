@@ -9,6 +9,7 @@ use crate::format::{
 use crate::graph::{self, Row};
 use crate::graph_columns::Column;
 use crate::state::{AppModel, CenterView, CommitSelection, HistoryRev, ModelEvent, OpenTarget};
+use crate::zoom::zpx;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
@@ -412,9 +413,9 @@ fn paint_edges(
             let mid = top + bounds.size.height / 2.;
             let bottom = top + bounds.size.height;
             let mut stroke = |from: usize, to: usize, y0, y1, color: Hsla| {
-                let mut b = PathBuilder::stroke(px(2.));
-                let p0 = point(ox + px(lane_x(from)), y0);
-                let p1 = point(ox + px(lane_x(to)), y1);
+                let mut b = PathBuilder::stroke(zpx(2.));
+                let p0 = point(ox + zpx(lane_x(from)), y0);
+                let p1 = point(ox + zpx(lane_x(to)), y1);
                 b.move_to(p0);
                 if from == to {
                     b.line_to(p1);
@@ -469,7 +470,7 @@ impl Render for HistoryPanel {
             .flex()
             .flex_none()
             .items_center()
-            .h(px(24.))
+            .h(zpx(24.))
             .border_b_1()
             .border_color(theme.border)
             .text_xs()
@@ -482,7 +483,7 @@ impl Render for HistoryPanel {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .px(px(6.))
+                        .px(zpx(6.))
                         .truncate()
                         .child(col.title()),
                 );
@@ -495,9 +496,9 @@ impl Render for HistoryPanel {
                 .absolute()
                 .top_0()
                 .h_full()
-                .w(px(7.))
-                .when(right_of_message, |d| d.left(px(-3.)))
-                .when(!right_of_message, |d| d.right(px(-3.)))
+                .w(zpx(7.))
+                .when(right_of_message, |d| d.left(zpx(-3.)))
+                .when(!right_of_message, |d| d.right(zpx(-3.)))
                 .cursor_col_resize()
                 .flex()
                 .justify_center()
@@ -508,11 +509,11 @@ impl Render for HistoryPanel {
                 div()
                     .relative()
                     .flex_none()
-                    .w(px(cols.width(col, gw)))
+                    .w(zpx(cols.width(col, gw)))
                     .h_full()
                     .flex()
                     .items_center()
-                    .px(px(6.))
+                    .px(zpx(6.))
                     .child(div().truncate().child(col.title()))
                     .child(handle),
             );
@@ -576,10 +577,10 @@ impl Render for HistoryPanel {
                         // Ref pills.
                         let cols = this.model.read(cx).graph_columns().clone();
                         let mut pills = div()
-                            .w(px(cols.width(Column::Refs, gw)))
+                            .w(zpx(cols.width(Column::Refs, gw)))
                             .flex_none()
                             .overflow_hidden()
-                            .px(px(6.))
+                            .px(zpx(6.))
                             .flex()
                             .items_center()
                             .gap_1();
@@ -599,8 +600,8 @@ impl Render for HistoryPanel {
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .h(px(20.))
-                                .px(px(6.))
+                                .h(zpx(20.))
+                                .px(zpx(6.))
                                 .min_w_0()
                                 .rounded_md()
                                 .border_1()
@@ -662,7 +663,7 @@ impl Render for HistoryPanel {
                                 pills = pills.child(
                                     div()
                                         .flex_none()
-                                        .px(px(4.))
+                                        .px(zpx(4.))
                                         .rounded_md()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
@@ -685,7 +686,7 @@ impl Render for HistoryPanel {
                         let mut graph_col = div()
                             .relative()
                             .flex_none()
-                            .w(px(cols.width(Column::Graph, gw)))
+                            .w(zpx(cols.width(Column::Graph, gw)))
                             .h_full()
                             .overflow_hidden()
                             .child(paint_edges(
@@ -698,27 +699,27 @@ impl Render for HistoryPanel {
                                 div()
                                     .absolute()
                                     .left_0()
-                                    .top(px(ROW_H / 2. - 0.5))
+                                    .top(zpx(ROW_H / 2. - 0.5))
                                     .h(px(1.))
-                                    .w(px(lane_x(row.col)))
+                                    .w(zpx(lane_x(row.col)))
                                     .bg(color),
                             );
                         }
                         let dot = if is_wip {
                             div()
                                 .absolute()
-                                .left(px(lane_x(row.col) - 7.))
-                                .top(px(ROW_H / 2. - 7.))
-                                .size(px(14.))
+                                .left(zpx(lane_x(row.col) - 7.))
+                                .top(zpx(ROW_H / 2. - 7.))
+                                .size(zpx(14.))
                                 .rounded_full()
                                 .border_2()
                                 .border_color(theme.muted_foreground)
                         } else if merge {
                             div()
                                 .absolute()
-                                .left(px(lane_x(row.col) - 5.))
-                                .top(px(ROW_H / 2. - 5.))
-                                .size(px(10.))
+                                .left(zpx(lane_x(row.col) - 5.))
+                                .top(zpx(ROW_H / 2. - 5.))
+                                .size(zpx(10.))
                                 .rounded_full()
                                 .bg(color)
                         } else {
@@ -743,9 +744,9 @@ impl Render for HistoryPanel {
                                 .flatten();
                             div()
                                 .absolute()
-                                .left(px(dot_left))
-                                .top(px((ROW_H - 20.) / 2.))
-                                .size(px(20.))
+                                .left(zpx(dot_left))
+                                .top(zpx((ROW_H - 20.) / 2.))
+                                .size(zpx(20.))
                                 .rounded_full()
                                 .border_2()
                                 .border_color(color)
@@ -753,7 +754,7 @@ impl Render for HistoryPanel {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_size(px(9.))
+                                .text_size(zpx(9.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(fg)
                                 .map(|d| match picture {
@@ -813,8 +814,8 @@ impl Render for HistoryPanel {
                         let cell = |col: Column, text: String, mono: bool| {
                             div()
                                 .flex_none()
-                                .w(px(cols.width(col, gw)))
-                                .px(px(6.))
+                                .w(zpx(cols.width(col, gw)))
+                                .px(zpx(6.))
                                 .truncate()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
@@ -830,7 +831,7 @@ impl Render for HistoryPanel {
                             .map(|c| relative_time(&c.date))
                             .unwrap_or_default();
                         let sha = commit.as_ref().map(|c| c.short.clone()).unwrap_or_default();
-                        let mut message = Some(div().flex_1().min_w_0().px(px(6.)).child(msg));
+                        let mut message = Some(div().flex_1().min_w_0().px(zpx(6.)).child(msg));
                         let (mut pills, mut graph_col) = (Some(pills), Some(graph_col));
                         let cells: Vec<gpui_kit::gpui::AnyElement> = cols
                             .visible()
@@ -856,13 +857,13 @@ impl Render for HistoryPanel {
                             .id(("hrow", ix))
                             .flex()
                             .items_center()
-                            .h(px(ROW_H))
+                            .h(zpx(ROW_H))
                             .w_full()
                             .text_sm()
                             .cursor_pointer()
                             .when(selected == Some(ix), |e| e.bg(selection_bg(&theme)))
                             .when(selected != Some(ix), |e| e.hover(move |s| s.bg(hover)))
-                            .pr(px(6.))
+                            .pr(zpx(6.))
                             .children(cells)
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 window.focus(&this.focus_handle, cx);
@@ -900,8 +901,10 @@ impl Render for HistoryPanel {
         root.on_drag_move(
             cx.listener(move |this, ev: &DragMoveEvent<ColumnDrag>, _, cx| {
                 let col = ev.drag(cx).0;
-                let x = f32::from(ev.event.position.x - ev.bounds.left());
-                let table = f32::from(ev.bounds.size.width);
+                // Widths are kept as they are at 100 %.
+                let zoom = crate::zoom::factor();
+                let x = f32::from(ev.event.position.x - ev.bounds.left()) / zoom;
+                let table = f32::from(ev.bounds.size.width) / zoom;
                 let mut cols = this.model.read(cx).graph_columns().clone();
                 cols.drag(col, x, table, gw);
                 this.model.update(cx, |m, cx| m.set_graph_columns(cols, cx));

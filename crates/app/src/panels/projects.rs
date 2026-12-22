@@ -3,6 +3,7 @@
 
 use crate::format::selection_bg;
 use crate::state::{AppModel, CenterView, ModelEvent, OpenTarget};
+use crate::zoom::zpx;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
@@ -18,7 +19,7 @@ use gpui_kit::gpui::{
     App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _,
 };
 use orch_core::model::{ProjectId, Scope, TaskId, TaskState};
 use orch_git::{Branches, SwitchTo};
@@ -481,7 +482,7 @@ impl ProjectsPanel {
             let active = self.model.read(cx).shows(&target);
             row = row.child(
                 div()
-                    .rounded(px(4.))
+                    .rounded(zpx(4.))
                     .when(active, |d| d.bg(selection_bg(&theme)))
                     .child(
                         Button::new(SharedString::from(format!("repo-{id}-{project}")))
@@ -826,7 +827,7 @@ impl ProjectsPanel {
                             .child(
                                 div()
                                     .flex_none()
-                                    .size(px(8.))
+                                    .size(zpx(8.))
                                     .rounded_full()
                                     .bg(state_color(t.state, cx)),
                             )
@@ -844,7 +845,7 @@ impl ProjectsPanel {
                     )
                     .child(
                         div()
-                            .pl(px(16.))
+                            .pl(zpx(16.))
                             .truncate()
                             .text_xs()
                             .text_color(theme.muted_foreground)

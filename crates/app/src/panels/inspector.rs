@@ -267,7 +267,7 @@ impl InspectorPanel {
                     .gap_1p5()
                     .child(
                         div()
-                            .pt(gpui_kit::gpui::px(2.))
+                            .pt(crate::zoom::zpx(2.))
                             .child(crate::format::number_pill(label, &theme)),
                     )
                     .child(

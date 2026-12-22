@@ -4,6 +4,7 @@
 use crate::panels::credentials::CredentialsSection;
 use crate::panels::wrap_up::WrapUpSection;
 use crate::state::{AppModel, CenterView, OpenTarget};
+use crate::zoom::zpx;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Disableable as _;
@@ -16,7 +17,7 @@ use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use orch_core::model::{ProjectId, Workspace, WorkspaceId};
 
@@ -198,7 +199,7 @@ impl Render for WorkspaceSettingsPanel {
 
         root.child(
             div()
-                .max_w(px(640.))
+                .max_w(zpx(640.))
                 .p_6()
                 .flex()
                 .flex_col()

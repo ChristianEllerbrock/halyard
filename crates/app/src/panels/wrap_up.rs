@@ -2,6 +2,7 @@
 //! orchestrator, and the last handoff note.
 
 use crate::state::AppModel;
+use crate::zoom::zpx;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -10,7 +11,7 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, Window,
-    div, px,
+    div,
 };
 use orch_core::model::Scope;
 
@@ -80,7 +81,7 @@ impl Render for WrapUpSection {
                             .text_sm()
                             .child("What \u{201c}Wrap up\u{201d} asks the orchestrator"),
                     )
-                    .child(Textarea::new(&self.text).h(px(150.)))
+                    .child(Textarea::new(&self.text).h(zpx(150.)))
                     .child(
                         div()
                             .flex()
