@@ -98,7 +98,7 @@ Double-click a branch label, or right-click a row with branches ("Check out deve
 
 ## Commit details (Inspector)
 
-Clicking a commit (or WIP) in the Graph shows it in the Inspector (`panels/commit_details.rs`, list logic in `panels/file_list.rs`), modeled on GitKraken:
+Clicking a commit (or WIP) in the Graph, or moving to it with the arrow keys, shows it in the Inspector and brings the Inspector's tab to the front if a thread opened next to it covers it (`panels/commit_details.rs`, list logic in `panels/file_list.rs`), modeled on GitKraken:
 
 - Message, author, parent links, the Halyard task that made it.
 - Change summary with icons: ✎ N modified, + N added, − N deleted, → N renamed; the line totals; a button that opens all changes in one diff.

@@ -216,6 +216,10 @@ impl Workspace {
                         this.open_thread(*task, window, cx)
                     }
                 }
+                // A right dock the user closed stays closed.
+                ModelEvent::ShowInspector => {
+                    this.select_tab(this.inspector, window, cx);
+                }
                 ModelEvent::AskRemoveProject(p) => this.ask_remove_project(*p, window, cx),
                 ModelEvent::AskInitRepo(path) => this.ask_init_repo(path.clone(), window, cx),
                 ModelEvent::ProjectRemoved(p) => {

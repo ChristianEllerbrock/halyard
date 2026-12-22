@@ -39,6 +39,9 @@ pub enum ModelEvent {
     TaskChanged(TaskId),
     Agent(AgentEvent),
     SelectionChanged,
+    /// The user picked something the Inspector shows: bring its tab to the front, which a
+    /// thread opened next to it may cover.
+    ShowInspector,
     /// The orchestrator asked to merge this task; the user must approve or decline.
     MergeRequested(TaskId),
     /// Show something in a center tab (the workspace opens it, or selects it if open).
@@ -904,6 +907,13 @@ impl AppModel {
             cx.emit(ModelEvent::SelectionChanged);
             cx.notify();
         }
+    }
+
+    /// The user picked a Graph row: select it and show it in the Inspector, also when the
+    /// row was selected already.
+    pub fn show_commit(&mut self, sel: CommitSelection, cx: &mut Context<Self>) {
+        self.select_commit(Some(sel), cx);
+        cx.emit(ModelEvent::ShowInspector);
     }
 
     /// Show `target` in the preview tab (see [`ModelEvent::Preview`]).

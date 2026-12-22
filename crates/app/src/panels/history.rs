@@ -315,7 +315,7 @@ impl HistoryPanel {
         let Some(rev) = self.rev_at(ix) else { return };
         let project = self.project;
         self.model.update(cx, |m, cx| {
-            m.select_commit(Some(CommitSelection { project, rev }), cx)
+            m.show_commit(CommitSelection { project, rev }, cx)
         });
     }
 
