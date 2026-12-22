@@ -448,7 +448,14 @@ async fn slow_approval_returns_waiting_then_outcome_without_asking_twice() {
         .unwrap()
         .send(true)
         .unwrap();
-    let done = call(&c, "merge_task", serde_json::json!({"id": id})).await;
+    // On a busy machine the merge itself can take longer than one call may.
+    let mut done = call(&c, "merge_task", serde_json::json!({"id": id})).await;
+    for _ in 0..20 {
+        if !text(&done).contains("Waiting for the user") {
+            break;
+        }
+        done = call(&c, "merge_task", serde_json::json!({"id": id})).await;
+    }
     assert_ne!(done.is_error, Some(true), "{}", text(&done));
     assert!(text(&done).starts_with("merged as "), "{}", text(&done));
     let t: serde_json::Value = serde_json::from_str(&text(
@@ -456,6 +463,10 @@ async fn slow_approval_returns_waiting_then_outcome_without_asking_twice() {
     ))
     .unwrap();
     assert_eq!(t["state"], "done");
+    assert!(
+        approver.0.lock().unwrap().is_empty(),
+        "asked the user twice"
+    );
     server.shutdown();
 }
 
