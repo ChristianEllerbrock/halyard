@@ -1,6 +1,7 @@
 //! Center tab: one project file, read-only, with line numbers and syntax highlighting.
 
 use crate::state::{AppModel, CenterView, OpenTarget};
+use crate::zoom::zpx;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
@@ -13,7 +14,7 @@ use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, Task, Window, div,
 };
 use orch_core::model::ProjectId;
 use std::path::PathBuf;
@@ -249,7 +250,7 @@ impl Render for CodePanel {
             .flex_row()
             .items_center()
             .justify_between()
-            .h(px(28.))
+            .h(zpx(28.))
             .px_2()
             .border_b_1()
             .border_color(theme.border)
@@ -334,7 +335,7 @@ impl Render for CodePanel {
                 .overflow_y_scroll()
                 .child(
                     div()
-                        .max_w(px(860.))
+                        .max_w(zpx(860.))
                         .px_6()
                         .py_4()
                         .text_color(theme.foreground)

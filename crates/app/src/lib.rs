@@ -19,6 +19,7 @@ mod updater;
 mod window_state;
 mod workspace;
 mod workspace_dialogs;
+mod zoom;
 
 use gpui_kit::gpui::{
     App, AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions, px, size,
@@ -46,6 +47,7 @@ pub fn run(open: Option<std::path::PathBuf>) {
                     return;
                 }
             };
+            zoom::init(cx);
             updater::init(cx);
             avatars::init(cx);
             // Reopen where the window was left, if that place is still on a display.

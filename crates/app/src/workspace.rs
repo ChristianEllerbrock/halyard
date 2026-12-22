@@ -11,6 +11,7 @@ use crate::panels::{
 use crate::state::{AppModel, CenterView, Lane, ModelEvent, OpenTarget};
 use crate::tab_menu::CloseTabs;
 use crate::updater::Updater;
+use crate::zoom::zpx;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Placement;
 use gpui_kit::base::dock::NodeId;
@@ -241,8 +242,34 @@ impl Workspace {
         .detach();
         cx.observe(&Updater::global(cx), |_, _, cx| cx.notify())
             .detach();
+        let mut zoom = crate::zoom::percent();
+        cx.observe_global_in::<crate::zoom::Zoom>(window, move |this, window, cx| {
+            let now = crate::zoom::percent();
+            let factor = now as f32 / zoom as f32;
+            if now != zoom {
+                zoom = now;
+                this.scale_docks(factor, window, cx);
+            }
+        })
+        .detach();
         this.sync_project(window, cx);
         this
+    }
+
+    /// The zoom changed by `factor`: the docks around the center keep showing as much as before.
+    fn scale_docks(&mut self, factor: f32, window: &mut Window, cx: &mut Context<Self>) {
+        self.dock.update(cx, |area, cx| {
+            for place in [
+                DockPlacement::Left,
+                DockPlacement::Right,
+                DockPlacement::Bottom,
+            ] {
+                if let Some(size) = area.dock_size(place) {
+                    area.set_dock_size(place, size * factor, window, cx);
+                }
+            }
+        });
+        self.schedule_save(cx);
     }
 
     /// The layout of a first start: sidebar tabs left, board center, inspector right, shell
@@ -281,9 +308,9 @@ impl Workspace {
                 window,
                 cx,
             );
-            area.set_dock_size(DockPlacement::Left, px(260.), window, cx);
-            area.set_dock_size(DockPlacement::Right, px(340.), window, cx);
-            area.set_dock_size(DockPlacement::Bottom, px(300.), window, cx);
+            area.set_dock_size(DockPlacement::Left, zpx(260.), window, cx);
+            area.set_dock_size(DockPlacement::Right, zpx(340.), window, cx);
+            area.set_dock_size(DockPlacement::Bottom, zpx(300.), window, cx);
         });
     }
 

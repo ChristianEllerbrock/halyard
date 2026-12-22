@@ -1,6 +1,7 @@
 //! The dialog to write down, change or delete a note: a bug or task for the orchestrator.
 
 use crate::state::{AppModel, ModelEvent};
+use crate::zoom::zpx;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::WindowExt as _;
@@ -8,7 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, AppContext as _, Focusable as _, ParentElement as _, Styled as _, Window, div, px,
+    App, AppContext as _, Focusable as _, ParentElement as _, Styled as _, Window, div,
 };
 use orch_core::model::{Note, NoteKind, ProjectId, TaskId, TaskState};
 use std::cell::RefCell;
@@ -169,7 +170,7 @@ fn ask(id: Option<TaskId>, project: ProjectId, window: &mut Window, cx: &mut App
         let (title, text) = (title.clone(), text.clone());
         alert
             .title(heading.clone())
-            .width(px(560.))
+            .width(zpx(560.))
             // Escape would throw away what was typed.
             .keyboard(false)
             .child(body)

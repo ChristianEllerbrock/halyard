@@ -9,11 +9,13 @@ use crate::format::{
 use crate::graph::{self, Row};
 use crate::graph_columns::Column;
 use crate::state::{AppModel, CenterView, CommitSelection, HistoryRev, ModelEvent, OpenTarget};
+use crate::zoom::zpx;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
+use gpui_kit::component::Theme;
 use gpui_kit::component::dock::Panel;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
@@ -32,6 +34,8 @@ use std::time::Duration;
 
 const ROW_H: f32 = 28.;
 const LANE_W: f32 = 18.;
+/// Size of the picture before a commit message.
+const AVATAR: f32 = 20.;
 const MAX_LANES: usize = 12;
 const MAX_COMMITS: usize = 1000;
 const WIP_ID: &str = "WIP";
@@ -398,6 +402,52 @@ fn lane_x(col: usize) -> f32 {
     col as f32 * LANE_W + LANE_W / 2. + 4.
 }
 
+/// Who made a commit: the agent's letter as on the Board, or the person's picture, else
+/// their initials.
+fn avatar(
+    commit: &GraphCommit,
+    agent: Option<&str>,
+    pictures: bool,
+    theme: &Theme,
+    cx: &mut App,
+) -> impl IntoElement + use<> {
+    let person = person_key(&commit.author, &commit.email);
+    let (text, fill) = match agent {
+        Some(agent) => (
+            initials(agent).chars().take(1).collect(),
+            agent_color(agent, theme),
+        ),
+        None => (initials(&commit.author), person_color(&person, theme)),
+    };
+    let picture = (pictures && agent.is_none())
+        .then(|| Avatars::global(cx).update(cx, |a, cx| a.get(&person, cx)))
+        .flatten();
+    let fg = theme.background;
+    let letters = move || {
+        div()
+            .size_full()
+            .rounded_full()
+            .bg(fill)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(zpx(9.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(fg)
+            .child(text.clone())
+            .into_any_element()
+    };
+    div().flex_none().size(zpx(AVATAR)).child(match picture {
+        Some(picture) => img(picture)
+            .size_full()
+            .rounded_full()
+            // One that can't be read.
+            .with_fallback(letters)
+            .into_any_element(),
+        None => letters(),
+    })
+}
+
 /// Paint one row's edges.
 fn paint_edges(
     up: Vec<(usize, usize, Hsla)>,
@@ -412,9 +462,9 @@ fn paint_edges(
             let mid = top + bounds.size.height / 2.;
             let bottom = top + bounds.size.height;
             let mut stroke = |from: usize, to: usize, y0, y1, color: Hsla| {
-                let mut b = PathBuilder::stroke(px(2.));
-                let p0 = point(ox + px(lane_x(from)), y0);
-                let p1 = point(ox + px(lane_x(to)), y1);
+                let mut b = PathBuilder::stroke(zpx(2.));
+                let p0 = point(ox + zpx(lane_x(from)), y0);
+                let p1 = point(ox + zpx(lane_x(to)), y1);
                 b.move_to(p0);
                 if from == to {
                     b.line_to(p1);
@@ -469,7 +519,7 @@ impl Render for HistoryPanel {
             .flex()
             .flex_none()
             .items_center()
-            .h(px(24.))
+            .h(zpx(24.))
             .border_b_1()
             .border_color(theme.border)
             .text_xs()
@@ -482,7 +532,7 @@ impl Render for HistoryPanel {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .px(px(6.))
+                        .px(zpx(6.))
                         .truncate()
                         .child(col.title()),
                 );
@@ -495,9 +545,9 @@ impl Render for HistoryPanel {
                 .absolute()
                 .top_0()
                 .h_full()
-                .w(px(7.))
-                .when(right_of_message, |d| d.left(px(-3.)))
-                .when(!right_of_message, |d| d.right(px(-3.)))
+                .w(zpx(7.))
+                .when(right_of_message, |d| d.left(zpx(-3.)))
+                .when(!right_of_message, |d| d.right(zpx(-3.)))
                 .cursor_col_resize()
                 .flex()
                 .justify_center()
@@ -508,11 +558,11 @@ impl Render for HistoryPanel {
                 div()
                     .relative()
                     .flex_none()
-                    .w(px(cols.width(col, gw)))
+                    .w(zpx(cols.width(col, gw)))
                     .h_full()
                     .flex()
                     .items_center()
-                    .px(px(6.))
+                    .px(zpx(6.))
                     .child(div().truncate().child(col.title()))
                     .child(handle),
             );
@@ -576,10 +626,10 @@ impl Render for HistoryPanel {
                         // Ref pills.
                         let cols = this.model.read(cx).graph_columns().clone();
                         let mut pills = div()
-                            .w(px(cols.width(Column::Refs, gw)))
+                            .w(zpx(cols.width(Column::Refs, gw)))
                             .flex_none()
                             .overflow_hidden()
-                            .px(px(6.))
+                            .px(zpx(6.))
                             .flex()
                             .items_center()
                             .gap_1();
@@ -599,8 +649,8 @@ impl Render for HistoryPanel {
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .h(px(20.))
-                                .px(px(6.))
+                                .h(zpx(20.))
+                                .px(zpx(6.))
                                 .min_w_0()
                                 .rounded_md()
                                 .border_1()
@@ -662,7 +712,7 @@ impl Render for HistoryPanel {
                                 pills = pills.child(
                                     div()
                                         .flex_none()
-                                        .px(px(4.))
+                                        .px(zpx(4.))
                                         .rounded_md()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
@@ -680,12 +730,11 @@ impl Render for HistoryPanel {
                                 .map(|e| (e.from, e.to, lane_color(e.color, &theme)))
                                 .collect::<Vec<_>>()
                         };
-                        let dot_left = lane_x(row.col) - 10.;
                         let merge = commit.as_ref().is_some_and(|c| c.parents.len() > 1);
                         let mut graph_col = div()
                             .relative()
                             .flex_none()
-                            .w(px(cols.width(Column::Graph, gw)))
+                            .w(zpx(cols.width(Column::Graph, gw)))
                             .h_full()
                             .overflow_hidden()
                             .child(paint_edges(
@@ -698,84 +747,39 @@ impl Render for HistoryPanel {
                                 div()
                                     .absolute()
                                     .left_0()
-                                    .top(px(ROW_H / 2. - 0.5))
+                                    .top(zpx(ROW_H / 2. - 0.5))
                                     .h(px(1.))
-                                    .w(px(lane_x(row.col)))
+                                    .w(zpx(lane_x(row.col)))
                                     .bg(color),
                             );
                         }
-                        let dot = if is_wip {
+                        // The dots tell the branch only; who made a commit is before its message.
+                        let circle = |size: f32| {
                             div()
                                 .absolute()
-                                .left(px(lane_x(row.col) - 7.))
-                                .top(px(ROW_H / 2. - 7.))
-                                .size(px(14.))
+                                .left(zpx(lane_x(row.col) - size / 2.))
+                                .top(zpx((ROW_H - size) / 2.))
+                                .size(zpx(size))
                                 .rounded_full()
-                                .border_2()
-                                .border_color(theme.muted_foreground)
-                        } else if merge {
-                            div()
-                                .absolute()
-                                .left(px(lane_x(row.col) - 5.))
-                                .top(px(ROW_H / 2. - 5.))
-                                .size(px(10.))
-                                .rounded_full()
-                                .bg(color)
+                        };
+                        let checked_out = refs.iter().any(|r| {
+                            matches!(
+                                r.kind,
+                                RefKind::Local { current: true } | RefKind::DetachedHead
+                            )
+                        });
+                        graph_col = if is_wip {
+                            graph_col
+                                .child(circle(14.).border_2().border_color(theme.muted_foreground))
                         } else {
-                            // The ring has the branch's color, like the lines; what is inside tells who.
-                            let (author, email) = commit
-                                .as_ref()
-                                .map_or(("", ""), |c| (c.author.as_str(), c.email.as_str()));
-                            let person = person_key(author, email);
-                            let (text, fill, fg) = match &task_commit {
-                                Some(agent) => {
-                                    let letter: String = initials(agent).chars().take(1).collect();
-                                    (letter, agent_color(agent, &theme), theme.background)
-                                }
-                                None => (
-                                    initials(author),
-                                    theme.background,
-                                    person_color(&person, &theme),
-                                ),
-                            };
-                            let picture = (pictures && task_commit.is_none())
-                                .then(|| Avatars::global(cx).update(cx, |a, cx| a.get(&person, cx)))
-                                .flatten();
-                            div()
-                                .absolute()
-                                .left(px(dot_left))
-                                .top(px((ROW_H - 20.) / 2.))
-                                .size(px(20.))
-                                .rounded_full()
-                                .border_2()
-                                .border_color(color)
-                                .bg(fill)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(9.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(fg)
-                                .map(|d| match picture {
-                                    Some(picture) => d.child(
-                                        img(picture)
-                                            .size_full()
-                                            .rounded_full()
-                                            // One that can't be read.
-                                            .with_fallback(move || {
-                                                div()
-                                                    .size_full()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(text.clone())
-                                                    .into_any_element()
-                                            }),
-                                    ),
-                                    None => d.child(text),
+                            graph_col
+                                .child(circle(if merge { 8. } else { 12. }).bg(color))
+                                .when(checked_out, |d| {
+                                    d.child(
+                                        circle(18.).border_2().border_color(theme.muted_foreground),
+                                    )
                                 })
                         };
-                        graph_col = graph_col.child(dot);
 
                         // Message column.
                         let msg = if is_wip {
@@ -789,6 +793,8 @@ impl Render for HistoryPanel {
                                 .flex()
                                 .items_center()
                                 .gap_2()
+                                // In line with the messages below.
+                                .child(div().flex_none().size(zpx(AVATAR)))
                                 .child(
                                     div()
                                         .italic()
@@ -800,21 +806,27 @@ impl Render for HistoryPanel {
                                 .when(d > 0, |e| e.child(part("\u{2212}", d, 'D')))
                         } else {
                             let c = commit.as_ref().expect("commit row");
-                            div().flex().items_center().w_full().child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(theme.foreground)
-                                    .child(c.subject.clone()),
-                            )
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .w_full()
+                                .child(avatar(c, task_commit.as_deref(), pictures, &theme, cx))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(theme.foreground)
+                                        .child(c.subject.clone()),
+                                )
                         };
                         // Author, date and SHA: their own columns (empty on the WIP row).
                         let cell = |col: Column, text: String, mono: bool| {
                             div()
                                 .flex_none()
-                                .w(px(cols.width(col, gw)))
-                                .px(px(6.))
+                                .w(zpx(cols.width(col, gw)))
+                                .px(zpx(6.))
                                 .truncate()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
@@ -830,7 +842,7 @@ impl Render for HistoryPanel {
                             .map(|c| relative_time(&c.date))
                             .unwrap_or_default();
                         let sha = commit.as_ref().map(|c| c.short.clone()).unwrap_or_default();
-                        let mut message = Some(div().flex_1().min_w_0().px(px(6.)).child(msg));
+                        let mut message = Some(div().flex_1().min_w_0().px(zpx(6.)).child(msg));
                         let (mut pills, mut graph_col) = (Some(pills), Some(graph_col));
                         let cells: Vec<gpui_kit::gpui::AnyElement> = cols
                             .visible()
@@ -856,13 +868,13 @@ impl Render for HistoryPanel {
                             .id(("hrow", ix))
                             .flex()
                             .items_center()
-                            .h(px(ROW_H))
+                            .h(zpx(ROW_H))
                             .w_full()
                             .text_sm()
                             .cursor_pointer()
                             .when(selected == Some(ix), |e| e.bg(selection_bg(&theme)))
                             .when(selected != Some(ix), |e| e.hover(move |s| s.bg(hover)))
-                            .pr(px(6.))
+                            .pr(zpx(6.))
                             .children(cells)
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 window.focus(&this.focus_handle, cx);
@@ -900,8 +912,10 @@ impl Render for HistoryPanel {
         root.on_drag_move(
             cx.listener(move |this, ev: &DragMoveEvent<ColumnDrag>, _, cx| {
                 let col = ev.drag(cx).0;
-                let x = f32::from(ev.event.position.x - ev.bounds.left());
-                let table = f32::from(ev.bounds.size.width);
+                // Widths are kept as they are at 100 %.
+                let zoom = crate::zoom::factor();
+                let x = f32::from(ev.event.position.x - ev.bounds.left()) / zoom;
+                let table = f32::from(ev.bounds.size.width) / zoom;
                 let mut cols = this.model.read(cx).graph_columns().clone();
                 cols.drag(col, x, table, gw);
                 this.model.update(cx, |m, cx| m.set_graph_columns(cols, cx));

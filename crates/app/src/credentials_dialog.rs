@@ -1,6 +1,7 @@
 //! The dialog to create, change and enter a credential set (see `orch_runtime::credentials`).
 
 use crate::state::AppModel;
+use crate::zoom::zpx;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
@@ -11,7 +12,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, AppContext as _, Entity, Focusable as _, InteractiveElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use orch_core::model::Scope;
 use orch_runtime::credentials::{CredentialField, FieldInput, MASK, MIN_MASKED};
@@ -167,7 +168,7 @@ pub fn ask(scope: Scope, set: Option<String>, window: &mut Window, cx: &mut App)
             .child(
                 div()
                     .id("credential-fields")
-                    .max_h(px(300.))
+                    .max_h(zpx(300.))
                     .overflow_y_scroll()
                     .child(fields),
             )
@@ -199,7 +200,7 @@ pub fn ask(scope: Scope, set: Option<String>, window: &mut Window, cx: &mut App)
         let (model, draft, name, set) = (model.clone(), draft.clone(), name.clone(), set.clone());
         alert
             .title(title.clone())
-            .width(px(600.))
+            .width(zpx(600.))
             // Escape would throw away what was typed.
             .keyboard(false)
             .child(body)

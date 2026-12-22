@@ -1,10 +1,11 @@
 //! The Tools page of the settings dialog: the orchestrator's MCP tools, grouped by what
 //! they do, as the AI sees them (from `orch_mcp::catalog`).
 
+use crate::zoom::zpx;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::gpui::{
     Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    Render, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use orch_mcp::catalog::{ToolDoc, ToolEffect, tool_catalog};
 
@@ -44,7 +45,7 @@ impl Render for ToolsPanel {
 
         let mut col = div()
             .w_full()
-            .max_w(px(760.))
+            .max_w(zpx(760.))
             .flex_none()
             .p_4()
             .flex()
@@ -149,7 +150,7 @@ impl Render for ToolsPanel {
                                         .text_color(muted)
                                         .child(p.ty.clone()),
                                 )
-                                .child(div().flex_none().w(px(52.)).child(if p.required {
+                                .child(div().flex_none().w(zpx(52.)).child(if p.required {
                                     div().text_color(theme.foreground).child("required")
                                 } else {
                                     div().text_color(muted).child("optional")

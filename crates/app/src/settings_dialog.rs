@@ -2,7 +2,8 @@
 //! project. Opening it again only switches the page of the open one. Project settings live with the project (see `panels/project_settings.rs`), not here.
 
 use crate::format::selection_bg;
-use crate::panels::{AboutPanel, SettingsPanel, ToolsPanel};
+use crate::panels::{AboutPanel, AppearancePanel, SettingsPanel, ToolsPanel};
+use crate::zoom::zpx;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::dialog::DialogId;
@@ -10,22 +11,29 @@ use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, FontWeight, Global,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div,
 };
 
 /// A page of the global settings, listed on the dialog's left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
+    Appearance,
     Agents,
     Tools,
     About,
 }
 
 impl Section {
-    const ALL: [Section; 3] = [Section::Agents, Section::Tools, Section::About];
+    const ALL: [Section; 4] = [
+        Section::Appearance,
+        Section::Agents,
+        Section::Tools,
+        Section::About,
+    ];
 
     fn label(self) -> &'static str {
         match self {
+            Section::Appearance => "Appearance",
             Section::Agents => "AIs",
             Section::Tools => "Tools",
             Section::About => "About",
@@ -60,9 +68,9 @@ pub fn open_at(section: Section, window: &mut Window, cx: &mut App) {
     let content = view.downgrade();
     let id = window.open_dialog(cx, move |dialog, window, _| {
         // The pages scroll, so they need a fixed height: less in a small window.
-        let height = px(640.).min(window.viewport_size().height * 0.85);
+        let height = zpx(640.).min(window.viewport_size().height * 0.85);
         dialog
-            .width(px(860.))
+            .width(zpx(860.))
             .centered()
             .p_0()
             // Return must not close it.
@@ -92,6 +100,7 @@ fn forget(cx: &mut App) {
 
 pub struct SettingsView {
     section: Section,
+    appearance: Entity<AppearancePanel>,
     agents: Entity<SettingsPanel>,
     tools: Entity<ToolsPanel>,
     about: Entity<AboutPanel>,
@@ -101,6 +110,7 @@ impl SettingsView {
     fn new(section: Section, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
             section,
+            appearance: cx.new(|_| AppearancePanel::default()),
             agents: cx.new(|cx| SettingsPanel::new(window, cx)),
             tools: cx.new(|_| ToolsPanel::new()),
             about: cx.new(AboutPanel::new),
@@ -110,7 +120,7 @@ impl SettingsView {
     fn nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let mut col = div()
-            .w(px(200.))
+            .w(zpx(200.))
             .flex_none()
             .h_full()
             .border_r_1()
@@ -164,6 +174,7 @@ impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let content = match self.section {
+            Section::Appearance => self.appearance.clone().into_any_element(),
             Section::Agents => self.agents.clone().into_any_element(),
             Section::Tools => self.tools.clone().into_any_element(),
             Section::About => self.about.clone().into_any_element(),
@@ -177,7 +188,7 @@ impl Render for SettingsView {
                 // The dialog's close button is on the right of this row.
                 div()
                     .flex_none()
-                    .h(px(40.))
+                    .h(zpx(40.))
                     .px_4()
                     .flex()
                     .items_center()

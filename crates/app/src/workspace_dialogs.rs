@@ -1,6 +1,7 @@
 //! The dialogs to create and to delete a workspace.
 
 use crate::state::AppModel;
+use crate::zoom::zpx;
 use anyhow::Context as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme as _;
@@ -12,7 +13,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, AppContext as _, Entity, InteractiveElement as _, ParentElement as _, PathPromptOptions,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use orch_core::model::{Project, ProjectId, Workspace, WorkspaceId};
 use std::cell::RefCell;
@@ -245,7 +246,7 @@ fn ask(base: Option<ProjectId>, window: &mut Window, cx: &mut App) {
             .child(
                 div()
                     .id("new-workspace-repos")
-                    .max_h(px(320.))
+                    .max_h(zpx(320.))
                     .overflow_y_scroll()
                     .child(checks),
             )

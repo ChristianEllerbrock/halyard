@@ -4,6 +4,7 @@
 use crate::format::{relative_time, selection_bg, status_color};
 use crate::panels::file_list::{self, Counts, Entry, Row};
 use crate::state::{AppModel, CommitSelection, HistoryRev, ModelEvent, OpenTarget};
+use crate::zoom::zpx;
 use chrono::{DateTime, Local};
 use gpui_kit::AppContext as _;
 use gpui_kit::assets::IconName;
@@ -18,7 +19,7 @@ use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     ClickEvent, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
-    Window, div, px,
+    Window, div,
 };
 use orch_git::{CommitDetails, FileChange, Repo, WorkingState};
 use std::collections::HashSet;
@@ -422,7 +423,7 @@ impl CommitDetailsView {
                     cx.notify();
                 }))
             })
-            .child(div().flex_1().min_w(px(8.)));
+            .child(div().flex_1().min_w(zpx(8.)));
         if commit.is_some() {
             tools = tools.child(
                 Checkbox::new("view-all-files")
@@ -593,7 +594,7 @@ impl CommitDetailsView {
             .flex_row()
             .items_center()
             .gap_1()
-            .pl(px(16.0 * depth as f32))
+            .pl(zpx(16.0 * depth as f32))
             .py_0p5()
             .rounded_sm()
             .text_sm()
@@ -669,7 +670,7 @@ impl CommitDetailsView {
             .flex_row()
             .items_center()
             .gap_2()
-            .pl(px(16.0 * depth as f32))
+            .pl(zpx(16.0 * depth as f32))
             .py_0p5()
             .rounded_sm()
             .text_sm()
@@ -787,7 +788,7 @@ impl CommitDetailsView {
             .flex_row()
             .items_center()
             .gap_2()
-            .pl(px(16.0 * depth as f32))
+            .pl(zpx(16.0 * depth as f32))
             .py_0p5()
             .rounded_sm()
             .text_sm()
@@ -1084,7 +1085,7 @@ impl CommitDetailsView {
             message = message.child(
                 div()
                     .id("commit-body")
-                    .max_h(px(180.0))
+                    .max_h(zpx(180.0))
                     .overflow_y_scroll()
                     .text_sm()
                     .text_color(muted)
@@ -1095,7 +1096,7 @@ impl CommitDetailsView {
                             .lines()
                             // flex_none: in the scrolling box, lines must keep their wrapped
                             // height instead of shrinking onto each other.
-                            .map(|l| div().flex_none().min_h(px(8.0)).child(l.to_string())),
+                            .map(|l| div().flex_none().min_h(zpx(8.0)).child(l.to_string())),
                     ),
             );
         }

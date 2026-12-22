@@ -11,6 +11,7 @@ use crate::panels::tool_view::{
     DiffLine, ToolInfo, ToolKind, classify, clean_output, diff_lines, group_summary, head, relative,
 };
 use crate::state::{AppModel, CenterView, ModelEvent, OpenTarget};
+use crate::zoom::zpx;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
@@ -503,7 +504,7 @@ fn mono_box(theme: &Theme) -> Div {
 }
 
 fn chevron(open: bool, theme: &Theme) -> Div {
-    div().w(px(14.)).flex_none().child(
+    div().w(zpx(14.)).flex_none().child(
         Icon::new(if open {
             IconName::ChevronDown
         } else {
@@ -839,7 +840,7 @@ impl ThreadPanel {
             .child(if can_open {
                 chevron(open, theme)
             } else {
-                div().w(px(14.)).flex_none()
+                div().w(zpx(14.)).flex_none()
             })
             .child(Icon::new(icon).small().text_color(if is_error {
                 theme.danger
@@ -889,7 +890,7 @@ impl ThreadPanel {
             .flex_col()
             .gap_1()
             .child(row)
-            .when_some(body, |d, b| d.child(div().pl(px(22.)).child(b)))
+            .when_some(body, |d, b| d.child(div().pl(zpx(22.)).child(b)))
             .into_any_element()
     }
 
@@ -972,7 +973,7 @@ impl ThreadPanel {
                     .when(*open, |d| {
                         d.child(
                             div()
-                                .ml(px(10.))
+                                .ml(zpx(10.))
                                 .pl_3()
                                 .border_l_1()
                                 .border_color(theme.border)
@@ -1073,7 +1074,7 @@ impl ThreadPanel {
             });
         let mut el = div().flex().flex_col().gap_1().child(row);
         if open {
-            let mut inner = div().flex().flex_col().gap_1().pl(px(22.));
+            let mut inner = div().flex().flex_col().gap_1().pl(zpx(22.));
             for i in first..end {
                 if let Some(item) = self.item(i, places, theme, cx) {
                     inner = inner.child(item);

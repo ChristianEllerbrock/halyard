@@ -3,6 +3,7 @@
 use crate::format::fmt_tokens;
 use crate::state::{AppModel, CenterView, OpenTarget};
 use crate::stats::{self, Row};
+use crate::zoom::zpx;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Theme;
@@ -10,7 +11,7 @@ use gpui_kit::component::dock::Panel;
 use gpui_kit::gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use orch_core::model::ProjectId;
 
@@ -102,7 +103,7 @@ fn tile(theme: &Theme, label: &'static str, value: String) -> impl IntoElement {
         .flex()
         .flex_col()
         .gap_1()
-        .min_w(px(110.))
+        .min_w(zpx(110.))
         .px_3()
         .py_2()
         .rounded_md()
@@ -125,7 +126,7 @@ fn tile(theme: &Theme, label: &'static str, value: String) -> impl IntoElement {
 
 fn num(theme: &Theme, text: String, muted: bool) -> impl IntoElement {
     div()
-        .w(px(NUM_W))
+        .w(zpx(NUM_W))
         .flex_none()
         .flex()
         .justify_end()
@@ -157,7 +158,7 @@ fn table_row(
         .child(
             div()
                 .flex_1()
-                .min_w(px(LABEL_MIN_W))
+                .min_w(zpx(LABEL_MIN_W))
                 .overflow_hidden()
                 .child(label),
         );
@@ -229,8 +230,8 @@ impl Render for StatsPanel {
         let s = stats::compute(m.tasks_of(self.project));
 
         let mut body = div()
-            .max_w(px(820.))
-            .min_w(px(LABEL_MIN_W + 5. * NUM_W + 120.))
+            .max_w(zpx(820.))
+            .min_w(zpx(LABEL_MIN_W + 5. * NUM_W + 120.))
             .p_6()
             .flex()
             .flex_col()

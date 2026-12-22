@@ -1,5 +1,6 @@
 //! Small display formatting helpers.
 
+use crate::zoom::zpx;
 use chrono::{DateTime, Utc};
 use gpui_kit::component::Theme;
 use gpui_kit::gpui::Hsla;
@@ -31,11 +32,11 @@ pub fn number_pill(
     label: impl Into<gpui_kit::gpui::SharedString>,
     theme: &Theme,
 ) -> gpui_kit::gpui::Div {
-    use gpui_kit::gpui::{ParentElement as _, Styled as _, div, px};
+    use gpui_kit::gpui::{ParentElement as _, Styled as _, div};
     div()
         .flex_none()
-        .px(px(5.))
-        .rounded(px(4.))
+        .px(zpx(5.))
+        .rounded(zpx(4.))
         // Tinted with the text color so it shows on every surface (cards, sidebar, header).
         .bg(theme.muted_foreground.opacity(0.18))
         .text_xs()
@@ -97,7 +98,7 @@ const PERSON_HUES: [f32; 12] = [
     0., 22., 45., 75., 130., 170., 195., 215., 245., 275., 300., 332.,
 ];
 
-/// The color of a person's initials in the Graph: the same in every repository.
+/// The color behind a person's initials in the Graph: the same in every repository.
 pub fn person_color(key: &str, theme: &Theme) -> Hsla {
     let ix = person_index(key);
     let hue = PERSON_HUES[ix % 12] / 360.;
