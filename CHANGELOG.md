@@ -3,6 +3,10 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
+## Next build
+
+- **Closing a tab** in the middle goes back to the tab you came from, such as the Board, not to the one next to it.
+
 ## Build 15 (2026-12-22)
 
 - **Progress of a running task:** its card on the Board shows the step the agent is at, such as "Step 3 of 6 · Run the tests", with a small bar. Agents are now asked to split longer work into steps and to say when they begin one. Small tasks may show none.

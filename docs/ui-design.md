@@ -188,6 +188,8 @@ A workspace joins two or more projects (repositories) that belong together, such
 
 Right-clicking a center tab's title opens Close, Close others, Close to the left, Close to the right and Close all (`crates/app/src/tab_menu.rs`). They act on the tab's group; tabs that cannot close (the Board) stay. A center panel draws its title with `tab_menu::tab_title` and returns no `tab_name`, because the dock's tab bar shows `tab_name` instead of the title when it has one.
 
+Closing the displayed center tab, in whatever way, goes back to the tab displayed before it in that group (`crates/app/src/tab_history.rs`, fed by the dock's layout changes); the dock alone would show the neighbor. Only a finished or cancelled rebase always goes back to the Graph.
+
 ## Saved layout
 
 The tab layout is saved to `<data dir>/halyard/layout.json` (next to the database) whenever it changes and on quit, and restored on start: open tabs per project, their order and splits, active tabs, dock sizes and which dock is open, and the selected project. See `crates/app/src/layout.rs`.
