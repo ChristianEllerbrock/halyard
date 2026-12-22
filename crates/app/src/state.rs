@@ -20,6 +20,7 @@ use orch_core::model::{
     Workspace, WorkspaceId,
 };
 use orch_core::store::Store;
+use orch_git::ResetUndo;
 use orch_mcp::launcher::{
     Subject, orchestrator_request, orchestrator_spec, write_claude_mcp_config,
 };
@@ -62,6 +63,8 @@ pub enum ModelEvent {
     /// Show a diff in the single preview tab, replacing what it showed (like Zed's preview
     /// tabs). A target already open in its own tab is selected instead.
     Preview(OpenTarget),
+    /// Close the center tab with this, and go back to the Graph.
+    CloseTarget(OpenTarget),
     /// The project's working tree, index or commits changed through Halyard; git views
     /// reload now instead of at their next poll.
     RepoChanged(ProjectId),
@@ -216,6 +219,8 @@ pub struct AppModel {
     switching: Option<ProjectId>,
     /// Why the last switch failed, until dismissed.
     switch_error: Option<(ProjectId, String)>,
+    /// The resets of this run of Halyard that can be undone, the last one at the end.
+    resets: HashMap<ProjectId, Vec<ResetUndo>>,
     _save_columns: Option<gpui_kit::gpui::Task<()>>,
 }
 
@@ -307,6 +312,7 @@ impl AppModel {
             graph_columns,
             switching: None,
             switch_error: None,
+            resets: HashMap::new(),
             _save_columns: None,
         });
 
@@ -921,6 +927,11 @@ impl AppModel {
         cx.emit(ModelEvent::Preview(target));
     }
 
+    /// Ask the workspace to close the tab with `target`.
+    pub fn close_target(&mut self, target: OpenTarget, cx: &mut Context<Self>) {
+        cx.emit(ModelEvent::CloseTarget(target));
+    }
+
     /// Ask the workspace to close tabs around `panel` (from a tab's right-click menu).
     pub fn close_tabs(&mut self, panel: PanelId, which: CloseTabs, cx: &mut Context<Self>) {
         cx.emit(ModelEvent::CloseTabs(panel, which));
@@ -1188,6 +1199,72 @@ impl AppModel {
         }
     }
 
+    /// The AI for questions about `project`: the one chosen as orchestrator.
+    pub fn asked_agent(&self, project: ProjectId) -> Option<String> {
+        let scope = self
+            .scope()
+            .filter(|s| self.scope_projects(*s).contains(&project))
+            .unwrap_or(Scope::Project(project));
+        self.scope_agent(scope)
+    }
+
+    /// Run `job` on the worker threads. Dropping the future stops it.
+    fn stoppable<T, F>(&self, job: F) -> impl Future<Output = Result<T>> + use<T, F>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        let mut set = tokio::task::JoinSet::new();
+        set.spawn_on(job, self.tokio.handle());
+        async move {
+            match set.join_next().await {
+                Some(Ok(res)) => res,
+                Some(Err(e)) => Err(anyhow!("{e}")),
+                None => Err(anyhow!("it was stopped")),
+            }
+        }
+    }
+
+    /// Let that AI write the message for what is staged: summary and description.
+    /// Dropping the future stops the AI.
+    pub fn write_commit_message(
+        &self,
+        project: ProjectId,
+        amend: bool,
+        draft: String,
+    ) -> impl Future<Output = Result<(String, String)>> + use<> {
+        let agent = self.asked_agent(project).unwrap_or_default();
+        let rt = self.rt.clone();
+        self.stoppable(rt.write_commit_message(project, agent, amend, draft))
+    }
+
+    /// Start an explanation of a commit by the AI chosen as orchestrator, in a run of its own.
+    /// Gives the AI's name, the answer so far whenever it grows, and the whole answer.
+    /// Dropping the last stops the AI.
+    #[allow(clippy::type_complexity)]
+    pub fn explain_commit(
+        &self,
+        project: ProjectId,
+        rev: String,
+    ) -> Result<(
+        String,
+        mpsc::UnboundedReceiver<String>,
+        impl Future<Output = Result<orch_runtime::Explanation>> + use<>,
+    )> {
+        let agent = self
+            .asked_agent(project)
+            .ok_or_else(|| anyhow!("unknown project"))?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let run = self
+            .rt
+            .clone()
+            .explain_commit(project, agent.clone(), rev, move |text| {
+                let _ = tx.send(text);
+            });
+        let answer = self.stoppable(run);
+        Ok((agent, rx, answer))
+    }
+
     /// Choose which agent runs as the scope's orchestrator (takes effect on the next start).
     pub fn set_orchestrator_agent(
         &mut self,
@@ -1362,6 +1439,66 @@ impl AppModel {
         to: orch_git::SwitchTo,
         cx: &mut Context<Self>,
     ) {
+        let run = move |rt: &Runtime| rt.switch_branch(project, &to);
+        self.move_head(project, "Not switched.", cx, run, |_, _| {});
+    }
+
+    /// Move the branch checked out in the project folder to a commit, on a worker thread.
+    pub fn reset_branch(
+        &mut self,
+        project: ProjectId,
+        branch: String,
+        commit: String,
+        mode: orch_git::ResetMode,
+        cx: &mut Context<Self>,
+    ) {
+        let run = move |rt: &Runtime| rt.reset_branch(project, &branch, &commit, mode);
+        self.move_head(project, "Not reset.", cx, run, move |this, undo| {
+            this.resets.entry(project).or_default().extend(undo);
+        });
+    }
+
+    /// The second half of a pull, after the fetch (`fetch.rs`), on a worker thread.
+    pub fn merge_upstream(&mut self, project: ProjectId, branch: String, cx: &mut Context<Self>) {
+        let run = move |rt: &Runtime| rt.merge_upstream(project, &branch);
+        self.move_head(project, "Not pulled.", cx, run, |_, ()| {});
+    }
+
+    /// Discard every uncommitted change in the project folder. Undone like a reset.
+    pub fn discard_changes(&mut self, project: ProjectId, cx: &mut Context<Self>) {
+        let run = move |rt: &Runtime| rt.discard_changes(project);
+        self.move_head(project, "Not discarded.", cx, run, move |this, undo| {
+            this.resets.entry(project).or_default().extend(undo);
+        });
+    }
+
+    /// The last reset in `project`, while its branch is still where the reset put it.
+    pub fn last_reset(&self, project: ProjectId, branch: &str, head: &str) -> Option<&ResetUndo> {
+        let last = self.resets.get(&project)?.last()?;
+        (last.branch == branch && last.to == head).then_some(last)
+    }
+
+    /// Take the last reset in `project` back.
+    pub fn undo_reset(&mut self, project: ProjectId, cx: &mut Context<Self>) {
+        let Some(undo) = self.resets.get(&project).and_then(|r| r.last()).cloned() else {
+            return;
+        };
+        let run = move |rt: &Runtime| rt.undo_reset(project, &undo);
+        self.move_head(project, "Not undone.", cx, run, move |this, ()| {
+            this.resets.entry(project).or_default().pop();
+        });
+    }
+
+    /// One change of what is checked out at a time. `failed` starts the message of a refused one.
+    /// `done` takes in the result.
+    fn move_head<T: Send + 'static>(
+        &mut self,
+        project: ProjectId,
+        failed: &'static str,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(&Runtime) -> Result<T> + Send + 'static,
+        done: impl FnOnce(&mut Self, T) + 'static,
+    ) {
         if self.switching.is_some() {
             return;
         }
@@ -1369,9 +1506,7 @@ impl AppModel {
         self.switch_error = None;
         cx.emit(ModelEvent::BranchSwitch);
         let rt = self.rt.clone();
-        let job = self
-            .tokio
-            .spawn_blocking(move || rt.switch_branch(project, &to));
+        let job = self.tokio.spawn_blocking(move || run(&rt));
         cx.spawn(async move |this, cx| {
             let res = match job.await {
                 Ok(res) => res,
@@ -1379,7 +1514,13 @@ impl AppModel {
             };
             let _ = this.update(cx, |this, cx| {
                 this.switching = None;
-                this.switch_error = res.err().map(|e| (project, switch_error(&e)));
+                match res {
+                    Ok(res) => done(this, res),
+                    Err(e) => {
+                        let e = format!("{failed} {}", switch_error(&e));
+                        this.switch_error = Some((project, e));
+                    }
+                }
                 cx.emit(ModelEvent::BranchSwitch);
                 this.repo_changed(project, cx);
             });
@@ -1387,12 +1528,25 @@ impl AppModel {
         .detach();
     }
 
-    /// The project whose branch is being switched.
+    /// See `Runtime::hard_reset_loss`; on a worker thread.
+    pub fn hard_reset_loss(
+        &self,
+        project: ProjectId,
+        commit: String,
+    ) -> impl Future<Output = Result<orch_runtime::ResetLoss>> + use<> {
+        let rt = self.rt.clone();
+        let job = self
+            .tokio
+            .spawn_blocking(move || rt.hard_reset_loss(project, &commit));
+        async move { job.await.map_err(|e| anyhow!("{e}"))? }
+    }
+
+    /// The project whose branch is being switched or reset.
     pub fn switching(&self) -> Option<ProjectId> {
         self.switching
     }
 
-    /// Why the last switch failed, if it was in `project`.
+    /// Why the last switch or reset failed, if it was in `project`.
     pub fn switch_error(&self, project: ProjectId) -> Option<String> {
         let (p, e) = self.switch_error.as_ref()?;
         (*p == project).then(|| e.clone())

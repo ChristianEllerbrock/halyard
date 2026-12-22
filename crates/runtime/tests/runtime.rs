@@ -1077,3 +1077,60 @@ async fn tasks_keep_the_branch_they_were_planned_on() {
     assert_eq!(new.base.as_deref(), Some("other"));
     rt.merge_task(new.id).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explains_a_commit_without_a_task() {
+    // Writes down what it was asked.
+    let a = fake_agent(
+        "reader",
+        r#"echo "$PROMPT" > "$(dirname "$0")/asked"
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"I will look"},{"type":"tool_use","id":"t","name":"Read","input":{}}]}}'"#,
+        true,
+    );
+    let asked = Path::new(&a.command).with_file_name("asked");
+    let (rt, p) = setup(vec![
+        a,
+        fake_agent("broken", "echo no login >&2; exit 1", true),
+    ]);
+    let mut live = Vec::new();
+    let got = rt
+        .clone()
+        .explain_commit(p.id, "reader".into(), "HEAD".into(), |t| live.push(t))
+        .await
+        .unwrap();
+    assert_eq!(
+        (got.text.as_str(), live),
+        ("working", vec!["I will look".into(), "working".into()])
+    );
+    assert_eq!(got.model.as_deref(), Some("fake"));
+    let asked = fs::read_to_string(asked).unwrap();
+    assert!(asked.contains("diff --git"), "{asked}");
+    assert!(rt.store().list_tasks(p.id).unwrap().is_empty());
+
+    let failed = rt.explain_commit(p.id, "broken".into(), "HEAD".into(), |_| {});
+    assert_eq!(failed.await.unwrap_err().to_string(), "no login");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_a_commit_message_from_what_is_staged() {
+    let a = fake_agent(
+        "writer",
+        r#"echo "$PROMPT" > "$(dirname "$0")/asked""#,
+        true,
+    );
+    let asked = Path::new(&a.command).with_file_name("asked");
+    let (rt, p) = setup(vec![a]);
+    let write = |amend| {
+        rt.clone()
+            .write_commit_message(p.id, "writer".into(), amend, "my draft".into())
+    };
+    assert!(write(false).await.is_err());
+    fs::write(p.root.join("staged.txt"), "x\n").unwrap();
+    git(&p.root, &["add", "staged.txt"]);
+    fs::write(p.root.join("other.txt"), "y\n").unwrap();
+    let message = write(false).await.unwrap();
+    assert_eq!(message, ("working".to_string(), String::new()));
+    let asked = fs::read_to_string(asked).unwrap();
+    assert!(asked.contains("staged.txt") && asked.contains("my draft"));
+    assert!(!asked.contains("other.txt"));
+}

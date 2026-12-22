@@ -1,5 +1,6 @@
 //! A terminal panel: draws an `orch_pty::TerminalSession` and forwards keyboard input.
 
+use crate::state::{AppModel, ModelEvent};
 use crate::zoom::{self, zpx};
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
@@ -10,7 +11,9 @@ use gpui_kit::gpui::{
     SharedString, Styled as _, Window, canvas, div, font, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_kit::gpui::{ElementInputHandler, EntityInputHandler, UTF16Selection};
+use orch_core::model::ProjectId;
 use orch_pty::{PtyEvent, ScrollTo, Size, SpawnOptions, TerminalSession};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,11 +52,63 @@ fn padding() -> f32 {
     PADDING * zoom::factor()
 }
 
-pub struct TerminalPanel {
-    title: SharedString,
+/// A program in a terminal, or why it did not start.
+struct Program {
     session: Option<Arc<TerminalSession>>,
     error: Option<String>,
     exited: Option<Option<i32>>,
+}
+
+impl Program {
+    fn start(opts: &SpawnOptions) -> Self {
+        let size = Size {
+            cols: 100,
+            rows: 24,
+        };
+        let (session, error) = match TerminalSession::spawn(opts, size) {
+            Ok(s) => (Some(Arc::new(s)), None),
+            Err(e) => (None, Some(format!("{e:#}"))),
+        };
+        Self {
+            session,
+            error,
+            exited: None,
+        }
+    }
+
+    /// The user's login shell in the project's folder; without one, where Halyard was started.
+    fn shell(project: Option<ProjectId>, cx: &App) -> Self {
+        let root = project.and_then(|p| AppModel::global(cx).read(cx).project_root(p));
+        Self::start(&SpawnOptions {
+            program: std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()),
+            args: vec!["-l".into()],
+            cwd: root
+                .filter(|r| r.is_dir())
+                .or_else(crate::workspace::shell_cwd),
+            env: vec![],
+        })
+    }
+
+    /// Take in what happened since the last call. Whether there is something new to draw.
+    fn update(&mut self) -> bool {
+        let mut dirty = false;
+        for ev in self.session.iter().flat_map(|s| s.drain_events()) {
+            if let PtyEvent::Exited(code) = ev {
+                self.exited = Some(code);
+            }
+            dirty = true;
+        }
+        dirty
+    }
+}
+
+pub struct TerminalPanel {
+    title: SharedString,
+    program: Program,
+    /// The Shell tab only: the project whose shell is shown, and the shells of the other
+    /// projects, which keep running.
+    project: Option<ProjectId>,
+    hidden: HashMap<Option<ProjectId>, Program>,
     focus_handle: FocusHandle,
     /// Measured at the zoom (in percent) next to it.
     cell_width: Option<(Pixels, u32)>,
@@ -68,21 +123,15 @@ pub struct TerminalPanel {
 
 impl TerminalPanel {
     pub fn new(title: impl Into<SharedString>, opts: SpawnOptions, cx: &mut Context<Self>) -> Self {
-        let (session, error) = match TerminalSession::spawn(
-            &opts,
-            Size {
-                cols: 100,
-                rows: 24,
-            },
-        ) {
-            Ok(s) => (Some(Arc::new(s)), None),
-            Err(e) => (None, Some(format!("{e:#}"))),
-        };
+        Self::with(title.into(), Program::start(&opts), cx)
+    }
+
+    fn with(title: SharedString, program: Program, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
-            title: title.into(),
-            session,
-            error,
-            exited: None,
+            title,
+            program,
+            project: None,
+            hidden: HashMap::new(),
             focus_handle: cx.focus_handle(),
             cell_width: None,
             last_bounds: None,
@@ -94,28 +143,47 @@ impl TerminalPanel {
         this
     }
 
-    /// The user's login shell in `cwd`.
-    pub fn shell(
-        title: impl Into<SharedString>,
-        cwd: Option<std::path::PathBuf>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let program = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-        let mut this = Self::new(
-            title,
-            SpawnOptions {
-                program,
-                args: vec!["-l".into()],
-                cwd,
-                env: vec![],
-            },
-            cx,
-        );
+    /// The Shell tab: a login shell for every project, each in the project's folder. It shows
+    /// the one of the selected project and starts it when it is first needed.
+    pub fn shell(title: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        let model = AppModel::global(cx);
+        let project = model.read(cx).selected_project();
+        let mut this = Self::with(title.into(), Program::shell(project, cx), cx);
         this.closable = false;
+        this.project = project;
+        cx.subscribe(&model, |this, model, ev: &ModelEvent, cx| {
+            if let ModelEvent::ProjectRemoved(p) = ev {
+                this.hidden.remove(&Some(*p));
+            }
+            this.show_project(model.read(cx).selected_project(), cx);
+        })
+        .detach();
         this
     }
 
-    /// The shared shell (not an orchestrator terminal): the one a restored layout restarts.
+    fn show_project(&mut self, project: Option<ProjectId>, cx: &mut Context<Self>) {
+        if self.project == project {
+            return;
+        }
+        let next = self
+            .hidden
+            .remove(&project)
+            .filter(|p| p.session.is_some() && p.exited.is_none())
+            .unwrap_or_else(|| Program::shell(project, cx));
+        let last = std::mem::replace(&mut self.program, next);
+        let left = std::mem::replace(&mut self.project, project);
+        // The shell of a project that was removed ends here.
+        if left.is_none_or(|p| AppModel::global(cx).read(cx).project_root(p).is_some()) {
+            self.hidden.insert(left, last);
+        }
+        // Fit the other shell to the panel, too.
+        self.last_bounds = None;
+        self.marked_text = None;
+        self.scroll_rest = 0.;
+        cx.notify();
+    }
+
+    /// The Shell tab (not an orchestrator terminal): the one a restored layout restarts.
     pub fn is_shell(&self) -> bool {
         !self.closable
     }
@@ -126,7 +194,7 @@ impl TerminalPanel {
 
     #[allow(dead_code)]
     pub fn session(&self) -> Option<&Arc<TerminalSession>> {
-        self.session.as_ref()
+        self.program.session.as_ref()
     }
 
     /// Redraw on new output (~60 fps at most).
@@ -137,21 +205,13 @@ impl TerminalPanel {
                     .timer(Duration::from_millis(16))
                     .await;
                 let alive = this.update(cx, |this, cx| {
-                    let Some(s) = &this.session else { return false };
-                    let mut dirty = false;
-                    for ev in s.drain_events() {
-                        match ev {
-                            PtyEvent::Output | PtyEvent::Title(_) => dirty = true,
-                            PtyEvent::Exited(code) => {
-                                this.exited = Some(code);
-                                dirty = true;
-                            }
-                        }
-                    }
-                    if dirty {
+                    if this.program.update() {
                         cx.notify();
                     }
-                    true
+                    for program in this.hidden.values_mut() {
+                        program.update();
+                    }
+                    this.is_shell() || this.program.session.is_some()
                 });
                 if !matches!(alive, Ok(true)) {
                     break;
@@ -190,7 +250,9 @@ impl TerminalPanel {
             return;
         }
         self.last_bounds = Some(bounds);
-        let Some(s) = &self.session else { return };
+        let Some(s) = &self.program.session else {
+            return;
+        };
         let w = f32::from(bounds.size.width) - 2. * padding();
         let h = f32::from(bounds.size.height) - 2. * padding();
         let cols = (w / f32::from(cell_width)).floor().max(10.) as u16;
@@ -199,13 +261,15 @@ impl TerminalPanel {
     }
 
     fn send(&mut self, bytes: &[u8]) {
-        if let Some(s) = &self.session {
+        if let Some(s) = &self.program.session {
             s.write(bytes.to_vec());
         }
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(s) = &self.session else { return };
+        let Some(s) = &self.program.session else {
+            return;
+        };
         let k = &ev.keystroke;
         // Shift-PageUp/PageDown page through the scrollback, as in most terminals.
         if k.modifiers.shift && !k.modifiers.control && !k.modifiers.platform {
@@ -238,7 +302,9 @@ impl TerminalPanel {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(s) = &self.session else { return };
+        let Some(s) = &self.program.session else {
+            return;
+        };
         let dy = f32::from(ev.delta.pixel_delta(px(line_height())).y) + self.scroll_rest;
         let lines = (dy / line_height()).trunc();
         self.scroll_rest = dy - lines * line_height();
@@ -382,7 +448,7 @@ impl EntityInputHandler for TerminalPanel {
         cx: &mut Context<Self>,
     ) {
         self.marked_text = None;
-        if let Some(s) = &self.session
+        if let Some(s) = &self.program.session
             && !text.is_empty()
         {
             s.scroll(ScrollTo::Bottom);
@@ -413,6 +479,7 @@ impl EntityInputHandler for TerminalPanel {
         // Where the IME candidate window goes: the cursor cell.
         let cell = self.cell_width.map_or(px(8.), |(w, _)| w);
         let (row, col) = self
+            .program
             .session
             .as_ref()
             .and_then(|s| s.snapshot().cursor)
@@ -478,7 +545,7 @@ impl Render for TerminalPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let cell_width = self.cell_width(window, cx);
         let mono = Self::mono_font(cx);
-        let snapshot = self.session.as_ref().map(|s| s.snapshot());
+        let snapshot = self.program.session.as_ref().map(|s| s.snapshot());
         // The terminal sits on the app's own background (as in Zed); cells that
         // use the program's default background are left unpainted.
         let bg = cx.theme().background;
@@ -568,7 +635,7 @@ impl Render for TerminalPanel {
                 .absolute()
                 .size_full(),
             )
-            .when_some(self.error.clone(), |el, e| {
+            .when_some(self.program.error.clone(), |el, e| {
                 el.child(div().text_color(rgb(0xf14c4c)).child(e))
             })
             .child(body)
@@ -587,7 +654,7 @@ impl Render for TerminalPanel {
                         .child(format!("↑ {offset} / {history} lines · type to return")),
                 )
             })
-            .when_some(self.exited, |el, code| {
+            .when_some(self.program.exited, |el, code| {
                 el.child(
                     div()
                         .text_color(rgb(0x888888))

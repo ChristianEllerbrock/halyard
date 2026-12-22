@@ -1,6 +1,6 @@
 //! Integration tests against real temporary git repositories.
 
-use orch_git::{GitError, MergeOutcome, Repo, SwitchTo};
+use orch_git::{GitError, MergeOutcome, Repo, ResetMode, SwitchTo, WorkingState};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -548,10 +548,10 @@ fn stage_unstage_and_commit_only_what_is_staged() {
 
     // Nothing to commit without a message; the commit holds only b.txt.
     assert!(matches!(
-        repo.commit_staged("  "),
+        repo.commit_staged("  ", None),
         Err(GitError::Refused(_))
     ));
-    let id = repo.commit_staged("add b").unwrap();
+    let id = repo.commit_staged("add b", None).unwrap();
     let d = repo.commit_details(&id).unwrap();
     assert_eq!(d.subject, "add b");
     assert_eq!(
@@ -568,7 +568,7 @@ fn stage_unstage_and_commit_only_what_is_staged() {
         ["a.txt"]
     );
     assert!(matches!(
-        repo.commit_staged("empty"),
+        repo.commit_staged("empty", None),
         Err(GitError::Refused(_))
     ));
 
@@ -610,7 +610,7 @@ fn staging_works_before_the_first_commit() {
     repo.stage(&["x.txt".into()]).unwrap();
     repo.unstage(&["x.txt".into()]).unwrap();
     repo.stage(&["x.txt".into()]).unwrap();
-    let id = repo.commit_staged("first").unwrap();
+    let id = repo.commit_staged("first", None).unwrap();
     assert_eq!(repo.head_commit().unwrap(), id);
 }
 
@@ -766,4 +766,315 @@ fn fetch_moves_only_the_remote_branches() {
     );
     assert!(matches!(repo.fetch(), Err(orch_git::FetchError::Other(_))));
     assert_eq!(repo.fetch_info().unwrap().last, None);
+}
+
+#[test]
+fn resets_the_current_branch_in_three_ways() {
+    let (dir, repo) = temp_repo();
+    let git = |args: &[&str]| sh(&dir.0, args);
+    let branch = repo.current_branch().unwrap();
+    fs::write(dir.0.join("f.txt"), "one\n").unwrap();
+    let first = repo.commit_all(repo.root(), "one").unwrap().unwrap();
+    fs::write(dir.0.join("f.txt"), "two\n").unwrap();
+    let second = repo.commit_all(repo.root(), "two").unwrap().unwrap();
+    assert_eq!(repo.commits_after(&first).unwrap(), 1);
+    let state = || {
+        let status = repo.status(repo.root()).unwrap();
+        let text = fs::read_to_string(dir.0.join("f.txt")).unwrap();
+        (status.first().map(|s| (s.index, s.worktree)), text)
+    };
+
+    repo.reset(&branch, &first, ResetMode::Soft).unwrap();
+    assert_eq!(state(), (Some(('M', ' ')), "two\n".into()));
+    repo.reset(&branch, &first, ResetMode::Mixed).unwrap();
+    assert_eq!(state(), (Some((' ', 'M')), "two\n".into()));
+    repo.reset(&branch, &first, ResetMode::Hard).unwrap();
+    assert_eq!(state(), (None, "one\n".into()));
+    // Forward again works, too.
+    repo.reset(&branch, &second, ResetMode::Hard).unwrap();
+    assert_eq!(state(), (None, "two\n".into()));
+
+    // Another branch was checked out since the menu was opened.
+    git(&["switch", "-q", "-c", "other"]);
+    assert!(repo.reset(&branch, &first, ResetMode::Hard).is_err());
+    assert_eq!(state(), (None, "two\n".into()));
+}
+
+#[test]
+fn a_reset_can_be_undone() {
+    let (dir, repo) = temp_repo();
+    let f = dir.0.join("f.txt");
+    let first = repo.head_commit().unwrap();
+    fs::write(&f, "one\n").unwrap();
+    let second = repo.commit_all(repo.root(), "one").unwrap().unwrap();
+    // One change staged, a newer one not.
+    fs::write(&f, "staged\n").unwrap();
+    sh(&dir.0, &["add", "f.txt"]);
+    fs::write(&f, "mine\n").unwrap();
+    let state = || {
+        let status = repo.status(repo.root()).unwrap();
+        let codes: Vec<_> = status.iter().map(|s| (s.index, s.worktree)).collect();
+        (
+            repo.head_commit().unwrap(),
+            codes,
+            fs::read_to_string(&f).ok(),
+        )
+    };
+    let before = state();
+    assert_eq!(before.1, [('M', 'M')]);
+    for mode in [ResetMode::Soft, ResetMode::Mixed, ResetMode::Hard] {
+        let undo = repo.reset("main", &first, mode).unwrap().unwrap();
+        assert_ne!(state(), before);
+        repo.undo_reset(&undo).unwrap();
+        assert_eq!(state(), before, "{mode:?}");
+    }
+
+    // A discarded new file whose name is taken by now: nothing changes, and it works later.
+    let g = dir.0.join("g.txt");
+    fs::write(&g, "g\n").unwrap();
+    sh(&dir.0, &["add", "g.txt"]);
+    let before = state();
+    let undo = repo
+        .reset("main", &first, ResetMode::Hard)
+        .unwrap()
+        .unwrap();
+    fs::write(&g, "other\n").unwrap();
+    assert!(repo.undo_reset(&undo).is_err());
+    assert_eq!(repo.head_commit().unwrap(), first);
+    assert_eq!(fs::read_to_string(&g).unwrap(), "other\n");
+    fs::remove_file(&g).unwrap();
+    repo.undo_reset(&undo).unwrap();
+    assert_eq!(state(), before);
+    sh(&dir.0, &["rm", "-qf", "g.txt"]);
+
+    // Newer changes are not overwritten.
+    let undo = repo
+        .reset("main", &first, ResetMode::Hard)
+        .unwrap()
+        .unwrap();
+    fs::write(&f, "new file\n").unwrap();
+    assert!(repo.undo_reset(&undo).is_err());
+    assert_eq!(fs::read_to_string(&f).unwrap(), "new file\n");
+    fs::remove_file(&f).unwrap();
+    fs::write(dir.0.join("a.txt"), "newer\n").unwrap();
+    assert!(repo.undo_reset(&undo).is_err());
+    // Nor is a branch that moved on.
+    repo.commit_all(repo.root(), "newer").unwrap();
+    assert!(repo.undo_reset(&undo).is_err());
+
+    // Nothing to undo.
+    let head = repo.head_commit().unwrap();
+    for mode in [ResetMode::Soft, ResetMode::Mixed, ResetMode::Hard] {
+        assert_eq!(repo.reset("main", &head, mode).unwrap(), None);
+    }
+    assert_ne!(head, second);
+}
+
+#[test]
+fn discarded_changes_come_back_with_an_undo() {
+    let (dir, repo) = temp_repo();
+    assert_eq!(repo.discard_all().unwrap(), None);
+    let (a, new) = (dir.0.join("a.txt"), dir.0.join("sub/new.txt"));
+    let stashes = || {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&dir.0)
+            .args(["stash", "list"])
+            .output();
+        String::from_utf8(out.unwrap().stdout).unwrap()
+    };
+    // A stash of the user's own is left alone.
+    fs::write(&a, "stashed\n").unwrap();
+    sh(&dir.0, &["stash", "push", "-q", "-m", "mine"]);
+    let list = stashes();
+
+    fs::write(&a, "staged\n").unwrap();
+    sh(&dir.0, &["add", "a.txt"]);
+    fs::write(&a, "edited\n").unwrap();
+    fs::create_dir(dir.0.join("sub")).unwrap();
+    fs::write(&new, "new\n").unwrap();
+    let before = repo.working_state().unwrap();
+    let undo = repo.discard_all().unwrap().unwrap();
+    assert!(undo.is_discard());
+    assert_eq!(repo.working_state().unwrap(), WorkingState::default());
+    assert!(!new.exists());
+    assert_eq!(stashes(), list);
+    repo.undo_reset(&undo).unwrap();
+    assert_eq!(repo.working_state().unwrap(), before);
+    assert_eq!(fs::read_to_string(&new).unwrap(), "new\n");
+    assert_eq!(fs::read_to_string(&a).unwrap(), "edited\n");
+}
+
+#[test]
+fn amends_the_last_commit() {
+    let (dir, repo) = temp_repo();
+    let parentless = repo.head_commit().unwrap();
+    fs::write(dir.0.join("a.txt"), "two\n").unwrap();
+    repo.stage_all().unwrap();
+    let first = repo.commit_staged("Fix\n\nWhy", None).unwrap();
+    let last = repo.last_commit().unwrap().unwrap();
+    assert_eq!((last.subject.as_str(), last.body.as_str()), ("Fix", "Why"));
+    assert!(!last.pushed);
+    assert_eq!(repo.last_subjects(1).unwrap(), ["Fix"]);
+    // Nothing is staged, but the last commit has its changes.
+    assert_eq!(repo.staged_patch(false).unwrap(), "");
+    assert!(repo.staged_patch(true).unwrap().contains("+two"));
+    sh(&dir.0, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    assert!(repo.last_commit().unwrap().unwrap().pushed);
+
+    // Only the message; nothing needs to be staged.
+    let second = repo.commit_staged("Better", Some(&first)).unwrap();
+    // Another commit than the one the user saw.
+    assert!(repo.commit_staged("Old", Some(&first)).is_err());
+    assert_ne!(first, second);
+    let d = repo.commit_details(&second).unwrap();
+    assert_eq!(
+        (d.subject.as_str(), d.parents),
+        ("Better", vec![parentless])
+    );
+}
+
+/// A repository, a bare remote it can push to, and a colleague's clone of that.
+fn with_remote() -> ([TempRepo; 2], Repo, Repo) {
+    let (mine, repo) = temp_repo();
+    let (away, _) = temp_repo();
+    let bare = away.0.join("origin.git");
+    let bare = bare.to_str().unwrap();
+    sh(&mine.0, &["init", "-q", "--bare", "-b", "main", bare]);
+    sh(&mine.0, &["remote", "add", "origin", bare]);
+    repo.push("main").unwrap();
+    let theirs = away.0.join("theirs");
+    sh(&mine.0, &["clone", "-q", bare, theirs.to_str().unwrap()]);
+    sh(&theirs, &["config", "user.name", "Eve"]);
+    sh(&theirs, &["config", "user.email", "eve@example.com"]);
+    let theirs = Repo::open(&theirs).unwrap();
+    ([mine, away], repo, theirs)
+}
+
+fn commit_file(repo: &Repo, name: &str, text: &str) {
+    fs::write(repo.root().join(name), text).unwrap();
+    repo.commit_all(repo.root(), name).unwrap();
+}
+
+#[test]
+fn pushes_the_current_branch() {
+    let (_t, repo, theirs) = with_remote();
+    let sync = || repo.sync().unwrap().unwrap();
+    // The first push has set the upstream.
+    assert_eq!(sync().upstream.as_deref(), Some("origin/main"));
+    commit_file(&repo, "one.txt", "1\n");
+    let to = sync().push.unwrap();
+    assert_eq!((to.commits, to.new), (1, false));
+    repo.push("main").unwrap();
+    assert_eq!(sync().push.unwrap().commits, 0);
+
+    // A new branch is created there; a branch no longer checked out is not pushed.
+    sh(repo.root(), &["switch", "-qc", "topic"]);
+    commit_file(&repo, "two.txt", "2\n");
+    let to = sync().push.unwrap();
+    assert_eq!((to.commits, to.new), (1, true));
+    assert!(repo.push("main").is_err());
+    repo.push("topic").unwrap();
+    assert_eq!(sync().upstream.as_deref(), Some("origin/topic"));
+
+    // Made from origin/main: must not land on main.
+    sh(
+        repo.root(),
+        &["switch", "-qc", "other", "--track", "origin/main"],
+    );
+    assert!(sync().push.unwrap_err().contains("another name"));
+    assert!(repo.push("other").is_err());
+
+    // The remote moved on: refused, nothing is forced.
+    sh(repo.root(), &["switch", "-q", "main"]);
+    theirs.fetch_upstream("main").unwrap();
+    theirs.merge_upstream("main").unwrap();
+    commit_file(&theirs, "eve.txt", "e\n");
+    theirs.push("main").unwrap();
+    commit_file(&repo, "three.txt", "3\n");
+    match repo.push("main") {
+        Err(orch_git::FetchError::Other(e)) => assert!(e.contains("Pull first"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn pulls_by_fast_forward_merge_or_rebase() {
+    let (_t, repo, theirs) = with_remote();
+    let pull = || {
+        repo.fetch_upstream("main").unwrap();
+        repo.merge_upstream("main")
+    };
+    let parents = || {
+        let out = Command::new("git")
+            .current_dir(repo.root())
+            .args(["rev-list", "--parents", "-n1", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .count()
+            - 1
+    };
+    let push_theirs = |name: &str, text: &str| {
+        commit_file(&theirs, name, text);
+        theirs.push("main").unwrap();
+    };
+    let catch_up = || {
+        theirs.fetch_upstream("main").unwrap();
+        theirs.merge_upstream("main").unwrap();
+    };
+
+    // Fast forward; uncommitted changes stay.
+    push_theirs("eve.txt", "1\n");
+    fs::write(repo.root().join("mine.txt"), "draft\n").unwrap();
+    repo.fetch_upstream("main").unwrap();
+    assert_eq!(repo.sync().unwrap().unwrap().behind, 1);
+    pull().unwrap();
+    assert_eq!(repo.head_commit().unwrap(), theirs.head_commit().unwrap());
+    assert!(repo.root().join("mine.txt").exists());
+
+    // Both have commits: a merge.
+    commit_file(&repo, "mine.txt", "1\n");
+    push_theirs("eve.txt", "2\n");
+    pull().unwrap();
+    assert_eq!(parents(), 2);
+    repo.push("main").unwrap();
+    catch_up();
+
+    // Set to rebase: no merge commit.
+    sh(repo.root(), &["config", "pull.rebase", "true"]);
+    commit_file(&repo, "mine.txt", "2\n");
+    push_theirs("eve.txt", "3\n");
+    pull().unwrap();
+    assert_eq!(parents(), 1);
+    assert_eq!(repo.sync().unwrap().unwrap().behind, 0);
+    repo.push("main").unwrap();
+    catch_up();
+
+    // A conflict leaves everything as it was, either way.
+    commit_file(&repo, "eve.txt", "mine\n");
+    push_theirs("eve.txt", "theirs\n");
+    let head = repo.head_commit().unwrap();
+    for rebase in ["true", "false"] {
+        sh(repo.root(), &["config", "pull.rebase", rebase]);
+        let e = pull().unwrap_err().to_string();
+        assert!(e.contains("conflict in eve.txt"), "{e}");
+        assert_eq!(repo.head_commit().unwrap(), head);
+        assert_eq!(repo.current_branch().unwrap(), "main");
+        assert!(repo.working_changes().unwrap().is_empty());
+    }
+
+    // A merge the user began is not touched.
+    let _ = Command::new("git")
+        .current_dir(repo.root())
+        .args(["merge", "-q", "origin/main"])
+        .output();
+    assert!(
+        repo.merge_upstream("main")
+            .unwrap_err()
+            .to_string()
+            .contains("under way")
+    );
+    assert!(repo.root().join(".git/MERGE_HEAD").exists());
 }

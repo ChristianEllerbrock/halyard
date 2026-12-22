@@ -1,5 +1,5 @@
-//! Fetching the remotes of the project on screen: every few minutes, and with the button above
-//! its Graph. The fetch itself is `orch_git::Repo::fetch`; it never asks for a login.
+//! The remotes of the project on screen: fetched every few minutes, and Fetch, Pull and Push above
+//! its Graph. The git part is in `orch_git` (`fetch.rs`, `sync.rs`); it never asks for a login.
 
 use crate::format::relative_time;
 use crate::state::AppModel;
@@ -12,7 +12,7 @@ use gpui_kit::gpui::{
     div,
 };
 use orch_core::model::ProjectId;
-use orch_git::{FetchError, FetchInfo, Repo};
+use orch_git::{FetchError, FetchInfo, Repo, ResetUndo, Sync};
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 
@@ -24,12 +24,30 @@ const KEY: &str = "git.fetch_minutes";
 /// How often to look whether a fetch is due.
 const LOOK: Duration = Duration::from_secs(15);
 
+/// Pull and push name the branch their button was for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Job {
+    Fetch,
+    Pull(String),
+    Push(String),
+}
+
+impl Job {
+    fn run(&self, repo: &Repo) -> Result<(), FetchError> {
+        match self {
+            Job::Fetch => repo.fetch(),
+            Job::Pull(branch) => repo.fetch_upstream(branch),
+            Job::Push(branch) => repo.push(branch),
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
-    running: bool,
-    /// When the last fetch from here ended, and why it failed if it did.
+    running: Option<Job>,
+    /// When the last job from here ended, and why it failed if it did.
     ended: Option<SystemTime>,
-    error: Option<FetchError>,
+    error: Option<(Job, FetchError)>,
 }
 
 impl State {
@@ -41,7 +59,11 @@ impl State {
                 .is_none_or(|age| age >= every)
         };
         // Trying a refused login again and again can lock an account: that waits for the user.
-        !self.running && self.error != Some(FetchError::Login) && old(self.ended) && old(last)
+        let refused = matches!(
+            self.error,
+            Some((Job::Fetch | Job::Pull(_), FetchError::Login))
+        );
+        self.running.is_none() && !refused && old(self.ended) && old(last)
     }
 }
 
@@ -136,29 +158,31 @@ impl Fetcher {
                     && info.has_remotes
                     && state.due(info.last, every, SystemTime::now())
                 {
-                    this.fetch(project, cx);
+                    this.start(project, Job::Fetch, cx);
                 }
             });
         })
         .detach();
     }
 
-    pub fn fetch(&mut self, project: ProjectId, cx: &mut Context<Self>) {
+    /// One job at a time for each project.
+    pub fn start(&mut self, project: ProjectId, job: Job, cx: &mut Context<Self>) {
         let Some(root) = AppModel::global(cx).read(cx).project_root(project) else {
             return;
         };
         let state = self.projects.entry(project).or_default();
-        if state.running {
+        if state.running.is_some() {
             return;
         }
-        state.running = true;
+        state.running = Some(job.clone());
         cx.notify();
         // It can take minutes: a thread of its own, not one of the few for background work.
         let (tx, rx) = tokio::sync::oneshot::channel();
+        let work = job.clone();
         std::thread::spawn(move || {
             let res = Repo::open(&root)
                 .map_err(|e| FetchError::Other(e.to_string()))
-                .and_then(|repo| repo.fetch());
+                .and_then(|repo| work.run(&repo));
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
@@ -167,44 +191,158 @@ impl Fetcher {
                 .unwrap_or_else(|_| Err(FetchError::Other("it stopped unexpectedly".into())));
             let _ = this.update(cx, |this, cx| {
                 let state = this.projects.entry(project).or_default();
-                state.running = false;
+                state.running = None;
                 state.ended = Some(SystemTime::now());
-                state.error = res.err();
+                let model = AppModel::global(cx);
+                let merge = match (&job, &res) {
+                    (Job::Pull(branch), Ok(())) => Some(branch.clone()),
+                    _ => None,
+                };
+                state.error = res.err().map(|e| (job.clone(), e));
+                if merge.is_some() && model.read(cx).switching().is_some() {
+                    let e = "the branch was being changed. Press Pull again.";
+                    state.error = Some((job, FetchError::Other(e.into())));
+                }
                 cx.notify();
                 // Also after a failure: one of several remotes may have answered.
-                AppModel::global(cx).update(cx, |m, cx| m.repo_changed(project, cx));
+                model.update(cx, |m, cx| {
+                    m.repo_changed(project, cx);
+                    if let Some(branch) = merge {
+                        m.merge_upstream(project, branch, cx);
+                    }
+                });
             });
         })
         .detach();
     }
 }
 
-fn explain(error: &FetchError) -> String {
+fn explain(job: &Job, error: &FetchError) -> String {
+    let (not, button) = match job {
+        Job::Fetch => ("Not fetched", "Fetch"),
+        Job::Pull(_) => ("Not pulled", "Pull"),
+        Job::Push(_) => ("Not pushed", "Push"),
+    };
     match error {
-        FetchError::Login => "Not fetched: the remote refused the login, or git has none for it. \
-             Fetch once in a terminal, then press Fetch."
-            .into(),
-        FetchError::Offline => "Not fetched: the remote can't be reached.".into(),
-        FetchError::Other(e) => format!("Not fetched: {e}"),
+        FetchError::Login => format!(
+            "{not}: the remote refused the login, or git has none for it. {button} once in a \
+             terminal, then press {button}."
+        ),
+        FetchError::Offline => format!("{not}: the remote can't be reached."),
+        FetchError::Other(e) => format!("{not}: {e}"),
     }
 }
 
-/// The bar above a Graph: the Fetch button, and when the last fetch was or why it failed.
-/// Nothing for a repository without remotes.
-pub fn bar(project: ProjectId, info: &FetchInfo, cx: &App) -> Option<impl IntoElement + use<>> {
-    if !info.has_remotes {
+fn commits(n: usize) -> String {
+    match n {
+        1 => "1 commit".into(),
+        n => format!("{n} commits"),
+    }
+}
+
+/// Tooltip of the Pull button, and whether it can be pressed. Also with nothing known to pull: it
+/// fetches first.
+fn pull_tip(sync: Option<&Sync>) -> (String, bool) {
+    match sync {
+        None => ("No branch is checked out".into(), false),
+        Some(Sync {
+            upstream: None,
+            branch,
+            ..
+        }) => (format!("\"{branch}\" has no remote branch yet"), false),
+        Some(Sync {
+            upstream: Some(from),
+            branch,
+            behind,
+            ..
+        }) => {
+            let what = match behind {
+                0 => "the newest commits".to_string(),
+                n => commits(*n),
+            };
+            (format!("Get {what} of {from} into \"{branch}\""), true)
+        }
+    }
+}
+
+/// Tooltip of the Push button, and whether it can be pressed.
+fn push_tip(sync: Option<&Sync>) -> (String, bool) {
+    let Some(sync) = sync else {
+        return ("No branch is checked out".into(), false);
+    };
+    match &sync.push {
+        Err(why) => (why.clone(), false),
+        Ok(to) if to.new => (
+            format!("Push \"{}\" to {} as a new branch", sync.branch, to.remote),
+            true,
+        ),
+        Ok(to) if to.commits == 0 => (
+            format!("{}/{} has all your commits", to.remote, to.branch),
+            false,
+        ),
+        Ok(to) => (
+            format!(
+                "Push {} to {}/{}",
+                commits(to.commits),
+                to.remote,
+                to.branch
+            ),
+            true,
+        ),
+    }
+}
+
+/// The bar above a Graph: Fetch, Pull and Push for the branch checked out, and when the last fetch was or why it failed.
+/// On the right "Undo reset" for the last reset, if it can be undone. Nothing for a repository
+/// without either.
+pub fn bar(
+    project: ProjectId,
+    info: &FetchInfo,
+    reset: Option<&ResetUndo>,
+    cx: &App,
+) -> Option<impl IntoElement + use<>> {
+    if !info.has_remotes && reset.is_none() {
         return None;
     }
+    let undo = reset.map(|r| {
+        let short: String = r.from.chars().take(7).collect();
+        Button::new("undo-reset")
+            .ghost()
+            .xsmall()
+            .icon(IconName::Undo2)
+            .label(if r.is_discard() {
+                "Undo discard"
+            } else {
+                "Undo reset"
+            })
+            .tooltip(if r.is_discard() {
+                "Bring the discarded changes back".to_string()
+            } else {
+                format!("Put {} back to {short}, as before the reset", r.branch)
+            })
+            .disabled(AppModel::global(cx).read(cx).switching().is_some())
+            .on_click(move |_, _, cx| {
+                AppModel::global(cx).update(cx, |m, cx| m.undo_reset(project, cx))
+            })
+    });
     let theme = cx.theme();
     let fetcher = Fetcher::global(cx);
     let fetcher = fetcher.read(cx);
     let state = fetcher.projects.get(&project);
-    let running = state.is_some_and(|s| s.running);
+    let running = state.and_then(|s| s.running.as_ref());
+    let busy = running.is_some() || AppModel::global(cx).read(cx).switching().is_some();
     let error = state.and_then(|s| s.error.as_ref());
     let (text, color) = match (running, error, info.last) {
-        (true, ..) => ("Fetching\u{2026}".into(), theme.muted_foreground),
-        (_, Some(e @ FetchError::Offline), _) => (explain(e), theme.muted_foreground),
-        (_, Some(e), _) => (explain(e), theme.warning),
+        (Some(job), ..) => {
+            let text = match job {
+                Job::Fetch => "Fetching\u{2026}",
+                Job::Pull(_) => "Pulling\u{2026}",
+                Job::Push(_) => "Pushing\u{2026}",
+            };
+            (text.to_string(), theme.muted_foreground)
+        }
+        (_, Some((job, e @ FetchError::Offline)), _) => (explain(job, e), theme.muted_foreground),
+        (_, Some((job, e)), _) => (explain(job, e), theme.warning),
         (_, None, Some(t)) => {
             let ago = relative_time(&chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
             (format!("Last fetch {ago}"), theme.muted_foreground)
@@ -216,6 +354,58 @@ pub fn bar(project: ProjectId, info: &FetchInfo, cx: &App) -> Option<impl IntoEl
         1 => "Get the newest state of the remote branches (also done every minute)".into(),
         m => format!("Get the newest state of the remote branches (also done every {m} minutes)"),
     };
+    let sync = info.sync.as_ref();
+    let button = move |id: &'static str, icon, label: String, tip: String, on: bool, job: Job| {
+        Button::new(id)
+            .ghost()
+            .xsmall()
+            .icon(icon)
+            .label(label)
+            .tooltip(tip)
+            .disabled(busy || !on)
+            .on_click(move |_, _, cx| {
+                Fetcher::global(cx).update(cx, |f, cx| f.start(project, job.clone(), cx))
+            })
+    };
+    let count = |name: &str, n: usize| match n {
+        0 => name.to_string(),
+        n => format!("{name} {n}"),
+    };
+    let branch = sync.map(|s| s.branch.clone()).unwrap_or_default();
+    let buttons = info.has_remotes.then(|| {
+        let (pull, can_pull) = pull_tip(sync);
+        let (push, can_push) = push_tip(sync);
+        let behind = sync.map_or(0, |s| s.behind);
+        let ahead = sync
+            .and_then(|s| s.push.as_ref().ok())
+            .map_or(0, |to| to.commits);
+        [
+            button(
+                "fetch",
+                IconName::RefreshCw,
+                "Fetch".into(),
+                tip,
+                true,
+                Job::Fetch,
+            ),
+            button(
+                "pull",
+                IconName::ArrowDownToLine,
+                count("Pull", behind),
+                pull,
+                can_pull,
+                Job::Pull(branch.clone()),
+            ),
+            button(
+                "push",
+                IconName::ArrowUpFromLine,
+                count("Push", ahead),
+                push,
+                can_push,
+                Job::Push(branch),
+            ),
+        ]
+    });
     Some(
         div()
             .flex_none()
@@ -227,19 +417,16 @@ pub fn bar(project: ProjectId, info: &FetchInfo, cx: &App) -> Option<impl IntoEl
             .border_b_1()
             .border_color(theme.border)
             .text_xs()
+            .children(buttons.into_iter().flatten())
             .child(
-                Button::new("fetch")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::RefreshCw)
-                    .label("Fetch")
-                    .tooltip(tip)
-                    .disabled(running)
-                    .on_click(move |_, _, cx| {
-                        Fetcher::global(cx).update(cx, |f, cx| f.fetch(project, cx))
-                    }),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(color)
+                    .child(text),
             )
-            .child(div().min_w_0().truncate().text_color(color).child(text)),
+            .children(undo),
     )
 }
 
@@ -259,10 +446,10 @@ mod tests {
         let now = SystemTime::now();
         let ago = |s| Some(now - Duration::from_secs(s));
         let every = Duration::from_secs(300);
-        let state = |ended, error| State {
-            running: false,
+        let state = |ended, error: Option<FetchError>| State {
+            running: None,
             ended,
-            error,
+            error: error.map(|e| (Job::Fetch, e)),
         };
         assert!(state(None, None).due(None, every, now));
         assert!(
@@ -275,9 +462,15 @@ mod tests {
         assert!(state(ago(400), Some(FetchError::Offline)).due(None, every, now));
         assert!(!state(ago(400), Some(FetchError::Login)).due(None, every, now));
         let running = State {
-            running: true,
+            running: Some(Job::Fetch),
             ..Default::default()
         };
         assert!(!running.due(None, every, now));
+        // A login that may only not push does not stop the fetches.
+        let push = State {
+            error: Some((Job::Push("main".into()), FetchError::Login)),
+            ..Default::default()
+        };
+        assert!(push.due(None, every, now));
     }
 }

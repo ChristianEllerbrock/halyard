@@ -1,21 +1,23 @@
 //! Fetching from the remotes, in the background: it never asks for anything, and it only
-//! moves the remote branches (and adds the tags on them).
+//! moves the remote branches (and adds the tags on them). Pushing (`sync.rs`) runs git the same way.
 
-use crate::{Repo, Result, git};
+use crate::{Repo, Result, Sync, git};
 use std::io::Read as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
-/// A fetch that takes longer is stopped. A stalled connection ends much sooner.
-const LIMIT: Duration = Duration::from_secs(10 * 60);
+/// A fetch or push that takes longer is stopped. A stalled connection ends much sooner.
+pub(crate) const LIMIT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FetchInfo {
     pub has_remotes: bool,
     /// The last fetch in this folder that got an answer, whichever program made it.
     pub last: Option<SystemTime>,
+    /// The branch checked out against its remote one.
+    pub sync: Option<Sync>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +38,11 @@ impl Repo {
             .ok()
             .filter(|m| m.len() > 0)
             .and_then(|m| m.modified().ok());
-        Ok(FetchInfo { has_remotes, last })
+        Ok(FetchInfo {
+            has_remotes,
+            last,
+            sync: if has_remotes { self.sync()? } else { None },
+        })
     }
 
     /// Fetch all remotes. Blocks until done. Branches deleted on a remote stay, unless the
@@ -47,6 +53,17 @@ impl Repo {
 }
 
 fn fetch(root: &Path, limit: Duration) -> std::result::Result<(), FetchError> {
+    let args = ["fetch", "--all", "--quiet", "--no-recurse-submodules"];
+    remote_git(root, &args, limit)?.map_err(|stderr| why(&stderr))
+}
+
+/// Run a git command that talks to a remote, without it ever asking for anything. The inner error
+/// is what git said when it failed.
+pub(crate) fn remote_git(
+    root: &Path,
+    args: &[&str],
+    limit: Duration,
+) -> std::result::Result<std::result::Result<(), String>, FetchError> {
     let other = |e: std::io::Error| FetchError::Other(e.to_string());
     let mut cmd = Command::new("git");
     cmd.arg("-C")
@@ -54,7 +71,7 @@ fn fetch(root: &Path, limit: Duration) -> std::result::Result<(), FetchError> {
         // No cleanup of the user's repository from here, and no waiting on a dead connection.
         .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
         .args(["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=30"])
-        .args(["fetch", "--all", "--quiet", "--no-recurse-submodules"])
+        .args(args)
         .env("LC_ALL", "C")
         // Nothing may ask: not the terminal, not a window, not a browser.
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -96,9 +113,9 @@ fn fetch(root: &Path, limit: Duration) -> std::result::Result<(), FetchError> {
         std::thread::sleep(Duration::from_millis(50));
     };
     if status.success() {
-        return Ok(());
+        return Ok(Ok(()));
     }
-    Err(why(&reader.join().unwrap_or_default()))
+    Ok(Err(reader.join().unwrap_or_default()))
 }
 
 /// The ssh command with the options that keep it from asking or hanging. `None` for a program
@@ -113,7 +130,7 @@ fn quiet_ssh(set: Option<&str>) -> Option<String> {
         .then(|| format!("{ssh} -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15"))
 }
 
-fn why(stderr: &str) -> FetchError {
+pub(crate) fn why(stderr: &str) -> FetchError {
     let has = |parts: &[&str]| parts.iter().any(|p| stderr.contains(p));
     if has(&[
         "could not read Username",

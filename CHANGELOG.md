@@ -3,6 +3,18 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
+## Build 9 (2026-12-22)
+
+- **Explain a commit:** right-click it in the Graph and choose Explain. The AI you chose as orchestrator describes in a dialog what the commit changes and why.
+- **Reset a branch:** right-click a commit in the Graph to reset the branch you are on to it: soft, mixed or hard. Hard asks first and says what would be lost. "Undo reset" above the Graph takes it back, with discarded changes.
+- **Pull and Push:** new buttons above the Graph for the branch you are on, with the number of commits waiting.
+- **Footer:** how many tasks are working or need you, with their cost and tokens, now stands at the bottom left instead of in the title bar.
+- **Zoom:** the footer shows the zoom at the right; click it to change it.
+- **Shell:** every project has its own shell, which starts in the project's folder instead of your home folder and keeps running while you look at another project.
+- **Uncommitted changes** have a new layout in the Inspector: separate lists for unstaged and staged files, and a commit box below that you can resize. New there: let the AI write the commit message, amend the previous commit, and discard all changes (with an undo).
+- **Commits** in the Inspector have the same new layout: the message in a box that you can resize, the author with picture, and below it the list of files, which now scrolls by itself. The file filter is behind the magnifier.
+- **Close a diff** by clicking its file in the Inspector again.
+
 ## Build 8 (2026-12-22)
 
 - **Fetch:** the Graph has a Fetch button that shows when the last fetch was. The project you are looking at is also fetched by itself every 5 minutes; Settings → Git changes that to 1 or 10 minutes, or turns it off.

@@ -316,7 +316,7 @@ fn state_color(state: TaskState, cx: &App) -> Hsla {
     }
 }
 
-/// Why the last branch switch of `project` failed, with a button to dismiss it.
+/// Why the last branch switch or reset of `project` failed, with a button to dismiss it.
 pub(super) fn switch_error_note(
     project: ProjectId,
     place: &'static str,
@@ -327,7 +327,7 @@ pub(super) fn switch_error_note(
         div()
             .text_xs()
             .text_color(cx.theme().red)
-            .child(format!("Not switched. {error}"))
+            .child(error)
             .child(
                 div().flex().child(
                     Button::new(SharedString::from(format!(

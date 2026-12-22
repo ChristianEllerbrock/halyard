@@ -231,6 +231,7 @@ impl Workspace {
                 ModelEvent::OpenThreads { tasks, split } => {
                     this.open_threads(tasks, *split, window, cx)
                 }
+                ModelEvent::CloseTarget(target) => this.close_target(target, window, cx),
                 ModelEvent::Preview(target) => this.preview(target.clone(), window, cx),
                 // The displayed tab changed (the dock does not always report that).
                 ModelEvent::CenterViewChanged | ModelEvent::TabStateChanged => {
@@ -285,7 +286,7 @@ impl Workspace {
         self.board = PanelId::from(board.entity_id());
         let inspector = cx.new(InspectorPanel::new);
         self.inspector = PanelId::from(inspector.entity_id());
-        let shell = cx.new(|cx| TerminalPanel::shell("Shell", shell_cwd(), cx));
+        let shell = cx.new(|cx| TerminalPanel::shell("Shell", cx));
         self.shell = PanelId::from(shell.entity_id());
 
         dock.update(cx, |area, cx| {
@@ -535,6 +536,25 @@ impl Workspace {
         let id = self.add_center(panel.clone(), project, window, cx);
         if let Some(p) = project {
             self.preview.insert(p, (id, panel));
+        }
+    }
+
+    /// Close the tab with `target`. The Graph it was opened from comes back, not whichever tab
+    /// is next to it.
+    fn close_target(&mut self, target: &OpenTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self.target_project(target, cx);
+        let preview = project
+            .and_then(|p| self.preview.get(&p))
+            .filter(|(_, panel)| panel.read(cx).target() == target)
+            .map(|(id, _)| *id);
+        let Some(id) = self.tabs.get(target).copied().or(preview) else {
+            return;
+        };
+        self.close_tabs(id, CloseTabs::This, window, cx);
+        if let Some(project) = project
+            && let Some(graph) = self.tabs.get(&OpenTarget::History { project }).copied()
+        {
+            self.select_tab(graph, window, cx);
         }
     }
 
@@ -1674,13 +1694,10 @@ impl Workspace {
         }
     }
 
-    fn toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The tasks of the selected project or workspace in one line, for the footer.
+    fn task_summary(&self, cx: &gpui_kit::gpui::App) -> Option<String> {
         let model = self.model.read(cx);
-        let theme = cx.theme().clone();
-        // The selected project or workspace, its name and its orchestrator agent.
-        let scope = model
-            .scope()
-            .and_then(|s| Some((s, model.scope_name(s)?, model.scope_agent(s)?)));
+        model.scope()?;
         let (mut working, mut needs_you, mut cost, mut tokens) = (0, 0, 0.0, 0u64);
         for t in model.visible_tasks() {
             match Lane::of(t, model) {
@@ -1698,6 +1715,16 @@ impl Workspace {
         if tokens > 0 {
             summary.push_str(&format!(" · {}", fmt_tokens(tokens)));
         }
+        Some(summary)
+    }
+
+    fn toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let model = self.model.read(cx);
+        let theme = cx.theme().clone();
+        // The selected project or workspace, its name and its orchestrator agent.
+        let scope = model
+            .scope()
+            .and_then(|s| Some((s, model.scope_name(s)?, model.scope_agent(s)?)));
         let term = scope
             .as_ref()
             .and_then(|(s, ..)| self.orchestrator_terms.get(s));
@@ -1737,14 +1764,6 @@ impl Workspace {
                 )
             })
             .child(div().flex_1())
-            .when(scope.is_some(), |el| {
-                el.child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(summary),
-                )
-            })
             .when_some(self.error.clone(), |el, e| {
                 el.child(div().text_sm().text_color(theme.danger).child(e))
             })
@@ -1827,11 +1846,11 @@ impl Render for Workspace {
             .flex_col()
             .child(self.toolbar(cx))
             .child(div().flex_1().min_h_0().child(self.dock.clone()))
-            .child(crate::updater::footer(cx))
+            .child(crate::updater::footer(self.task_summary(cx), cx))
     }
 }
 
-/// Where the bottom shell starts: the launch directory, unless the app was
+/// Where the bottom shell starts without a project: the launch directory, unless the app was
 /// started from Finder or a launcher (cwd `/`), then the home directory.
 pub(crate) fn shell_cwd() -> Option<std::path::PathBuf> {
     let cwd = std::env::current_dir().ok();

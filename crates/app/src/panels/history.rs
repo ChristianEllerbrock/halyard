@@ -520,22 +520,23 @@ fn more_refs(commit: &str, more: Vec<RefPill>, color: Hsla, theme: &Theme) -> im
 
 /// Who made a commit: the agent's letter as on the Board, or the person's picture, else
 /// their initials.
-fn avatar(
-    commit: &GraphCommit,
+pub(super) fn avatar(
+    author: &str,
+    email: &str,
     agent: Option<&str>,
-    pictures: bool,
+    size: f32,
     theme: &Theme,
     cx: &mut App,
 ) -> impl IntoElement + use<> {
-    let person = person_key(&commit.author, &commit.email);
+    let person = person_key(author, email);
     let (text, fill) = match agent {
         Some(agent) => (
             initials(agent).chars().take(1).collect(),
             agent_color(agent, theme),
         ),
-        None => (initials(&commit.author), person_color(&person, theme)),
+        None => (initials(author), person_color(&person, theme)),
     };
-    let picture = (pictures && agent.is_none())
+    let picture = (agent.is_none() && Avatars::enabled(cx))
         .then(|| Avatars::global(cx).update(cx, |a, cx| a.get(&person, cx)))
         .flatten();
     let fg = theme.background;
@@ -547,13 +548,13 @@ fn avatar(
             .flex()
             .items_center()
             .justify_center()
-            .text_size(zpx(9.))
+            .text_size(zpx(size * 0.45))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(fg)
             .child(text.clone())
             .into_any_element()
     };
-    div().flex_none().size(zpx(AVATAR)).child(match picture {
+    div().flex_none().size(zpx(size)).child(match picture {
         Some(picture) => img(picture)
             .size_full()
             .rounded_full()
@@ -633,7 +634,14 @@ impl Render for HistoryPanel {
             Load::Ready if self.rows.is_empty() => Some(("No commits yet", theme.muted_foreground)),
             Load::Ready => None,
         };
-        let root = root.children(crate::fetch::bar(self.project, &self.fetch, cx));
+        let reset = self.commits.iter().find_map(|c| {
+            let current = |r: &&RefLabel| r.kind == RefKind::Local { current: true };
+            let branch = c.refs.iter().find(current)?;
+            self.model
+                .read(cx)
+                .last_reset(self.project, &branch.name, &c.id)
+        });
+        let root = root.children(crate::fetch::bar(self.project, &self.fetch, reset, cx));
         if let Some((text, color)) = status {
             return root.child(div().p_4().text_sm().text_color(color).child(text));
         }
@@ -736,7 +744,6 @@ impl Render for HistoryPanel {
                 let selected = this.selected_index(cx);
                 let off = this.wip_offset();
                 let project = this.project;
-                let pictures = Avatars::enabled(cx);
                 range
                     .map(|ix| {
                         let row = this.rows[ix].clone();
@@ -761,6 +768,12 @@ impl Render for HistoryPanel {
                             .gap_1();
                         let refs: &[RefLabel] = commit.as_ref().map_or(&[], |c| &c.refs);
                         let targets = checkouts(refs, &this.commits);
+                        let current = this
+                            .commits
+                            .iter()
+                            .flat_map(|c| &c.refs)
+                            .find(|r| r.kind == RefKind::Local { current: true })
+                            .map(|r| r.name.clone());
                         let pill = |r: &RefLabel| RefPill {
                             label: r.clone(),
                             task: matches!(r.kind, RefKind::Local { .. })
@@ -870,7 +883,14 @@ impl Render for HistoryPanel {
                                 .items_center()
                                 .gap_2()
                                 .w_full()
-                                .child(avatar(c, task_commit.as_deref(), pictures, &theme, cx))
+                                .child(avatar(
+                                    &c.author,
+                                    &c.email,
+                                    task_commit.as_deref(),
+                                    AVATAR,
+                                    &theme,
+                                    cx,
+                                ))
                                 .child(
                                     div()
                                         .flex_1()
@@ -939,10 +959,28 @@ impl Render for HistoryPanel {
                                 window.focus(&this.focus_handle, cx);
                                 this.select(ix, cx);
                             }));
-                        if targets.is_empty() {
+                        let Some(c) = commit else {
                             return line.into_any_element();
-                        }
-                        line.context_menu(move |mut menu, _, _| {
+                        };
+                        let reset = current.map(|branch| crate::reset::Target {
+                            project,
+                            branch,
+                            commit: c.id.clone(),
+                            short: c.short.clone(),
+                        });
+                        let about = (c.id, c.short, c.subject);
+                        line.context_menu(move |mut menu, window, cx| {
+                            let about = about.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new("Explain")
+                                    .icon(IconName::Sparkles)
+                                    .on_click(move |_, window, cx| {
+                                        crate::explain::open(project, about.clone(), window, cx)
+                                    }),
+                            );
+                            if !targets.is_empty() {
+                                menu = menu.separator();
+                            }
                             for (name, to) in &targets {
                                 let to = to.clone();
                                 menu = menu.item(
@@ -954,6 +992,15 @@ impl Render for HistoryPanel {
                                                 m.switch_branch(project, to, cx)
                                             });
                                         }),
+                                );
+                            }
+                            if let Some(reset) = reset.clone() {
+                                menu = menu.separator().submenu_with_icon(
+                                    Some(IconName::RotateCcw.into()),
+                                    format!("Reset {} to this commit", reset.branch),
+                                    window,
+                                    cx,
+                                    move |menu, _, _| crate::reset::menu(menu, &reset),
                                 );
                             }
                             menu
@@ -998,7 +1045,7 @@ impl Render for HistoryPanel {
 struct ColumnDrag(Column);
 
 /// The drag needs a view to show under the pointer; the moving edge is enough.
-struct DragGhost;
+pub(super) struct DragGhost;
 
 impl Render for DragGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {

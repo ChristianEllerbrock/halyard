@@ -4,11 +4,13 @@ mod branches;
 mod fetch;
 mod history;
 mod staging;
+mod sync;
 
-pub use branches::{Branches, SwitchTo};
+pub use branches::{Branches, ResetMode, ResetUndo, SwitchTo};
 pub use fetch::{FetchError, FetchInfo};
 pub use history::{CommitDetails, FileChange, GraphCommit, RefKind, RefLabel};
-pub use staging::WorkingState;
+pub use staging::{LastCommit, WorkingState};
+pub use sync::{PushTo, Sync};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
