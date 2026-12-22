@@ -933,3 +933,148 @@ fn amends_the_last_commit() {
         ("Better", vec![parentless])
     );
 }
+
+/// A repository, a bare remote it can push to, and a colleague's clone of that.
+fn with_remote() -> ([TempRepo; 2], Repo, Repo) {
+    let (mine, repo) = temp_repo();
+    let (away, _) = temp_repo();
+    let bare = away.0.join("origin.git");
+    let bare = bare.to_str().unwrap();
+    sh(&mine.0, &["init", "-q", "--bare", "-b", "main", bare]);
+    sh(&mine.0, &["remote", "add", "origin", bare]);
+    repo.push("main").unwrap();
+    let theirs = away.0.join("theirs");
+    sh(&mine.0, &["clone", "-q", bare, theirs.to_str().unwrap()]);
+    sh(&theirs, &["config", "user.name", "Eve"]);
+    sh(&theirs, &["config", "user.email", "eve@example.com"]);
+    let theirs = Repo::open(&theirs).unwrap();
+    ([mine, away], repo, theirs)
+}
+
+fn commit_file(repo: &Repo, name: &str, text: &str) {
+    fs::write(repo.root().join(name), text).unwrap();
+    repo.commit_all(repo.root(), name).unwrap();
+}
+
+#[test]
+fn pushes_the_current_branch() {
+    let (_t, repo, theirs) = with_remote();
+    let sync = || repo.sync().unwrap().unwrap();
+    // The first push has set the upstream.
+    assert_eq!(sync().upstream.as_deref(), Some("origin/main"));
+    commit_file(&repo, "one.txt", "1\n");
+    let to = sync().push.unwrap();
+    assert_eq!((to.commits, to.new), (1, false));
+    repo.push("main").unwrap();
+    assert_eq!(sync().push.unwrap().commits, 0);
+
+    // A new branch is created there; a branch no longer checked out is not pushed.
+    sh(repo.root(), &["switch", "-qc", "topic"]);
+    commit_file(&repo, "two.txt", "2\n");
+    let to = sync().push.unwrap();
+    assert_eq!((to.commits, to.new), (1, true));
+    assert!(repo.push("main").is_err());
+    repo.push("topic").unwrap();
+    assert_eq!(sync().upstream.as_deref(), Some("origin/topic"));
+
+    // Made from origin/main: must not land on main.
+    sh(
+        repo.root(),
+        &["switch", "-qc", "other", "--track", "origin/main"],
+    );
+    assert!(sync().push.unwrap_err().contains("another name"));
+    assert!(repo.push("other").is_err());
+
+    // The remote moved on: refused, nothing is forced.
+    sh(repo.root(), &["switch", "-q", "main"]);
+    theirs.fetch_upstream("main").unwrap();
+    theirs.merge_upstream("main").unwrap();
+    commit_file(&theirs, "eve.txt", "e\n");
+    theirs.push("main").unwrap();
+    commit_file(&repo, "three.txt", "3\n");
+    match repo.push("main") {
+        Err(orch_git::FetchError::Other(e)) => assert!(e.contains("Pull first"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn pulls_by_fast_forward_merge_or_rebase() {
+    let (_t, repo, theirs) = with_remote();
+    let pull = || {
+        repo.fetch_upstream("main").unwrap();
+        repo.merge_upstream("main")
+    };
+    let parents = || {
+        let out = Command::new("git")
+            .current_dir(repo.root())
+            .args(["rev-list", "--parents", "-n1", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .count()
+            - 1
+    };
+    let push_theirs = |name: &str, text: &str| {
+        commit_file(&theirs, name, text);
+        theirs.push("main").unwrap();
+    };
+    let catch_up = || {
+        theirs.fetch_upstream("main").unwrap();
+        theirs.merge_upstream("main").unwrap();
+    };
+
+    // Fast forward; uncommitted changes stay.
+    push_theirs("eve.txt", "1\n");
+    fs::write(repo.root().join("mine.txt"), "draft\n").unwrap();
+    repo.fetch_upstream("main").unwrap();
+    assert_eq!(repo.sync().unwrap().unwrap().behind, 1);
+    pull().unwrap();
+    assert_eq!(repo.head_commit().unwrap(), theirs.head_commit().unwrap());
+    assert!(repo.root().join("mine.txt").exists());
+
+    // Both have commits: a merge.
+    commit_file(&repo, "mine.txt", "1\n");
+    push_theirs("eve.txt", "2\n");
+    pull().unwrap();
+    assert_eq!(parents(), 2);
+    repo.push("main").unwrap();
+    catch_up();
+
+    // Set to rebase: no merge commit.
+    sh(repo.root(), &["config", "pull.rebase", "true"]);
+    commit_file(&repo, "mine.txt", "2\n");
+    push_theirs("eve.txt", "3\n");
+    pull().unwrap();
+    assert_eq!(parents(), 1);
+    assert_eq!(repo.sync().unwrap().unwrap().behind, 0);
+    repo.push("main").unwrap();
+    catch_up();
+
+    // A conflict leaves everything as it was, either way.
+    commit_file(&repo, "eve.txt", "mine\n");
+    push_theirs("eve.txt", "theirs\n");
+    let head = repo.head_commit().unwrap();
+    for rebase in ["true", "false"] {
+        sh(repo.root(), &["config", "pull.rebase", rebase]);
+        let e = pull().unwrap_err().to_string();
+        assert!(e.contains("conflict in eve.txt"), "{e}");
+        assert_eq!(repo.head_commit().unwrap(), head);
+        assert_eq!(repo.current_branch().unwrap(), "main");
+        assert!(repo.working_changes().unwrap().is_empty());
+    }
+
+    // A merge the user began is not touched.
+    let _ = Command::new("git")
+        .current_dir(repo.root())
+        .args(["merge", "-q", "origin/main"])
+        .output();
+    assert!(
+        repo.merge_upstream("main")
+            .unwrap_err()
+            .to_string()
+            .contains("under way")
+    );
+    assert!(repo.root().join(".git/MERGE_HEAD").exists());
+}

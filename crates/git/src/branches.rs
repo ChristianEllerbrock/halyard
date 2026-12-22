@@ -139,7 +139,7 @@ impl Repo {
         }
     }
 
-    fn check_branch(&self, branch: &str) -> Result<()> {
+    pub(crate) fn check_branch(&self, branch: &str) -> Result<()> {
         let current = self.current_branch()?;
         if current != branch {
             return Err(GitError::Refused(format!(

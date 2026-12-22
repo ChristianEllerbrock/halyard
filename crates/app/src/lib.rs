@@ -106,8 +106,10 @@ gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
         Archive,
+        ArrowDownToLine,
         ArrowDownZA,
         ArrowUpAZ,
+        ArrowUpFromLine,
         Brain,
         Bug,
         ChevronsUpDown,

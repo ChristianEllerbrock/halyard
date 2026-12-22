@@ -1451,6 +1451,12 @@ impl AppModel {
         });
     }
 
+    /// The second half of a pull, after the fetch (`fetch.rs`), on a worker thread.
+    pub fn merge_upstream(&mut self, project: ProjectId, branch: String, cx: &mut Context<Self>) {
+        let run = move |rt: &Runtime| rt.merge_upstream(project, &branch);
+        self.move_head(project, "Not pulled.", cx, run, |_, ()| {});
+    }
+
     /// Discard every uncommitted change in the project folder. Undone like a reset.
     pub fn discard_changes(&mut self, project: ProjectId, cx: &mut Context<Self>) {
         let run = move |rt: &Runtime| rt.discard_changes(project);

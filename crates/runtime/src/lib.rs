@@ -1361,6 +1361,14 @@ impl Runtime {
         Ok(repo.reset(branch, commit, mode)?)
     }
 
+    /// Bring the fetched commits of its remote branch into the branch checked out.
+    pub fn merge_upstream(&self, project: ProjectId, branch: &str) -> Result<()> {
+        let repo = Repo::open(&self.project(project)?.root)?;
+        let _tree = self.tree_lock.lock().expect("tree lock");
+        repo.merge_upstream(branch)?;
+        Ok(())
+    }
+
     /// Discard every uncommitted change in the project folder.
     pub fn discard_changes(&self, project: ProjectId) -> Result<Option<ResetUndo>> {
         let repo = Repo::open(&self.project(project)?.root)?;
