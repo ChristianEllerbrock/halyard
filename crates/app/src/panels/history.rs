@@ -768,6 +768,7 @@ impl Render for HistoryPanel {
                             .gap_1();
                         let refs: &[RefLabel] = commit.as_ref().map_or(&[], |c| &c.refs);
                         let targets = checkouts(refs, &this.commits);
+                        let tag_remote = this.fetch.tag_remote.clone();
                         let current = this
                             .commits
                             .iter()
@@ -968,6 +969,18 @@ impl Render for HistoryPanel {
                             commit: c.id.clone(),
                             short: c.short.clone(),
                         });
+                        let tag = crate::tag_dialog::Target {
+                            project,
+                            commit: c.id.clone(),
+                            short: c.short.clone(),
+                            remote: tag_remote.clone(),
+                        };
+                        let tags: Vec<String> = c
+                            .refs
+                            .iter()
+                            .filter(|r| r.kind == RefKind::Tag)
+                            .map(|r| r.name.clone())
+                            .collect();
                         let about = (c.id, c.short, c.subject);
                         line.context_menu(move |mut menu, window, cx| {
                             let about = about.clone();
@@ -994,6 +1007,7 @@ impl Render for HistoryPanel {
                                         }),
                                 );
                             }
+                            menu = crate::tag_dialog::menu(menu.separator(), &tag, &tags);
                             if let Some(reset) = reset.clone() {
                                 menu = menu.separator().submenu_with_icon(
                                     Some(IconName::RotateCcw.into()),

@@ -18,6 +18,7 @@ mod settings_dialog;
 pub mod state;
 mod stats;
 mod tab_menu;
+mod tag_dialog;
 mod updater;
 mod window_state;
 mod workspace;
@@ -141,6 +142,7 @@ gpui_kit::assets::icon_assets!(
         Sparkles,
         SquareKanban,
         StickyNote,
+        Tag,
         Trash,
         Undo2,
         ChartColumn,

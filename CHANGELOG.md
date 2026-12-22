@@ -3,6 +3,10 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
+## Next build
+
+- **Tags:** right-click a commit in the Graph to create a tag there, with a message if you want an annotated one, and to push it in the same step. A tag that exists already can be pushed from the same menu.
+
 ## Build 9 (2026-12-22)
 
 - **Explain a commit:** right-click it in the Graph and choose Explain. The AI you chose as orchestrator describes in a dialog what the commit changes and why.

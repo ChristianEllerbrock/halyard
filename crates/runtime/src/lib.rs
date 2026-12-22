@@ -1369,6 +1369,19 @@ impl Runtime {
         Ok(())
     }
 
+    /// Tag a commit; see `Repo::create_tag`.
+    pub fn create_tag(
+        &self,
+        project: ProjectId,
+        name: &str,
+        commit: &str,
+        message: &str,
+    ) -> Result<()> {
+        let repo = Repo::open(&self.project(project)?.root)?;
+        repo.create_tag(name, commit, message)?;
+        Ok(())
+    }
+
     /// Discard every uncommitted change in the project folder.
     pub fn discard_changes(&self, project: ProjectId) -> Result<Option<ResetUndo>> {
         let repo = Repo::open(&self.project(project)?.root)?;

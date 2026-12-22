@@ -1528,6 +1528,26 @@ impl AppModel {
         .detach();
     }
 
+    /// Tag a commit, on a worker thread: signing the tag may ask for a passphrase.
+    pub fn create_tag(
+        &self,
+        project: ProjectId,
+        name: String,
+        commit: String,
+        message: String,
+    ) -> impl Future<Output = Result<(), String>> + use<> {
+        let rt = self.rt.clone();
+        let job = self
+            .tokio
+            .spawn_blocking(move || rt.create_tag(project, &name, &commit, &message));
+        async move {
+            match job.await {
+                Ok(res) => res.map_err(|e| switch_error(&e)),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+    }
+
     /// See `Runtime::hard_reset_loss`; on a worker thread.
     pub fn hard_reset_loss(
         &self,

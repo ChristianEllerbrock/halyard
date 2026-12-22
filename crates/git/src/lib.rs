@@ -5,6 +5,7 @@ mod fetch;
 mod history;
 mod staging;
 mod sync;
+mod tags;
 
 pub use branches::{Branches, ResetMode, ResetUndo, SwitchTo};
 pub use fetch::{FetchError, FetchInfo};
