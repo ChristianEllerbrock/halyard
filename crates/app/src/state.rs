@@ -232,6 +232,7 @@ pub struct AppModel {
     subagents: HashMap<TaskId, Subagents>,
     /// The Graph tabs' columns (shared, saved in the settings table).
     graph_columns: GraphColumns,
+    wrap_lines: bool,
     /// The project whose branch is being switched.
     switching: Option<ProjectId>,
     /// Why the last switch failed, until dismissed.
@@ -311,6 +312,7 @@ impl AppModel {
         let (approvals, mut approval_rx) = mpsc::unbounded_channel::<MergeRequest>();
 
         let selected_project = projects.first().map(|p| p.id);
+        let wrap_lines = crate::wrap::parse(rt.setting(crate::wrap::KEY).as_deref());
         let graph_columns =
             GraphColumns::from_json(rt.setting(crate::graph_columns::KEY).as_deref());
         let model = cx.new(|_| AppModel {
@@ -333,6 +335,7 @@ impl AppModel {
             steps,
             subagents,
             graph_columns,
+            wrap_lines,
             switching: None,
             switch_error: None,
             resets: HashMap::new(),
@@ -759,6 +762,16 @@ impl AppModel {
     }
 
     // ----- Graph columns -----
+
+    /// Whether files and diffs wrap long lines (see `wrap.rs`).
+    pub fn wrap_lines(&self) -> bool {
+        self.wrap_lines
+    }
+
+    pub fn set_wrap_lines(&mut self, on: bool) -> Result<()> {
+        self.wrap_lines = on;
+        self.set_setting(crate::wrap::KEY, (!on).then_some("false"))
+    }
 
     pub fn graph_columns(&self) -> &GraphColumns {
         &self.graph_columns

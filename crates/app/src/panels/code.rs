@@ -49,6 +49,8 @@ pub struct CodePanel {
     load_task: Option<Task<()>>,
     poll: Option<Task<()>>,
     pdf: Pdf,
+    /// What the editor was told; it wraps from the start.
+    wrap: bool,
     focus_handle: FocusHandle,
 }
 
@@ -215,6 +217,7 @@ impl CodePanel {
             load_task: None,
             poll: None,
             pdf: Pdf::None,
+            wrap: true,
             focus_handle: cx.focus_handle(),
         };
         this.reload(window, cx);
@@ -377,7 +380,15 @@ impl Focusable for CodePanel {
 }
 
 impl Render for CodePanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let wrap = self.model.read(cx).wrap_lines();
+        if self.wrap != wrap {
+            self.wrap = wrap;
+            self.editor
+                .update(cx, |e, cx| e.set_soft_wrap(wrap, window, cx));
+        }
+        let shows_source = self.message.is_none()
+            && !(self.preview && (self.is_markdown() || self.table.is_some()));
         let theme = cx.theme().clone();
         let header = div()
             .flex()
@@ -494,6 +505,7 @@ impl Render for CodePanel {
                                 })),
                         )
                     })
+                    .when(shows_source, |d| d.child(crate::wrap::button(cx)))
                     .child(
                         Button::new("code-reload")
                             .ghost()

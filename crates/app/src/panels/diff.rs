@@ -426,7 +426,7 @@ impl Render for DiffPanel {
                         )
                     })
                     .when(shows_diff, |d| {
-                        d.child(
+                        d.child(crate::wrap::button(cx)).child(
                             Button::new("diff-mode")
                                 .ghost()
                                 .xsmall()
@@ -476,10 +476,12 @@ impl Render for DiffPanel {
                 only_meta: Some(text),
                 ..
             })) => centered(text.clone().into(), theme.muted_foreground),
-            Some(Ok(_)) => div()
-                .flex_1()
-                .min_h_0()
-                .child(Diff::new(&self.state).sticky_header(true).size_full()),
+            Some(Ok(_)) => div().flex_1().min_h_0().child(
+                Diff::new(&self.state)
+                    .sticky_header(true)
+                    .soft_wrap(self.model.read(cx).wrap_lines())
+                    .size_full(),
+            ),
         };
 
         div()
