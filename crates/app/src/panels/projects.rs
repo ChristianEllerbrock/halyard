@@ -28,6 +28,31 @@ use std::collections::HashMap;
 const MAX_TASKS: usize = 30;
 const MAX_TITLE: usize = 40;
 
+/// A project or workspace in the switcher, with what goes on in it at the right: its tasks
+/// keep running while another one is shown.
+fn scope_item(name: String, scope: Scope) -> PopupMenuItem {
+    let label = name.clone();
+    PopupMenuItem::element(move |_, cx| {
+        let activity = AppModel::global(cx).read(cx).scope_activity(scope);
+        div()
+            .flex_1()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(name.clone())
+            .children(activity.map(|text| {
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(text)
+            }))
+    })
+    .accessibility_label(label)
+}
+
 #[allow(dead_code)]
 pub struct ProjectsPanel {
     model: Entity<AppModel>,
@@ -617,7 +642,7 @@ impl ProjectsPanel {
                     for (pid, name) in &projects {
                         let (pid, model) = (*pid, switcher_model.clone());
                         menu = menu.item(
-                            PopupMenuItem::new(name.clone())
+                            scope_item(name.clone(), pid.into())
                                 .checked(scope == Some(pid.into()))
                                 .on_click(move |_, _, cx| {
                                     model.update(cx, |m, cx| m.select_scope(pid.into(), cx));
@@ -630,7 +655,7 @@ impl ProjectsPanel {
                     for (id, name) in &workspaces {
                         let (id, model) = (*id, switcher_model.clone());
                         menu = menu.item(
-                            PopupMenuItem::new(name.clone())
+                            scope_item(name.clone(), id)
                                 .checked(scope == Some(id))
                                 .on_click(move |_, _, cx| {
                                     model.update(cx, |m, cx| m.select_scope(id, cx));

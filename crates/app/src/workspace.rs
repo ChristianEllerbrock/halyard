@@ -85,6 +85,8 @@ pub struct Workspace {
     /// "Wrap up, then quit": what is still wrapping up. Halyard quits when the last one
     /// saves its handoff.
     quit_after: Option<BTreeSet<Scope>>,
+    /// The question asked before quitting or updating; asking again replaces it.
+    quit_dialog: Option<gpui_kit::component::dialog::DialogId>,
     /// Whether that quit is the restart into a new build.
     quit_to_update: bool,
     error: Option<String>,
@@ -148,6 +150,7 @@ impl Workspace {
             shell: placeholder,
             orchestrator_terms: HashMap::new(),
             quit_after: None,
+            quit_dialog: None,
             quit_to_update: false,
             error: None,
             save_task: None,
@@ -158,7 +161,7 @@ impl Workspace {
             this.default_layout(window, cx);
         }
 
-        // Quit (menu, ⌘Q) and the window's close button may first offer a wrap-up.
+        // Quit (menu, ⌘Q) and the window's close button may first ask.
         let weak = cx.entity().downgrade();
         cx.set_global(MainWorkspace(weak.clone(), window.window_handle()));
         window.on_window_should_close(cx, move |window, cx| {
@@ -1571,42 +1574,76 @@ impl Workspace {
         self.run_orchestrator(scope, Some(prompt), window, cx);
     }
 
-    /// Quit, unless an orchestrator did work since its last wrap-up: then ask
-    /// whether to wrap up first. A second Quit while wrap-ups run quits at once.
+    /// Quit, but first say so when agents are working, and offer a wrap-up when an
+    /// orchestrator did work since its last one. A second Quit while wrap-ups run quits at
+    /// once.
     fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The title bar shows how a wrap-up goes; the settings would cover it.
         crate::settings_dialog::close(window, cx);
-        self.ask_quit(false, window, cx);
+        if self.quit_after.is_some() {
+            self.ask_quit(false, window, cx);
+        } else {
+            self.ask_while_working(false, window, cx);
+        }
     }
 
-    /// Restart into the new build: as quitting, but first says so when agents are working.
-    /// Unless the user just `clicked`, it leaves an open dialog and a running wrap-up alone.
+    /// Restart into the new build: as quitting. Unless the user just `clicked`, it leaves an
+    /// open dialog and a running wrap-up alone.
     fn request_update(&mut self, clicked: bool, window: &mut Window, cx: &mut Context<Self>) {
         crate::settings_dialog::close(window, cx);
         if !clicked && (self.quit_after.is_some() || window.has_active_dialog(cx)) {
             return;
         }
+        self.ask_while_working(true, window, cx);
+    }
+
+    fn close_quit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.quit_dialog.take() {
+            window.close_dialog_by_id(dialog, cx);
+        }
+    }
+
+    /// Go on quitting or updating; when tasks are being worked on, in any project, only after
+    /// the user agrees that their agents stop.
+    fn ask_while_working(&mut self, update: bool, window: &mut Window, cx: &mut Context<Self>) {
         let working = self.model.read(cx).working();
         if working == 0 {
-            self.ask_quit(true, window, cx);
+            self.ask_quit(update, window, cx);
             return;
         }
         let this = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |alert, _, _| {
+        self.close_quit_dialog(window, cx);
+        let dialog = window.open_alert_dialog(cx, move |alert, _, _| {
             let this = this.clone();
-            let what = if working == 1 {
-                "One task is being worked on. The update stops its agent; Retry on the task \
-                 continues it in the same worktree."
-                    .to_string()
+            let (title, what, stay, go) = if update {
+                (
+                    "Update while agents are working?",
+                    "The update",
+                    "Later",
+                    "Update now",
+                )
+            } else {
+                (
+                    "Quit while agents are working?",
+                    "Quitting",
+                    "Cancel",
+                    "Quit now",
+                )
+            };
+            let text = if working == 1 {
+                format!(
+                    "One task is being worked on. {what} stops its agent; Retry on the task \
+                     continues it in the same worktree."
+                )
             } else {
                 format!(
-                    "{working} tasks are being worked on. The update stops their agents; Retry on \
-                     a task continues it in the same worktree."
+                    "{working} tasks are being worked on. {what} stops their agents; Retry on a \
+                     task continues it in the same worktree."
                 )
             };
             alert
-                .title("Update while agents are working?")
-                .child(div().text_sm().child(what))
+                .title(title)
+                .child(div().text_sm().child(text))
                 .footer(
                     div()
                         .flex()
@@ -1614,19 +1651,21 @@ impl Workspace {
                         .justify_end()
                         .gap_2()
                         .child(
-                            Button::new("update-later")
+                            Button::new("keep-working")
                                 .primary()
-                                .label("Later")
+                                .label(stay)
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
-                        .child(Button::new("update-anyway").label("Update now").on_click(
+                        .child(Button::new("stop-working").label(go).on_click(
                             move |_, window, cx| {
                                 window.close_dialog(cx);
-                                let _ = this.update(cx, |this, cx| this.ask_quit(true, window, cx));
+                                let _ =
+                                    this.update(cx, |this, cx| this.ask_quit(update, window, cx));
                             },
                         )),
                 )
         });
+        self.quit_dialog = Some(dialog);
     }
 
     fn quit(update: bool, cx: &mut Context<Self>) {
@@ -1658,7 +1697,8 @@ impl Workspace {
             .collect::<Vec<_>>()
             .join(", ");
         let this = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |alert, _, cx| {
+        self.close_quit_dialog(window, cx);
+        let dialog = window.open_alert_dialog(cx, move |alert, _, cx| {
             let theme = cx.theme().clone();
             let (wrap, quit) = (this.clone(), this.clone());
             let due = due.clone();
@@ -1729,6 +1769,7 @@ impl Workspace {
                         )),
                 )
         });
+        self.quit_dialog = Some(dialog);
     }
 
     /// An orchestrator saved its handoff: quit if that was the last wrap-up waited

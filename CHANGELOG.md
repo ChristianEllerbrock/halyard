@@ -3,6 +3,11 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
+## Next build
+
+- **Tasks in other repositories:** the menu that switches the project shows for each one how many tasks are being worked on and how many wait for you, such as "1 working · 2 waiting". Tasks keep running while you look at another project.
+- **Quit** asks first when agents are working, since quitting stops them.
+
 ## Build 17 (2026-12-23)
 
 - **Sub-agents are visible:** when a task's agent starts sub-agents, its card on the Board says how many are working, and the thread groups what each one does under its own line: what it was asked, its tool calls and its report. Claude and Copilot report all of that, Grok only the start and the report, Antigravity only the start.

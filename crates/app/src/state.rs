@@ -454,13 +454,23 @@ impl AppModel {
         self.projects.iter().find(|p| p.id == id)
     }
 
-    /// Tasks of a project, oldest first.
     /// How many tasks' agents are working right now, in all projects.
     pub fn working(&self) -> usize {
         let running = |t: &&Task| t.state == TaskState::Running;
         self.tasks.values().filter(running).count()
     }
 
+    /// What goes on in a project or workspace, for the switcher: "1 working · 2 waiting".
+    pub fn scope_activity(&self, scope: Scope) -> Option<String> {
+        let projects = self.scope_projects(scope);
+        let tasks = self.tasks.values();
+        let lanes = tasks
+            .filter(|t| projects.contains(&t.project_id))
+            .map(|t| Lane::of(t, self));
+        activity(lanes)
+    }
+
+    /// Tasks of a project, oldest first.
     pub fn tasks_of(&self, project: ProjectId) -> Vec<&Task> {
         let mut v: Vec<&Task> = self
             .tasks
@@ -1855,6 +1865,25 @@ impl AppModel {
     }
 }
 
+/// How many of the tasks in `lanes` are worked on, and how many wait for someone to review,
+/// merge or help.
+fn activity(lanes: impl Iterator<Item = Lane>) -> Option<String> {
+    let (mut working, mut waiting) = (0, 0);
+    for lane in lanes {
+        match lane {
+            Lane::Working => working += 1,
+            Lane::NeedsYou | Lane::InReview | Lane::ReadyToMerge => waiting += 1,
+            Lane::Queued | Lane::Done => {}
+        }
+    }
+    match (working, waiting) {
+        (0, 0) => None,
+        (w, 0) => Some(format!("{w} working")),
+        (0, n) => Some(format!("{n} waiting")),
+        (w, n) => Some(format!("{w} working \u{b7} {n} waiting")),
+    }
+}
+
 /// Board lane for a task, derived from state (see docs/ui-design.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Lane {
@@ -1941,6 +1970,22 @@ pub fn is_not_a_repo(e: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_counts_working_and_waiting_tasks() {
+        let text = |lanes: &[Lane]| activity(lanes.iter().copied());
+        assert_eq!(text(&[]), None);
+        assert_eq!(text(&[Lane::Queued, Lane::Done]), None);
+        assert_eq!(text(&[Lane::Working]).as_deref(), Some("1 working"));
+        assert_eq!(
+            text(&[Lane::InReview, Lane::NeedsYou, Lane::ReadyToMerge]).as_deref(),
+            Some("3 waiting")
+        );
+        assert_eq!(
+            text(&[Lane::Working, Lane::InReview]).as_deref(),
+            Some("1 working \u{b7} 1 waiting")
+        );
+    }
 
     #[test]
     fn a_failed_switch_reads_like_a_sentence() {
