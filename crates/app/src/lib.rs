@@ -16,6 +16,7 @@ mod panels;
 mod rebase;
 mod rebase_plan;
 mod reset;
+mod results;
 mod run_clock;
 mod settings_dialog;
 pub mod state;

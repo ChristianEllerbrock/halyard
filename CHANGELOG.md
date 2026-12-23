@@ -10,6 +10,8 @@ What changed for the people who use Halyard, newest build first. New entries go 
 - **Data as a table:** a CSV file, or a JSON file with a list of records, opens as a table. Sort with the arrows beside a column's title, click a cell to read all of its text, and use "Export as CSV" to save the table for Numbers or Excel. "Source" shows the text of the file.
 - **Preview of a changed Markdown file:** when the changes of a Markdown file are shown, "Preview" shows the file rendered with these changes, and "Changes" goes back.
 - **Open file:** the changes of a single file have a button that opens the whole file.
+- **Results in the sidebar:** a research project lists its topics above the tasks, each with its report, data, sources and question. A click opens the report ready to read and the data as a table.
+- **Files reload:** an open file shows its newest version by itself when a task or another program changes it.
 - **Quit** asks first when agents are working, since quitting stops them.
 
 ## Build 17 (2026-12-23)

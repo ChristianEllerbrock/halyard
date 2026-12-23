@@ -50,6 +50,8 @@ pub enum ModelEvent {
     MergeRequested(TaskId),
     /// Show something in a center tab (the workspace opens it, or selects it if open).
     Open(OpenTarget),
+    /// The tab with this file shows it to be read: Markdown rendered, data as a table.
+    ShowRendered(OpenTarget),
     /// Show a task's thread in a center tab, or with `beside` in the right dock, next to the
     /// Inspector.
     OpenThread {
@@ -1013,6 +1015,12 @@ impl AppModel {
         cx.emit(ModelEvent::Open(target));
     }
 
+    /// Show a file to be read, also when its tab is open and shows the source.
+    pub fn open_rendered(&mut self, target: OpenTarget, cx: &mut Context<Self>) {
+        cx.emit(ModelEvent::Open(target.clone()));
+        cx.emit(ModelEvent::ShowRendered(target));
+    }
+
     /// The root directory of a project.
     pub fn project_root(&self, id: ProjectId) -> Option<PathBuf> {
         self.project(id).map(|p| p.root.clone())
@@ -1816,6 +1824,8 @@ impl AppModel {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         self.rt.set_research(project, on)?;
+        // The sidebar shows the results of research projects.
+        cx.emit(ModelEvent::ProjectsChanged);
         cx.notify();
         Ok(())
     }

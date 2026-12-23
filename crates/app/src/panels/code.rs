@@ -2,7 +2,7 @@
 //! Markdown can be shown rendered, JSON and CSV data as a table.
 
 use super::data_table::DataTableView;
-use crate::state::{AppModel, CenterView, OpenTarget};
+use crate::state::{AppModel, CenterView, ModelEvent, OpenTarget};
 use crate::table_data::{Table, may_be_table};
 use crate::zoom::zpx;
 use gpui_kit::assets::IconName;
@@ -23,6 +23,8 @@ use orch_core::model::ProjectId;
 use std::path::PathBuf;
 
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// How often the file shown is read again.
+const RELOAD: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub struct CodePanel {
     model: Entity<AppModel>,
@@ -35,6 +37,8 @@ pub struct CodePanel {
     editor: Entity<EditorState>,
     /// Shown instead of the editor (too large, binary, unreadable).
     message: Option<String>,
+    /// Whether `text` is what was read last.
+    loaded: bool,
     /// The file's text, for the Markdown preview.
     text: SharedString,
     /// Markdown shown rendered, or data as a table, instead of as source.
@@ -42,6 +46,7 @@ pub struct CodePanel {
     /// The data of a JSON or CSV file that holds a table.
     table: Option<Entity<DataTableView>>,
     load_task: Option<Task<()>>,
+    poll: Option<Task<()>>,
     focus_handle: FocusHandle,
 }
 
@@ -173,19 +178,32 @@ impl CodePanel {
                 .line_number(true)
                 .searchable(true)
         });
+        let model = AppModel::global(cx);
+        cx.subscribe(&model, |this, _, ev: &ModelEvent, cx| {
+            if matches!(ev, ModelEvent::ShowRendered(t) if *t == this.target()) && !this.preview {
+                this.set_preview(true);
+                AppModel::tab_state_changed(cx);
+                cx.notify();
+            }
+        })
+        .detach();
         let mut this = Self {
-            model: AppModel::global(cx),
+            model,
             project,
             root,
-            // Data opens as a table, if the file turns out to hold one.
-            preview: may_be_table(&path),
+            // Data opens as a table, if the file turns out to hold one, and the reports of
+            // a research project are there to be read.
+            preview: may_be_table(&path)
+                || is_markdown(&path) && AppModel::global(cx).read(cx).research(project),
             table: None,
             path,
             rev,
             editor,
             message: None,
+            loaded: false,
             text: SharedString::default(),
             load_task: None,
+            poll: None,
             focus_handle: cx.focus_handle(),
         };
         this.reload(window, cx);
@@ -218,16 +236,24 @@ impl CodePanel {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                // Unchanged: keep the scroll position and a table's sorting.
+                if this.loaded && matches!(&loaded, Loaded::Text(t) if *t == *this.text) {
+                    return;
+                }
                 this.table =
                     table.map(|t| cx.new(|cx| DataTableView::new(&this.path, t, window, cx)));
                 match loaded {
                     Loaded::Text(text) => {
                         this.message = None;
+                        this.loaded = true;
                         this.text = text.clone().into();
                         this.editor
                             .update(cx, |e, cx| e.set_value(text, window, cx));
                     }
-                    Loaded::Message(m) => this.message = Some(m),
+                    Loaded::Message(m) => {
+                        this.message = Some(m);
+                        this.loaded = false;
+                    }
                 }
                 cx.notify();
             });
@@ -252,7 +278,18 @@ impl gpui_kit::base::dock::Panel for CodePanel {
         )
     }
 
-    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+    fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // A task or another program may change the file: read it now and while it is shown.
+        self.poll = (active && self.rev.is_none()).then(|| {
+            cx.spawn_in(window, async move |this, cx| {
+                while this
+                    .update_in(cx, |this, window, cx| this.reload(window, cx))
+                    .is_ok()
+                {
+                    cx.background_executor().timer(RELOAD).await;
+                }
+            })
+        });
         AppModel::report_view(self.view(), active, cx);
     }
 
