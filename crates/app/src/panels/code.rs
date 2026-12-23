@@ -1,6 +1,9 @@
 //! Center tab: one project file, read-only, with line numbers and syntax highlighting.
+//! Markdown can be shown rendered, JSON and CSV data as a table.
 
+use super::data_table::DataTableView;
 use crate::state::{AppModel, CenterView, OpenTarget};
+use crate::table_data::{Table, may_be_table};
 use crate::zoom::zpx;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
@@ -12,7 +15,7 @@ use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::text::TextView;
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Task, Window, div,
 };
@@ -34,13 +37,15 @@ pub struct CodePanel {
     message: Option<String>,
     /// The file's text, for the Markdown preview.
     text: SharedString,
-    /// Markdown shown rendered instead of as source.
+    /// Markdown shown rendered, or data as a table, instead of as source.
     preview: bool,
+    /// The data of a JSON or CSV file that holds a table.
+    table: Option<Entity<DataTableView>>,
     load_task: Option<Task<()>>,
     focus_handle: FocusHandle,
 }
 
-enum Loaded {
+pub enum Loaded {
     Text(String),
     Message(String),
 }
@@ -71,6 +76,38 @@ fn from_bytes(bytes: Vec<u8>) -> Loaded {
         return Loaded::Message("Binary file".into());
     }
     Loaded::Text(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// A project file on disk, or as it was in the commit `rev`. Blocks.
+pub fn load(root: &std::path::Path, path: &str, rev: Option<&str>) -> Loaded {
+    let Some(rev) = rev else {
+        return read_file(&root.join(path));
+    };
+    match orch_git::Repo::open(root).and_then(|r| r.file_at(rev, path)) {
+        Ok(bytes) => from_bytes(bytes),
+        Err(e) => Loaded::Message(format!("Cannot read file: {e:#}")),
+    }
+}
+
+pub fn is_markdown(path: &str) -> bool {
+    language_for_path(path) == "markdown"
+}
+
+/// Markdown rendered, filling the space below a tab's header.
+pub fn markdown_view(text: SharedString, color: Hsla) -> impl IntoElement {
+    div()
+        .id("md-preview")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .child(
+            div()
+                .max_w(zpx(860.))
+                .px_6()
+                .py_4()
+                .text_color(color)
+                .child(TextView::markdown("md-preview-text", text)),
+        )
 }
 
 /// The kit's language name for a path ("text" when unknown).
@@ -140,12 +177,14 @@ impl CodePanel {
             model: AppModel::global(cx),
             project,
             root,
+            // Data opens as a table, if the file turns out to hold one.
+            preview: may_be_table(&path),
+            table: None,
             path,
             rev,
             editor,
             message: None,
             text: SharedString::default(),
-            preview: false,
             load_task: None,
             focus_handle: cx.focus_handle(),
         };
@@ -155,33 +194,32 @@ impl CodePanel {
 
     /// Whether the file is Markdown, which can be previewed.
     fn is_markdown(&self) -> bool {
-        language_for_path(&self.path) == "markdown"
+        is_markdown(&self.path)
     }
 
-    /// Show a Markdown file rendered (`true`) or as source.
+    /// Show a Markdown file rendered or data as a table (`true`), or the source.
     pub fn set_preview(&mut self, on: bool) {
-        self.preview = on && self.is_markdown();
+        self.preview = on && (self.is_markdown() || may_be_table(&self.path));
     }
 
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let full = self.root.join(&self.path);
         let (root, path, rev) = (self.root.clone(), self.path.clone(), self.rev.clone());
+        let name = path.clone();
         self.load_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let loaded = cx
+            let (loaded, table) = cx
                 .background_executor()
                 .spawn(async move {
-                    match rev {
-                        None => read_file(&full),
-                        Some(rev) => {
-                            match orch_git::Repo::open(&root).and_then(|r| r.file_at(&rev, &path)) {
-                                Ok(bytes) => from_bytes(bytes),
-                                Err(e) => Loaded::Message(format!("Cannot read file: {e:#}")),
-                            }
-                        }
-                    }
+                    let loaded = load(&root, &path, rev.as_deref());
+                    let table = match &loaded {
+                        Loaded::Text(text) => Table::parse(&name, text),
+                        Loaded::Message(_) => None,
+                    };
+                    (loaded, table)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.table =
+                    table.map(|t| cx.new(|cx| DataTableView::new(&this.path, t, window, cx)));
                 match loaded {
                     Loaded::Text(text) => {
                         this.message = None;
@@ -288,22 +326,32 @@ impl Render for CodePanel {
                                 })),
                         )
                     })
-                    .when(self.is_markdown(), |d| {
+                    .when_some(self.table.as_ref().filter(|_| self.preview), |d, table| {
+                        d.child(DataTableView::export_button(table))
+                    })
+                    .when(self.is_markdown() || self.table.is_some(), |d| {
                         let preview = self.preview;
+                        let table = self.table.is_some();
                         d.child(
                             Button::new("code-preview")
                                 .ghost()
                                 .xsmall()
                                 .icon(if preview {
                                     IconName::Code
+                                } else if table {
+                                    IconName::Table
                                 } else {
                                     IconName::Eye
                                 })
-                                .label(if preview { "Source" } else { "Preview" })
-                                .tooltip(if preview {
-                                    "Show the Markdown source"
-                                } else {
-                                    "Show the Markdown rendered"
+                                .label(match (preview, table) {
+                                    (true, _) => "Source",
+                                    (false, true) => "Table",
+                                    (false, false) => "Preview",
+                                })
+                                .tooltip(match (preview, table) {
+                                    (true, _) => "Show the text of the file",
+                                    (false, true) => "Show the data as a table",
+                                    (false, false) => "Show the Markdown rendered",
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.set_preview(!preview);
@@ -328,20 +376,14 @@ impl Render for CodePanel {
                 .text_color(theme.muted_foreground)
                 .child(m.clone())
                 .into_any_element(),
-            None if self.preview => div()
-                .id("md-preview")
+            None if self.preview && self.table.is_some() => div()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .child(
-                    div()
-                        .max_w(zpx(860.))
-                        .px_6()
-                        .py_4()
-                        .text_color(theme.foreground)
-                        .child(TextView::markdown("md-preview-text", self.text.clone())),
-                )
+                .children(self.table.clone())
                 .into_any_element(),
+            None if self.preview && self.is_markdown() => {
+                markdown_view(self.text.clone(), theme.foreground).into_any_element()
+            }
             None => div()
                 .flex_1()
                 .min_h_0()

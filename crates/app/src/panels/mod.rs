@@ -7,6 +7,7 @@ mod changelog;
 pub(crate) mod code;
 mod commit_details;
 mod credentials;
+mod data_table;
 mod diff;
 pub(crate) mod file_list;
 mod git;

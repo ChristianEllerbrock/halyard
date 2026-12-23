@@ -8,6 +8,7 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{Diff, DiffFile, DiffMode, DiffState};
 use gpui_kit::component::dock::Panel;
+use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
@@ -248,6 +249,28 @@ impl DiffPanel {
         }));
     }
 
+    /// The file of a diff that shows a single one, as it is after the change.
+    fn file(&self) -> Option<OpenTarget> {
+        let (project, path, rev) = match &self.target {
+            OpenTarget::WorkingDiff {
+                project,
+                path: Some(path),
+            } => (*project, path, None),
+            OpenTarget::CommitDiff {
+                project,
+                path: Some(path),
+                commit,
+                ..
+            } => (*project, path, Some(commit.clone())),
+            _ => return None,
+        };
+        Some(OpenTarget::File {
+            project,
+            path: path.clone(),
+            rev,
+        })
+    }
+
     fn toggle_mode(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| {
             let next = match s.mode() {
@@ -333,6 +356,19 @@ impl Render for DiffPanel {
                 div()
                     .flex()
                     .gap_1()
+                    .when_some(self.file(), |d, file| {
+                        d.child(
+                            Button::new("diff-open-file")
+                                .ghost()
+                                .xsmall()
+                                .label("Open file")
+                                .tooltip("The whole file; JSON and CSV data as a table")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    let t = file.clone();
+                                    this.model.update(cx, |m, cx| m.open(t, cx));
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("diff-mode")
                             .ghost()

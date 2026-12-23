@@ -69,6 +69,8 @@
         "list.active.border": "#74ade8",
         "list.highlight.foreground": "#74ade8",
         "table.background": "#282c33",
+        "table.active.background": "#74ade840",
+        "table.active.border": "#74ade8",
         "table.head.foreground": "#a9afbc",
         "table.row.border": "#363c46",
 

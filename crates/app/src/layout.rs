@@ -72,7 +72,7 @@ pub struct WorkspaceInfo {
 pub struct FileInfo {
     pub project: ProjectId,
     pub path: String,
-    /// A Markdown file shown rendered.
+    /// A Markdown file shown rendered, or a data file shown as a table.
     #[serde(default)]
     pub preview: bool,
     /// The commit the file is shown from (`None`: the file on disk).

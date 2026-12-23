@@ -24,6 +24,7 @@ mod steps;
 mod subagents;
 mod tab_history;
 mod tab_menu;
+mod table_data;
 mod tag_dialog;
 mod updater;
 mod window_state;
@@ -153,6 +154,7 @@ gpui_kit::assets::icon_assets!(
         Sparkles,
         SquareKanban,
         StickyNote,
+        Table,
         Tag,
         Trash,
         Undo2,

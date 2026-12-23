@@ -149,6 +149,16 @@ Clicking a commit (or WIP) in the Graph, or moving to it with the arrow keys, sh
 - The sparkles icon beside the summary has the AI chosen as orchestrator write summary and description (`Runtime::write_commit_message`): a read-only run like Explain, from what is staged (with amend also the last commit's changes), the last 12 subjects as a model for the style, and what was typed so far as a draft, which the answer replaces. Pressing it again stops the AI. Text typed meanwhile is kept instead of the answer.
 - **Discarding** (`Repo::discard_all`) puts everything, new files included, into a stash commit outside the stash list, so the Graph's "Undo discard" works like "Undo reset". Refused with merge conflicts and before the first commit.
 
+## Data files
+
+A CSV or TSV file, and a JSON file that is a list of objects, opens as a table in its file tab (`panels/data_table.rs`, data in `table_data.rs`); any other JSON shows its source. The tab's header switches between **Table** and **Source** and is saved with the layout, like the Markdown preview.
+
+- Columns stand in the order of the file and are as wide as their texts, 36 characters at most; a double click on a column's edge fits it. Columns of numbers are aligned right. Numbers appear as the file has them.
+- The arrows beside a column's title sort descending, ascending, then as in the file (the kit's order). Empty cells stay last.
+- One line per row. The strip below the table shows the whole text of the selected cell, with Copy and, for a web address, "Open in browser".
+- **Export as CSV** writes the rows in the order shown, either with commas or, for Excel in German, with semicolons and decimal commas. Texts that a spreadsheet would run as a formula get a leading apostrophe, since they may come from web sites.
+- A diff of a single file has **Open file**, which leads to its table.
+
 ## Settings
 
 - **Global settings** (apply to every project) live in a dialog over the main window, opened by the toolbar's gear button and by "Connect AIs…" in the Start orchestrator menu (`crates/app/src/settings_dialog.rs`). Escape, the close button or a click beside it closes it; opening it again while it is open only switches the page. Quit and "Restart to update" close it before they ask anything. A section list on the left picks the page: **Appearance** (zoom), **AIs** (connect/disconnect the CLIs), **Git** (automatic fetch), **Tools**, **What's new** (`CHANGELOG.md`) and **About**. The gear opens it on About, "Connect AIs…" on AIs. New global settings get a `Section`.
