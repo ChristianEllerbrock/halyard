@@ -3,7 +3,7 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
-## Next build
+## Build 20 (2026-12-24)
 
 - **Research and sites that refuse AI agents:** when a search fails because some sites do not admit AI agents, the agent repeats it without them, looks for the facts elsewhere and lists those sites as not accessible, instead of losing the whole search.
 - **Your own sources for research:** save an article or document as PDF or text in the `provided` folder of a topic and commit it. The agents then use it as a source, marked "provided by the user".
