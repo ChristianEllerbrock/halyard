@@ -271,8 +271,8 @@ impl Render for ProjectSettingsPanel {
                         .child(div().text_sm().text_color(theme.muted_foreground).child(
                             "The orchestrator gives every task to the preferred AI unless you \
                              name another one in the chat, and never to an AI that is not \
-                             ticked. It marks each task hard or easy; the AI's models for hard \
-                             and easy tasks are set in Settings \u{2192} AIs.",
+                             ticked. It marks each task easy, medium or hard; the AI's \
+                             models for them are set in Settings \u{2192} AIs.",
                         )),
                 )
                 .child(self.credentials.clone())

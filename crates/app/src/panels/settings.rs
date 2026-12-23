@@ -164,7 +164,8 @@ impl SettingsPanel {
         cx.notify();
     }
 
-    /// The AI's model menus: its default model, and the models for hard and easy tasks.
+    /// The AI's model menus: its default model, and the models for tasks by
+    /// difficulty.
     fn model_rows(
         &self,
         ix: usize,
@@ -173,7 +174,12 @@ impl SettingsPanel {
         cx: &mut Context<Self>,
     ) -> Div {
         let mut col = div().flex().flex_col().gap_1().pt_1();
-        for slot in [None, Some(Difficulty::Hard), Some(Difficulty::Easy)] {
+        for slot in [
+            None,
+            Some(Difficulty::Hard),
+            Some(Difficulty::Medium),
+            Some(Difficulty::Easy),
+        ] {
             col = col.child(self.model_row(ix, agent, slot, theme, cx));
         }
         if let Some(e) = self
@@ -186,7 +192,7 @@ impl SettingsPanel {
         col
     }
 
-    /// One model setting (`slot`: the default model, or the one for hard or easy tasks) with
+    /// One model setting (`slot`: the default model, or the one for tasks of a difficulty) with
     /// a menu of the models the CLI lists.
     fn model_row(
         &self,
@@ -210,7 +216,15 @@ impl SettingsPanel {
                 m.difficulty_model(&agent.name, Difficulty::Hard),
                 "Hard tasks",
                 "Default model",
-                "For tasks the orchestrator marks hard: design, tricky bugs, wide changes",
+                "For tasks the orchestrator marks hard: open design questions, bugs of unknown \
+                 cause, architecture",
+            ),
+            Some(Difficulty::Medium) => (
+                m.difficulty_model(&agent.name, Difficulty::Medium),
+                "Medium tasks",
+                "Default model",
+                "For tasks the orchestrator marks medium, the normal case: clear features and \
+                 fixes",
             ),
             Some(Difficulty::Easy) => (
                 m.difficulty_model(&agent.name, Difficulty::Easy),
@@ -222,7 +236,8 @@ impl SettingsPanel {
         let slot_ix = match slot {
             None => 0,
             Some(Difficulty::Hard) => 1,
-            Some(Difficulty::Easy) => 2,
+            Some(Difficulty::Medium) => 2,
+            Some(Difficulty::Easy) => 3,
         };
         let label = match &current {
             Some(name) => m.model_label(&agent.name, name),

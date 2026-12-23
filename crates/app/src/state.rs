@@ -1417,7 +1417,7 @@ impl AppModel {
         self.rt.set_default_model(agent, model)
     }
 
-    /// The model an AI runs hard or easy tasks on; `None`: its default model.
+    /// The model an AI runs tasks of a difficulty on; `None`: its default model.
     pub fn difficulty_model(&self, agent: &str, d: Difficulty) -> Option<String> {
         self.rt.difficulty_model(agent, d)
     }

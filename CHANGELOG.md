@@ -5,6 +5,7 @@ What changed for the people who use Halyard, newest build first. New entries go 
 
 ## Next build
 
+- **Medium tasks:** besides hard and easy, the orchestrator can now mark a task medium, which is the normal case. "Hard" is kept for open design questions, bugs of unknown cause and changes to the architecture, and the orchestrator has to say why. Settings → AIs has a new menu, "Medium tasks", for the model; without a choice it is the default model.
 - **Long lines wrap** in diffs, so nothing is cut off at the edge. A new button at the top of a diff or file keeps them on one line instead; the choice applies to all of them and is remembered.
 
 ## Build 18 (2026-12-24)
