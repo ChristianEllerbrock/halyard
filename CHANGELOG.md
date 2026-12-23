@@ -11,6 +11,7 @@ What changed for the people who use Halyard, newest build first. New entries go 
 - **Preview of a changed Markdown file:** when the changes of a Markdown file are shown, "Preview" shows the file rendered with these changes, and "Changes" goes back.
 - **Open file:** the changes of a single file have a button that opens the whole file.
 - **Results in the sidebar:** a research project lists its topics above the tasks, each with its report, data, sources and question. A click opens the report ready to read and the data as a table.
+- **Export as PDF:** a Markdown file shown rendered, such as a research report, can be saved as a PDF with page numbers and working links. It needs Google Chrome, Chromium, Microsoft Edge or Brave on the computer.
 - **Files reload:** an open file shows its newest version by itself when a task or another program changes it.
 - **Quit** asks first when agents are working, since quitting stops them.
 

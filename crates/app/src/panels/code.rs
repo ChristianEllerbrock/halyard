@@ -8,6 +8,7 @@ use crate::zoom::zpx;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
@@ -16,7 +17,7 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    InteractiveElement as _, IntoElement, ParentElement as _, PromptLevel, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Task, Window, div,
 };
 use orch_core::model::ProjectId;
@@ -47,7 +48,16 @@ pub struct CodePanel {
     table: Option<Entity<DataTableView>>,
     load_task: Option<Task<()>>,
     poll: Option<Task<()>>,
+    pdf: Pdf,
     focus_handle: FocusHandle,
+}
+
+/// The PDF export of a Markdown file.
+enum Pdf {
+    None,
+    Working,
+    /// Where the last one was saved.
+    Saved(PathBuf),
 }
 
 pub enum Loaded {
@@ -204,6 +214,7 @@ impl CodePanel {
             text: SharedString::default(),
             load_task: None,
             poll: None,
+            pdf: Pdf::None,
             focus_handle: cx.focus_handle(),
         };
         this.reload(window, cx);
@@ -218,6 +229,54 @@ impl CodePanel {
     /// Show a Markdown file rendered or data as a table (`true`), or the source.
     pub fn set_preview(&mut self, on: bool) {
         self.preview = on && (self.is_markdown() || may_be_table(&self.path));
+    }
+
+    /// "Export as PDF": ask where to save it, then make it in the background.
+    fn export_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = crate::pdf::file_name(&self.path);
+        let rx = cx.prompt_for_new_path(&crate::format::downloads(), Some(&name));
+        let text = self.text.clone();
+        let file = self.root.join(&self.path);
+        cx.spawn_in(window, async move |this, cx| {
+            let to = match rx.await {
+                Ok(Ok(Some(to))) => Ok(to),
+                Ok(Err(e)) => Err(e),
+                // Cancelled.
+                _ => return,
+            };
+            let result = match to {
+                Err(e) => Err(e),
+                Ok(to) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.pdf = Pdf::Working;
+                        cx.notify();
+                    });
+                    cx.background_executor()
+                        .spawn(async move {
+                            let dir = file.parent().unwrap_or(&file);
+                            crate::pdf::export(&text, dir, &to).map(|()| to)
+                        })
+                        .await
+                }
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.pdf = match result {
+                    Ok(to) => Pdf::Saved(to),
+                    Err(e) => {
+                        drop(window.prompt(
+                            PromptLevel::Warning,
+                            "The PDF was not made",
+                            Some(&format!("{e:#}")),
+                            &["OK"],
+                            cx,
+                        ));
+                        Pdf::None
+                    }
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -366,6 +425,44 @@ impl Render for CodePanel {
                     .when_some(self.table.as_ref().filter(|_| self.preview), |d, table| {
                         d.child(DataTableView::export_button(table))
                     })
+                    .when(
+                        self.preview && self.is_markdown() && self.message.is_none(),
+                        |d| {
+                            let working = matches!(self.pdf, Pdf::Working);
+                            d.when_some(
+                                match &self.pdf {
+                                    Pdf::Saved(to) => Some(to.clone()),
+                                    _ => None,
+                                },
+                                |d, to| {
+                                    d.child(
+                                        Button::new("code-pdf-open")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Open PDF")
+                                            .tooltip(format!("Saved as {}", to.display()))
+                                            .on_click(move |_, _, cx| cx.open_with_system(&to)),
+                                    )
+                                },
+                            )
+                            .child(
+                                Button::new("code-pdf")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::ArrowDownToLine)
+                                    .label(if working {
+                                        "Exporting\u{2026}"
+                                    } else {
+                                        "Export as PDF"
+                                    })
+                                    .tooltip("Save the rendered file as a PDF")
+                                    .disabled(working)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.export_pdf(window, cx)
+                                    })),
+                            )
+                        },
+                    )
                     .when(self.is_markdown() || self.table.is_some(), |d| {
                         let preview = self.preview;
                         let table = self.table.is_some();

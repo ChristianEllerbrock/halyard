@@ -16,7 +16,6 @@ use gpui_kit::gpui::{
     ParentElement as _, Pixels, PromptLevel, Render, SharedString, StatefulInteractiveElement as _,
     Styled as _, Window, div,
 };
-use std::path::PathBuf;
 
 /// Rows looked at to choose a column's width.
 const MEASURED_ROWS: usize = 200;
@@ -175,9 +174,7 @@ impl DataTableView {
     fn export(&self, format: CsvFormat, window: &mut Window, cx: &mut Context<Self>) {
         let rows = self.state.read(cx).delegate();
         let csv = rows.table.to_csv(&rows.order, format);
-        let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-        let downloads = home.join("Downloads");
-        let dir = if downloads.is_dir() { downloads } else { home };
+        let dir = crate::format::downloads();
         let rx = cx.prompt_for_new_path(&dir, Some(&format!("{}.csv", self.name)));
         cx.spawn_in(window, async move |_, cx| {
             let result = match rx.await {
