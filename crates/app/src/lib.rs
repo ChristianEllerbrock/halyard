@@ -32,6 +32,7 @@ mod updater;
 mod window_state;
 mod workspace;
 mod workspace_dialogs;
+mod wrap;
 mod zoom;
 
 use gpui_kit::gpui::{
@@ -158,6 +159,7 @@ gpui_kit::assets::icon_assets!(
         StickyNote,
         Table,
         Tag,
+        TextWrap,
         Trash,
         Undo2,
         ChartColumn,

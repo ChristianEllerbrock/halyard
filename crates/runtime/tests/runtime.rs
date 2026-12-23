@@ -614,6 +614,18 @@ fn difficulty_picks_the_model_unless_one_is_named() {
     rt.set_difficulty_model("a", Difficulty::Easy, Some("haiku"))
         .unwrap();
     rt.set_default_model("a", Some("sonnet")).unwrap();
+    // Not set: the default model.
+    let medium = task(Some(Difficulty::Medium), None);
+    assert_eq!(medium.model.as_deref(), Some("sonnet"));
+    rt.set_difficulty_model("a", Difficulty::Medium, Some("opus"))
+        .unwrap();
+    let medium = task(Some(Difficulty::Medium), None);
+    assert_eq!(medium.model.as_deref(), Some("opus"));
+    assert_eq!(
+        rt.task(medium.id).unwrap().difficulty,
+        Some(Difficulty::Medium),
+        "stored"
+    );
     let hard = task(Some(Difficulty::Hard), None);
     assert_eq!(hard.model.as_deref(), Some("opus"));
     assert_eq!(

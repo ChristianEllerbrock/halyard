@@ -124,8 +124,10 @@ pub enum AgentMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Difficulty {
-    /// Design, tricky bugs, changes across many files.
+    /// Open design questions, bugs of unknown cause, changes to the architecture.
     Hard,
+    /// The normal case: a clear feature or fix that follows what the project has.
+    Medium,
     /// Mechanical, well specified, small.
     Easy,
 }
@@ -134,6 +136,7 @@ impl Difficulty {
     pub fn as_str(self) -> &'static str {
         match self {
             Difficulty::Hard => "hard",
+            Difficulty::Medium => "medium",
             Difficulty::Easy => "easy",
         }
     }
@@ -141,6 +144,7 @@ impl Difficulty {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "hard" => Some(Difficulty::Hard),
+            "medium" => Some(Difficulty::Medium),
             "easy" => Some(Difficulty::Easy),
             _ => None,
         }

@@ -865,3 +865,43 @@ async fn the_orchestrator_turns_a_note_into_a_task() {
     assert_eq!(get["note"]["title"], "Login fails");
     server.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hard_task_needs_a_reason() {
+    let (rt, _p, server) = start().await;
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(server.url())
+            .auth_header(server.token.clone()),
+    );
+    let c = ().serve(transport).await.expect("initialize");
+    let task = |difficulty: &str, reason: Option<&str>| {
+        serde_json::json!({
+            "title": "t", "description": "d", "agent": "fake", "start": false,
+            "difficulty": difficulty, "hard_reason": reason,
+        })
+    };
+    for (difficulty, reason) in [("hard", None), ("hard", Some(" ")), ("huge", None)] {
+        let r = call(&c, "create_task", task(difficulty, reason)).await;
+        assert_eq!(r.is_error, Some(true), "{difficulty}");
+    }
+    let brief = |r: &CallToolResult| {
+        assert_ne!(r.is_error, Some(true), "{}", text(r));
+        let v: serde_json::Value = serde_json::from_str(&text(r)).unwrap();
+        let id = v["id"].as_str().unwrap().parse().unwrap();
+        (rt.task(id).unwrap().description, v["difficulty"].clone())
+    };
+    let hard = call(&c, "create_task", task("hard", Some("cause unknown"))).await;
+    let (description, difficulty) = brief(&hard);
+    assert_eq!(
+        description,
+        "d\n\nWhy this task is rated hard: cause unknown"
+    );
+    assert_eq!(difficulty, "hard");
+    let (description, difficulty) = brief(&call(&c, "create_task", task("medium", None)).await);
+    assert_eq!(
+        (description.as_str(), difficulty.as_str()),
+        ("d", Some("medium"))
+    );
+    c.cancel().await.ok();
+    server.shutdown();
+}

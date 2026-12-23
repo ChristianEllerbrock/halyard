@@ -277,10 +277,16 @@ pub struct CreateTaskParams {
     /// difficulty.
     #[serde(default)]
     pub model: Option<String>,
-    /// "hard" (design, tricky bugs, changes across many files, unclear specs) or "easy"
-    /// (mechanical, well specified, small). Always give it: it picks the model.
+    /// "easy" (mechanical, small, fully specified), "medium" (the normal case: a clear feature
+    /// or fix that follows what the project has) or "hard" (the worker has to find the
+    /// solution: open design, a bug of unknown cause, architecture). Always give it: it picks
+    /// the model.
     #[serde(default)]
     pub difficulty: Option<String>,
+    /// Required for "hard": in one sentence, what the worker has to find out or decide that
+    /// the brief cannot say. Added to the brief.
+    #[serde(default)]
+    pub hard_reason: Option<String>,
     /// Id of the user's note this task carries out: the note becomes the task and keeps its
     /// number. When a note needs several tasks, give it to the first one only.
     #[serde(default)]
@@ -357,9 +363,11 @@ impl OrchestratorTools {
             /// The model used when create_task names none (the user's setting).
             #[serde(skip_serializing_if = "Option::is_none")]
             default_model: Option<String>,
-            /// The models the user set for hard and easy tasks.
+            /// The models the user set for hard, medium and easy tasks.
             #[serde(skip_serializing_if = "Option::is_none")]
             hard_model: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            medium_model: Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
             easy_model: Option<String>,
             /// Whether the user lets this agent take tasks in this project.
@@ -399,6 +407,7 @@ impl OrchestratorTools {
                     allowed_in: workspace.then(|| allowed_in(&a.name)),
                     preferred_in: workspace.then(|| preferred_in(&a.name)),
                     hard_model: rt.difficulty_model(&a.name, Difficulty::Hard),
+                    medium_model: rt.difficulty_model(&a.name, Difficulty::Medium),
                     easy_model: rt.difficulty_model(&a.name, Difficulty::Easy),
                     kind: serde_json::to_value(a.kind)
                         .ok()
@@ -433,13 +442,24 @@ impl OrchestratorTools {
         &self,
         Parameters(p): Parameters<CreateTaskParams>,
     ) -> Result<String, String> {
-        let difficulty =
-            match p.difficulty.as_deref().map(str::trim) {
-                None | Some("") => None,
-                Some(d) => Some(Difficulty::parse(d).ok_or_else(|| {
-                    format!("difficulty must be \"hard\" or \"easy\", not \"{d}\"")
-                })?),
-            };
+        let difficulty = match p.difficulty.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(d) => Some(Difficulty::parse(d).ok_or_else(|| {
+                format!("difficulty must be \"easy\", \"medium\" or \"hard\", not \"{d}\"")
+            })?),
+        };
+        let mut description = p.description;
+        if difficulty == Some(Difficulty::Hard) {
+            let reason = p.hard_reason.as_deref().map_or("", str::trim);
+            if reason.is_empty() {
+                return Err(
+                    "a hard task needs `hard_reason`: what does the worker have to find out or \
+                     decide that the brief cannot say? If there is nothing, make it \"medium\""
+                        .into(),
+                );
+            }
+            description.push_str(&format!("\n\nWhy this task is rated hard: {reason}"));
+        }
         let note = p.note.as_deref().map(str::trim).filter(|n| !n.is_empty());
         let note = note.map(|n| self.own_task(n)).transpose()?;
         let project = match &note {
@@ -470,7 +490,7 @@ impl OrchestratorTools {
                 project.id,
                 NewTask {
                     title: p.title,
-                    description: p.description,
+                    description,
                     agent: p.agent,
                     mode: None,
                     depends_on: deps,

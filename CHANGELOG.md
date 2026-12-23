@@ -3,6 +3,11 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
+## Build 19 (2026-12-24)
+
+- **Medium tasks:** besides hard and easy, the orchestrator can now mark a task medium, which is the normal case. "Hard" is kept for open design questions, bugs of unknown cause and changes to the architecture, and the orchestrator has to say why. Settings → AIs has a new menu, "Medium tasks", for the model; without a choice it is the default model.
+- **Long lines wrap** in diffs, so nothing is cut off at the edge. A new button at the top of a diff or file keeps them on one line instead; the choice applies to all of them and is remembered.
+
 ## Build 18 (2026-12-24)
 
 - **Tasks in other repositories:** the menu that switches the project shows for each one how many tasks are being worked on and how many wait for you, such as "1 working · 2 waiting". Tasks keep running while you look at another project.
