@@ -4,6 +4,7 @@
 pub mod credentials;
 mod explain;
 mod owner;
+mod research;
 
 pub use explain::Explanation;
 
@@ -167,6 +168,11 @@ pub struct Handoff {
 /// Settings key of a project's "Allow auto-merge when no conflicts".
 fn auto_merge_key(project: ProjectId) -> String {
     format!("project.{project}.auto_merge")
+}
+
+/// Settings key of a project's "Research project".
+fn research_key(project: ProjectId) -> String {
+    format!("project.{project}.research")
 }
 
 /// Settings key of a project's "Fast-forward when possible" (unset: on).
@@ -569,11 +575,12 @@ impl Runtime {
         lines
     }
 
-    /// What a new orchestrator session is told about the last one: its handoff note and the
-    /// open work Halyard knows of. `None` when there is neither.
+    /// What a new orchestrator session is told after its role: the instructions for research
+    /// projects, and from the last session its handoff note and the open work Halyard knows
+    /// of. `None` when there is nothing.
     pub fn session_context(&self, scope: impl Into<Scope>) -> Option<String> {
         let scope = scope.into();
-        let mut parts = Vec::new();
+        let mut parts = Vec::from_iter(self.research_rules(scope));
         if let Some(h) = self.handoff(scope) {
             parts.push(format!(
                 "Handoff from the last session (saved {}):\n{}",
@@ -623,6 +630,32 @@ impl Runtime {
 
     pub fn set_auto_merge(&self, project: ProjectId, on: bool) -> Result<()> {
         self.set_setting(&auto_merge_key(project), on.then_some("true"))
+    }
+
+    /// Whether the project collects facts from the web instead of changing code: its
+    /// orchestrator and its workers get other instructions (`research.rs`).
+    pub fn research(&self, project: ProjectId) -> bool {
+        self.setting(&research_key(project)).as_deref() == Some("true")
+    }
+
+    pub fn set_research(&self, project: ProjectId, on: bool) -> Result<()> {
+        self.set_setting(&research_key(project), on.then_some("true"))
+    }
+
+    /// The research instructions for the scope's orchestrator, if any of its projects is one.
+    fn research_rules(&self, scope: Scope) -> Option<String> {
+        match scope {
+            Scope::Project(p) => self.research(p).then(|| research::orchestrator_rules(&[])),
+            Scope::Workspace(_) => {
+                let projects = self.projects_in(scope);
+                let names: Vec<String> = projects
+                    .into_iter()
+                    .filter(|p| self.research(p.id))
+                    .map(|p| p.name)
+                    .collect();
+                (!names.is_empty()).then(|| research::orchestrator_rules(&names))
+            }
+        }
     }
 
     /// Whether merging a task fast-forwards the project's branch when it can (the default),
@@ -1008,12 +1041,17 @@ impl Runtime {
         self.transition(&mut task, TaskAction::Start)?;
 
         let cwd = task.worktree.clone().expect("worktree set above");
+        let rules = if self.research(task.project_id) {
+            format!("{}\n\n{STEP_RULES}", research::WORKER_RULES)
+        } else {
+            STEP_RULES.to_string()
+        };
         let req = RunRequest {
             prompt: prompt.clone(),
             cwd,
             resume_session: resume,
             mcp_config: None,
-            system_prompt: Some(STEP_RULES.into()),
+            system_prompt: Some(rules),
             model: task.model.clone(),
             extra_dirs: self.siblings(&task).into_iter().map(|p| p.root).collect(),
         };
@@ -1730,6 +1768,7 @@ impl Runtime {
         for key in [
             auto_merge_key(project),
             fast_forward_key(project),
+            research_key(project),
             workers_key(project),
             preferred_worker_key(project),
             Scope::Project(project).key(HANDOFF),

@@ -2,6 +2,7 @@
 //! Board, Graph, Stats and Settings, and its tasks.
 
 use crate::format::selection_bg;
+use crate::results::{Kind, Topic, topics};
 use crate::state::{AppModel, CenterView, ModelEvent, OpenTarget};
 use crate::zoom::zpx;
 use gpui_kit::assets::IconName;
@@ -18,15 +19,40 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::gpui::{
     App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
     prelude::FluentBuilder as _,
 };
 use orch_core::model::{ProjectId, Scope, TaskId, TaskState};
 use orch_git::{Branches, SwitchTo};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const MAX_TASKS: usize = 30;
 const MAX_TITLE: usize = 40;
+
+/// A project or workspace in the switcher, with what goes on in it at the right: its tasks
+/// keep running while another one is shown.
+fn scope_item(name: String, scope: Scope) -> PopupMenuItem {
+    let label = name.clone();
+    PopupMenuItem::element(move |_, cx| {
+        let activity = AppModel::global(cx).read(cx).scope_activity(scope);
+        div()
+            .flex_1()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(name.clone())
+            .children(activity.map(|text| {
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(text)
+            }))
+    })
+    .accessibility_label(label)
+}
 
 #[allow(dead_code)]
 pub struct ProjectsPanel {
@@ -34,6 +60,11 @@ pub struct ProjectsPanel {
     error: Option<String>,
     /// The branches of the projects in the sidebar, read every few seconds.
     branches: HashMap<ProjectId, Branches>,
+    /// The topics of the research projects in the sidebar, read with the branches.
+    results: HashMap<ProjectId, Vec<Topic>>,
+    /// Topics whose files are folded away.
+    folded: HashSet<(ProjectId, String)>,
+    reading_results: Option<Task<()>>,
     focus_handle: FocusHandle,
 }
 
@@ -48,6 +79,7 @@ impl ProjectsPanel {
                     | ModelEvent::ProjectsChanged
             ) {
                 this.read_branches(cx);
+                this.read_results(cx);
             }
             if !matches!(ev, ModelEvent::Agent(_)) {
                 cx.notify();
@@ -56,7 +88,13 @@ impl ProjectsPanel {
         .detach();
         // Branches also change outside Halyard.
         cx.spawn(async move |this, cx| {
-            while this.update(cx, |this, cx| this.read_branches(cx)).is_ok() {
+            while this
+                .update(cx, |this, cx| {
+                    this.read_branches(cx);
+                    this.read_results(cx);
+                })
+                .is_ok()
+            {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(5))
                     .await;
@@ -89,6 +127,9 @@ impl ProjectsPanel {
             model,
             error: None,
             branches: HashMap::new(),
+            results: HashMap::new(),
+            folded: HashSet::new(),
+            reading_results: None,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -113,6 +154,168 @@ impl ProjectsPanel {
             })
             .detach();
         }
+    }
+
+    fn read_results(&mut self, cx: &mut Context<Self>) {
+        let m = self.model.read(cx);
+        let roots: Vec<_> = m
+            .scope()
+            .map(|s| m.scope_projects(s))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| m.research(*p))
+            .filter_map(|p| Some((p, m.project_root(p)?)))
+            .collect();
+        let read = cx.background_executor().spawn(async move {
+            roots
+                .into_iter()
+                .map(|(p, root)| (p, topics(&root)))
+                .collect::<HashMap<_, _>>()
+        });
+        // A newer read replaces this one.
+        self.reading_results = Some(cx.spawn(async move |this, cx| {
+            let results = read.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.results != results {
+                    this.results = results;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// The topics of the research projects shown, each with its files.
+    fn results_list(
+        &self,
+        projects: &[(ProjectId, Option<String>)],
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let theme = cx.theme().clone();
+        let shown: Vec<_> = projects
+            .iter()
+            .filter_map(|(p, repo)| Some((*p, repo, self.results.get(p)?)))
+            .collect();
+        if shown.is_empty() {
+            return None;
+        }
+        let count: usize = shown.iter().map(|(_, _, topics)| topics.len()).sum();
+        let mut list = div().flex().flex_col().pb_2().child(
+            div()
+                .px_3()
+                .py_1()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!("RESULTS ({count})")),
+        );
+        if count == 0 {
+            list = list.child(
+                div()
+                    .px_3()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("None yet. They appear once their tasks are merged."),
+            );
+        }
+        for (project, repo, topics) in shown {
+            for topic in topics {
+                let key = (project, topic.name.clone());
+                let folded = self.folded.contains(&key);
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "topic-{project}-{}",
+                            topic.name
+                        )))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .px_3()
+                        .py_0p5()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(theme.list_active.opacity(0.5)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if !this.folded.remove(&key) {
+                                this.folded.insert(key.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(if folded {
+                                IconName::ChevronRight
+                            } else {
+                                IconName::ChevronDown
+                            })
+                            .xsmall()
+                            .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .child(topic.name.clone()),
+                        )
+                        .children(repo.clone().map(|repo| {
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(repo)
+                        })),
+                );
+                if folded {
+                    continue;
+                }
+                for file in &topic.files {
+                    let target = OpenTarget::File {
+                        project,
+                        path: file.path.clone(),
+                        rev: None,
+                    };
+                    let active = self.model.read(cx).shows(&target);
+                    let icon = match file.kind {
+                        Kind::Report => IconName::FileText,
+                        Kind::Data => IconName::Table,
+                        Kind::Sources => IconName::List,
+                        Kind::Question => IconName::StickyNote,
+                    };
+                    list = list.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "result-{project}-{}",
+                                file.path
+                            )))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .pl(zpx(30.))
+                            .pr_3()
+                            .py_0p5()
+                            .cursor_pointer()
+                            .when(active, |d| d.bg(selection_bg(&theme)))
+                            .when(!active, |d| {
+                                d.hover(|d| d.bg(theme.list_active.opacity(0.5)))
+                            })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let t = target.clone();
+                                this.model.update(cx, |m, cx| m.open_rendered(t, cx));
+                            }))
+                            .child(Icon::new(icon).xsmall().text_color(theme.muted_foreground))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .child(file.label.clone()),
+                            ),
+                    );
+                }
+            }
+        }
+        Some(list)
     }
 
     /// "New branch…": it starts at the current commit and is checked out at once.
@@ -617,7 +820,7 @@ impl ProjectsPanel {
                     for (pid, name) in &projects {
                         let (pid, model) = (*pid, switcher_model.clone());
                         menu = menu.item(
-                            PopupMenuItem::new(name.clone())
+                            scope_item(name.clone(), pid.into())
                                 .checked(scope == Some(pid.into()))
                                 .on_click(move |_, _, cx| {
                                     model.update(cx, |m, cx| m.select_scope(pid.into(), cx));
@@ -630,7 +833,7 @@ impl ProjectsPanel {
                     for (id, name) in &workspaces {
                         let (id, model) = (*id, switcher_model.clone());
                         menu = menu.item(
-                            PopupMenuItem::new(name.clone())
+                            scope_item(name.clone(), id)
                                 .checked(scope == Some(id))
                                 .on_click(move |_, _, cx| {
                                     model.update(cx, |m, cx| m.select_scope(id, cx));
@@ -765,6 +968,13 @@ impl ProjectsPanel {
                 },
             );
 
+        let researched: Vec<(ProjectId, Option<String>)> = scope
+            .map(|s| model.read(cx).scope_projects(s))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| (p, model.read(cx).repo_name(p)))
+            .collect();
+        let results = self.results_list(&researched, cx);
         let mut list = div()
             .id("tasks-list")
             .flex_1()
@@ -772,6 +982,7 @@ impl ProjectsPanel {
             .flex()
             .flex_col()
             .overflow_y_scroll()
+            .children(results)
             .child(
                 div()
                     .px_3()

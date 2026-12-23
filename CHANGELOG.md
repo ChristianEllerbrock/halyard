@@ -3,6 +3,18 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
+## Build 18 (2026-12-24)
+
+- **Tasks in other repositories:** the menu that switches the project shows for each one how many tasks are being worked on and how many wait for you, such as "1 working · 2 waiting". Tasks keep running while you look at another project.
+- **Research projects:** a new option in a project's settings for collecting facts from web sites instead of writing code. The AIs first make sure they have the right subject, note a source for every figure, and check the figures in a second task. Each topic gets a folder with its data, a list of sources and a report.
+- **Data as a table:** a CSV file, or a JSON file with a list of records, opens as a table. Sort with the arrows beside a column's title, click a cell to read all of its text, and use "Export as CSV" to save the table for Numbers or Excel. "Source" shows the text of the file.
+- **Preview of a changed Markdown file:** when the changes of a Markdown file are shown, "Preview" shows the file rendered with these changes, and "Changes" goes back.
+- **Open file:** the changes of a single file have a button that opens the whole file.
+- **Results in the sidebar:** a research project lists its topics above the tasks, each with its report, data, sources and question. A click opens the report ready to read and the data as a table.
+- **Export as PDF:** a Markdown file shown rendered, such as a research report, can be saved as a PDF with page numbers and working links. It needs Google Chrome, Chromium, Microsoft Edge or Brave on the computer.
+- **Files reload:** an open file shows its newest version by itself when a task or another program changes it.
+- **Quit** asks first when agents are working, since quitting stops them.
+
 ## Build 17 (2026-12-23)
 
 - **Sub-agents are visible:** when a task's agent starts sub-agents, its card on the Board says how many are working, and the thread groups what each one does under its own line: what it was asked, its tool calls and its report. Claude and Copilot report all of that, Grok only the start and the report, Antigravity only the start.

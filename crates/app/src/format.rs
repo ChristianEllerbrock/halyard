@@ -21,6 +21,13 @@ pub fn relative_time(iso: &str) -> String {
     }
 }
 
+/// Where the dialog for saving an export starts.
+pub fn downloads() -> std::path::PathBuf {
+    let home = std::env::home_dir().unwrap_or_else(|| "/".into());
+    let downloads = home.join("Downloads");
+    if downloads.is_dir() { downloads } else { home }
+}
+
 /// Background of a selected or active row in lists and the sidebar: a blue tint that
 /// stands out on the dark panels (the theme's list colors are too faint there).
 pub fn selection_bg(theme: &Theme) -> Hsla {

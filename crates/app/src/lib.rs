@@ -13,9 +13,11 @@ mod layout;
 mod links;
 mod note_dialog;
 mod panels;
+mod pdf;
 mod rebase;
 mod rebase_plan;
 mod reset;
+mod results;
 mod run_clock;
 mod settings_dialog;
 pub mod state;
@@ -24,6 +26,7 @@ mod steps;
 mod subagents;
 mod tab_history;
 mod tab_menu;
+mod table_data;
 mod tag_dialog;
 mod updater;
 mod window_state;
@@ -153,6 +156,7 @@ gpui_kit::assets::icon_assets!(
         Sparkles,
         SquareKanban,
         StickyNote,
+        Table,
         Tag,
         Trash,
         Undo2,

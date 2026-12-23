@@ -72,7 +72,7 @@ pub struct WorkspaceInfo {
 pub struct FileInfo {
     pub project: ProjectId,
     pub path: String,
-    /// A Markdown file shown rendered.
+    /// A Markdown file shown rendered, or a data file shown as a table.
     #[serde(default)]
     pub preview: bool,
     /// The commit the file is shown from (`None`: the file on disk).
@@ -85,6 +85,9 @@ pub struct DiffInfo {
     pub target: OpenTarget,
     #[serde(default)]
     pub preview: bool,
+    /// A Markdown file is shown rendered instead of its changes.
+    #[serde(default)]
+    pub rendered: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -368,15 +371,21 @@ pub fn register(cx: &mut App) {
         }))
     });
     register_panel(cx, "diff", |ctx, window, cx| {
-        let DiffInfo { target, preview } = info(ctx.state()).unwrap_or(DiffInfo {
+        let DiffInfo {
+            target,
+            preview,
+            rendered,
+        } = info(ctx.state()).unwrap_or(DiffInfo {
             target: OpenTarget::Board,
             preview: false,
+            rendered: false,
         });
         let panel = cx.new(|cx| {
             let mut p = DiffPanel::new(target, window, cx);
             if preview {
                 p.mark_preview();
             }
+            p.set_rendered(rendered);
             p
         });
         panel_handle(panel)
@@ -507,6 +516,7 @@ mod tests {
                         &DiffInfo {
                             target: OpenTarget::Board,
                             preview: true,
+                            rendered: true,
                         },
                     )],
                 ),
@@ -519,7 +529,7 @@ mod tests {
         let text = serde_json::to_string(&saved).unwrap();
         let back: SavedLayout = serde_json::from_str(&text).unwrap();
         let d: DiffInfo = info(&back.dock.center.children[0]).unwrap();
-        assert!(d.preview);
+        assert!(d.preview && d.rendered);
         assert_eq!(d.target, OpenTarget::Board);
     }
 }

@@ -50,6 +50,8 @@ pub enum ModelEvent {
     MergeRequested(TaskId),
     /// Show something in a center tab (the workspace opens it, or selects it if open).
     Open(OpenTarget),
+    /// The tab with this file shows it to be read: Markdown rendered, data as a table.
+    ShowRendered(OpenTarget),
     /// Show a task's thread in a center tab, or with `beside` in the right dock, next to the
     /// Inspector.
     OpenThread {
@@ -454,13 +456,23 @@ impl AppModel {
         self.projects.iter().find(|p| p.id == id)
     }
 
-    /// Tasks of a project, oldest first.
     /// How many tasks' agents are working right now, in all projects.
     pub fn working(&self) -> usize {
         let running = |t: &&Task| t.state == TaskState::Running;
         self.tasks.values().filter(running).count()
     }
 
+    /// What goes on in a project or workspace, for the switcher: "1 working · 2 waiting".
+    pub fn scope_activity(&self, scope: Scope) -> Option<String> {
+        let projects = self.scope_projects(scope);
+        let tasks = self.tasks.values();
+        let lanes = tasks
+            .filter(|t| projects.contains(&t.project_id))
+            .map(|t| Lane::of(t, self));
+        activity(lanes)
+    }
+
+    /// Tasks of a project, oldest first.
     pub fn tasks_of(&self, project: ProjectId) -> Vec<&Task> {
         let mut v: Vec<&Task> = self
             .tasks
@@ -1001,6 +1013,12 @@ impl AppModel {
     /// Ask the workspace to show `target` in a center tab.
     pub fn open(&mut self, target: OpenTarget, cx: &mut Context<Self>) {
         cx.emit(ModelEvent::Open(target));
+    }
+
+    /// Show a file to be read, also when its tab is open and shows the source.
+    pub fn open_rendered(&mut self, target: OpenTarget, cx: &mut Context<Self>) {
+        cx.emit(ModelEvent::Open(target.clone()));
+        cx.emit(ModelEvent::ShowRendered(target));
     }
 
     /// The root directory of a project.
@@ -1794,6 +1812,24 @@ impl AppModel {
         async move { job.await.map_err(|e| anyhow!("diff failed: {e}"))? }
     }
 
+    /// The project's "Research project" setting.
+    pub fn research(&self, project: ProjectId) -> bool {
+        self.rt.research(project)
+    }
+
+    pub fn set_research(
+        &mut self,
+        project: ProjectId,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.rt.set_research(project, on)?;
+        // The sidebar shows the results of research projects.
+        cx.emit(ModelEvent::ProjectsChanged);
+        cx.notify();
+        Ok(())
+    }
+
     /// The project's "Allow auto-merge when no conflicts" setting.
     pub fn auto_merge(&self, project: ProjectId) -> bool {
         self.rt.auto_merge(project)
@@ -1852,6 +1888,25 @@ impl AppModel {
     fn enter<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let _g = self.tokio.enter();
         f()
+    }
+}
+
+/// How many of the tasks in `lanes` are worked on, and how many wait for someone to review,
+/// merge or help.
+fn activity(lanes: impl Iterator<Item = Lane>) -> Option<String> {
+    let (mut working, mut waiting) = (0, 0);
+    for lane in lanes {
+        match lane {
+            Lane::Working => working += 1,
+            Lane::NeedsYou | Lane::InReview | Lane::ReadyToMerge => waiting += 1,
+            Lane::Queued | Lane::Done => {}
+        }
+    }
+    match (working, waiting) {
+        (0, 0) => None,
+        (w, 0) => Some(format!("{w} working")),
+        (0, n) => Some(format!("{n} waiting")),
+        (w, n) => Some(format!("{w} working \u{b7} {n} waiting")),
     }
 }
 
@@ -1941,6 +1996,22 @@ pub fn is_not_a_repo(e: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_counts_working_and_waiting_tasks() {
+        let text = |lanes: &[Lane]| activity(lanes.iter().copied());
+        assert_eq!(text(&[]), None);
+        assert_eq!(text(&[Lane::Queued, Lane::Done]), None);
+        assert_eq!(text(&[Lane::Working]).as_deref(), Some("1 working"));
+        assert_eq!(
+            text(&[Lane::InReview, Lane::NeedsYou, Lane::ReadyToMerge]).as_deref(),
+            Some("3 waiting")
+        );
+        assert_eq!(
+            text(&[Lane::Working, Lane::InReview]).as_deref(),
+            Some("1 working \u{b7} 1 waiting")
+        );
+    }
 
     #[test]
     fn a_failed_switch_reads_like_a_sentence() {
