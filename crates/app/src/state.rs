@@ -1804,6 +1804,22 @@ impl AppModel {
         async move { job.await.map_err(|e| anyhow!("diff failed: {e}"))? }
     }
 
+    /// The project's "Research project" setting.
+    pub fn research(&self, project: ProjectId) -> bool {
+        self.rt.research(project)
+    }
+
+    pub fn set_research(
+        &mut self,
+        project: ProjectId,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.rt.set_research(project, on)?;
+        cx.notify();
+        Ok(())
+    }
+
     /// The project's "Allow auto-merge when no conflicts" setting.
     pub fn auto_merge(&self, project: ProjectId) -> bool {
         self.rt.auto_merge(project)

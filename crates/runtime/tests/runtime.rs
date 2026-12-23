@@ -51,7 +51,8 @@ fn repo() -> PathBuf {
 }
 
 /// Write an executable fake CLI. `body` is shell run in the worktree; the script then prints
-/// a claude-style stream (init, text, result). `$PROMPT` holds the `-p` argument.
+/// a claude-style stream (init, text, result). `$PROMPT` holds the `-p` argument, `$ALL`
+/// every argument.
 fn fake_agent(name: &str, body: &str, success: bool) -> AgentSpec {
     let dir = tmpdir("bin");
     let path = dir.join(name);
@@ -62,7 +63,7 @@ fn fake_agent(name: &str, body: &str, success: bool) -> AgentSpec {
     };
     let script = format!(
         r#"#!/bin/sh
-PROMPT=""
+PROMPT=""; ALL="$*"
 while [ $# -gt 0 ]; do case "$1" in -p) PROMPT="$2"; shift 2;; *) shift;; esac; done
 echo '{{"type":"system","subtype":"init","session_id":"sess-{name}","model":"fake"}}'
 {body}
@@ -1141,4 +1142,49 @@ async fn writes_a_commit_message_from_what_is_staged() {
     let asked = fs::read_to_string(asked).unwrap();
     assert!(asked.contains("staged.txt") && asked.contains("my draft"));
     assert!(!asked.contains("other.txt"));
+}
+
+#[test]
+fn research_rules_reach_the_orchestrator_of_research_projects_only() {
+    let (rt, api, web, shop) = shop(vec![]);
+    assert!(!rt.research(web.id), "off until the user turns it on");
+    assert_eq!(rt.session_context(web.id), None);
+    rt.set_research(web.id, true).unwrap();
+    assert_eq!(rt.session_context(api.id), None);
+
+    let alone = rt.session_context(web.id).unwrap();
+    assert!(alone.starts_with("This is a research project."), "{alone}");
+    let joined = rt.session_context(shop.id).unwrap();
+    assert!(
+        joined.starts_with("Research projects in this workspace: web."),
+        "{joined}"
+    );
+
+    // Before the handoff, which refers to work done under these rules.
+    rt.save_handoff(web.id, "Half done.").unwrap();
+    let ctx = rt.session_context(web.id).unwrap();
+    assert!(ctx.find("research project").unwrap() < ctx.find("Handoff from").unwrap());
+
+    rt.set_research(web.id, false).unwrap();
+    assert!(
+        rt.session_context(web.id)
+            .unwrap()
+            .starts_with("Handoff from")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workers_of_a_research_project_get_its_rules() {
+    let (rt, p) = setup(vec![fake_agent("a", r#"echo "$ALL" > args.txt"#, true)]);
+    for research in [false, true] {
+        rt.set_research(p.id, research).unwrap();
+        let t = rt.create_task(p.id, new_task("a", "x", vec![])).unwrap();
+        rt.start_task(t.id).unwrap();
+        let t = rt.wait_for(&[t.id], WAIT).await.unwrap().remove(0);
+        let args = fs::read_to_string(t.worktree.unwrap().join("args.txt")).unwrap();
+        assert_eq!(args.contains("This is a research project"), research);
+        assert!(args.contains("Step 2/5"), "the step lines stay");
+    }
+    rt.remove_project(p.id, false).unwrap();
+    assert!(!rt.research(p.id), "the setting is removed");
 }

@@ -1,4 +1,4 @@
-//! Center tab: one project's settings: which AIs take its tasks, credentials, the
+//! Center tab: one project's settings: code or research, which AIs take its tasks, credentials, the
 //! wrap-up, how tasks are merged.
 
 use crate::panels::credentials::CredentialsSection;
@@ -119,6 +119,7 @@ impl Render for ProjectSettingsPanel {
             );
         };
         let (name, path) = (p.name.clone(), p.root.display().to_string());
+        let research = m.research(project);
         let auto = m.auto_merge(project);
         let fast_forward = m.fast_forward(project);
         let agents: Vec<String> = m.agents().into_iter().map(|a| a.name).collect();
@@ -222,6 +223,33 @@ impl Render for ProjectSettingsPanel {
                                 .font_family(theme.mono_font_family.clone())
                                 .child(path),
                         ),
+                )
+                .child(section("KIND OF WORK"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            Checkbox::new("research")
+                                .checked(research)
+                                .label("Research project")
+                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                    let on = *checked;
+                                    let res = this
+                                        .model
+                                        .update(cx, |m, cx| m.set_research(project, on, cx));
+                                    this.error = res.err().map(|e| e.to_string());
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().text_sm().text_color(theme.muted_foreground).child(
+                            "For collecting facts from web sites instead of writing code. The \
+                             AIs confirm the subject, note a source for every figure and check \
+                             it in a second task. Each topic gets a folder with its data \
+                             (JSON), sources.csv and report.md. An orchestrator that is \
+                             running learns of a change when it is started again.",
+                        )),
                 )
                 .child(section("WORKERS"))
                 .child(

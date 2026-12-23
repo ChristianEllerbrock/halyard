@@ -6,6 +6,7 @@ What changed for the people who use Halyard, newest build first. New entries go 
 ## Next build
 
 - **Tasks in other repositories:** the menu that switches the project shows for each one how many tasks are being worked on and how many wait for you, such as "1 working · 2 waiting". Tasks keep running while you look at another project.
+- **Research projects:** a new option in a project's settings for collecting facts from web sites instead of writing code. The AIs first make sure they have the right subject, note a source for every figure, and check the figures in a second task. Each topic gets a folder with its data, a list of sources and a report.
 - **Quit** asks first when agents are working, since quitting stops them.
 
 ## Build 17 (2026-12-23)
