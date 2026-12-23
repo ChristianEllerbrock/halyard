@@ -61,7 +61,7 @@ These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (ag
 
 ## File view
 
-- A Markdown file (`.md`, `.markdown`) has a Preview button in the file header, as in Zed; it switches to the rendered file, and Source switches back. The choice is part of the saved layout. Reload reloads either view.
+- A Markdown file (`.md`, `.markdown`) has a Preview button in the file header, as in Zed; it switches to the rendered file, and Source switches back. The diff of a single Markdown file has the same ("Preview" and "Changes"): the file as it is after the change, in that commit or on disk. While it is on, other Markdown files clicked in the Inspector open rendered too. Not in diffs of several files, nor for a deleted file. The choice is part of the saved layout. Reload reloads either view.
 
 ## Task threads
 
