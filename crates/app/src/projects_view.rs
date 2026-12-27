@@ -37,6 +37,16 @@ const MAX_WIDTH: f32 = 520.;
 /// The task groups a card lists, in their order; the Board shows the others.
 const LANES: [Lane; 2] = [Lane::Working, Lane::NeedsYou];
 
+// Card colors, as opacities of the text color, which works in dark and light themes.
+// `theme.border` and `list_active` are too close to the panel to show a card or a hover.
+const CARD_FILL: f32 = 0.06;
+const CARD_BORDER: f32 = 0.18;
+const CARD_DIVIDER: f32 = 0.12;
+const CARD_HOVER_FILL: f32 = 0.10;
+const CARD_HOVER_BORDER: f32 = 0.30;
+/// A row under the pointer in the selected card, on top of its fill.
+const ROW_HOVER: f32 = 0.06;
+
 /// The cards in their order: workspaces first, then projects.
 fn card_order(workspaces: &[WorkspaceId], projects: &[ProjectId]) -> Vec<Scope> {
     let workspaces = workspaces.iter().copied().map(Scope::Workspace);
@@ -371,7 +381,7 @@ impl ProjectsView {
                         .px(zpx(10.))
                         .py_0p5()
                         .cursor_pointer()
-                        .hover(|d| d.bg(theme.list_active.opacity(0.5)))
+                        .hover(|d| d.bg(theme.foreground.opacity(ROW_HOVER)))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             if !this.folded.remove(&key) {
                                 this.folded.insert(key.clone());
@@ -435,7 +445,7 @@ impl ProjectsView {
                             .cursor_pointer()
                             .when(active, |d| d.bg(selection_bg(&theme)))
                             .when(!active, |d| {
-                                d.hover(|d| d.bg(theme.list_active.opacity(0.5)))
+                                d.hover(|d| d.bg(theme.foreground.opacity(ROW_HOVER)))
                             })
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 let t = target.clone();
@@ -896,24 +906,27 @@ impl ProjectsView {
             .flex()
             .flex_col()
             .rounded(zpx(8.))
+            .bg(theme.foreground.opacity(CARD_FILL))
             .border_1()
             .border_color(if selected {
                 theme.primary
             } else {
-                theme.border
+                theme.foreground.opacity(CARD_BORDER)
             })
             .child(header);
-        let divided = || div().border_t_1().border_color(theme.border).py_1();
+        let divider = theme.foreground.opacity(CARD_DIVIDER);
+        let divided = || div().border_t_1().border_color(divider).py_1();
 
         if !selected {
             let model = self.model.clone();
-            let hover = theme.list_active.opacity(0.5);
+            let hover = theme.foreground.opacity(CARD_HOVER_FILL);
+            let hover_border = theme.foreground.opacity(CARD_HOVER_BORDER);
             return Some(
                 card.role(Role::Button)
                     .aria_label(spoken)
                     .aria_selected(false)
                     .cursor_pointer()
-                    .hover(move |d| d.bg(hover))
+                    .hover(move |d| d.bg(hover).border_color(hover_border))
                     .on_click(move |_, _, cx| {
                         model.update(cx, |m, cx| m.select_scope(scope, cx));
                     })
@@ -1037,7 +1050,7 @@ impl ProjectsView {
                 .cursor_pointer()
                 .when(shown, |d| d.bg(selection_bg(&theme)))
                 .when(!shown, |d| {
-                    d.hover(|d| d.bg(theme.list_active.opacity(0.5)))
+                    d.hover(|d| d.bg(theme.foreground.opacity(ROW_HOVER)))
                 })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.model.update(cx, |m, cx| m.select_task(Some(tid), cx));
