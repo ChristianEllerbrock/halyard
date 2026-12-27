@@ -1289,7 +1289,7 @@ impl ThreadPanel {
         meta.push(t.branch.clone().unwrap_or_else(|| "no branch".into()));
         meta.push(state_label(t.state));
         // Totals over all runs (the first one and each follow-up). The time is the same
-        // clock as in the Project tab, counting up while the agent works.
+        // clock as in the Projects view, counting up while the agent works.
         let (mut tokens, mut cost) = (None::<u64>, None::<f64>);
         let time = AppModel::global(cx).read(cx).run_time(t.id);
         for it in &self.items {

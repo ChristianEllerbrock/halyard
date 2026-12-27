@@ -1,13 +1,15 @@
-//! The main window: toolbar on top, then the navigation rail (see `rail`) beside a dock area with projects (left), board and task
-//! threads (center), inspector (right) and terminals (bottom). See docs/ui-design.md.
+//! The main window: toolbar on top, then the navigation rail (see `rail`), the Projects view
+//! when open (see `projects_view`) and a dock area with board and task threads (center),
+//! inspector (right) and terminals (bottom). See docs/ui-design.md.
 
 use crate::arrange::{self, Beside};
 use crate::format::fmt_tokens;
 use crate::layout;
 use crate::panels::{
     BoardPanel, CodePanel, DiffPanel, HistoryPanel, InspectorPanel, ProjectSettingsPanel,
-    ProjectsPanel, RebasePanel, StatsPanel, TerminalPanel, ThreadPanel, WorkspaceSettingsPanel,
+    RebasePanel, StatsPanel, TerminalPanel, ThreadPanel, WorkspaceSettingsPanel,
 };
+use crate::projects_view::ProjectsView;
 use crate::state::{AppModel, CenterView, Lane, ModelEvent, OpenTarget};
 use crate::tab_history::{Group, TabHistory};
 use crate::tab_menu::CloseTabs;
@@ -59,6 +61,8 @@ struct Stash {
 pub struct Workspace {
     model: Entity<AppModel>,
     dock: Entity<DockArea>,
+    /// The column beside the rail, drawn while it is open.
+    projects: Entity<ProjectsView>,
     /// Center tabs by what they show; a closed tab is noticed and opened anew.
     threads: HashMap<TaskId, PanelId>,
     tabs: HashMap<OpenTarget, PanelId>,
@@ -136,6 +140,7 @@ impl Workspace {
         let mut this = Self {
             model: model.clone(),
             dock: dock.clone(),
+            projects: cx.new(ProjectsView::new),
             threads: HashMap::new(),
             tabs: HashMap::new(),
             history: TabHistory::default(),
@@ -191,6 +196,7 @@ impl Workspace {
 
         cx.subscribe_in(&dock, window, |this, _, ev: &DockEvent, window, cx| {
             if matches!(ev, DockEvent::LayoutChanged) {
+                this.drop_empty_left_dock(window, cx);
                 this.sync_history(window, cx);
                 if this.sync_placement(cx) {
                     this.report_center(window, cx);
@@ -269,6 +275,19 @@ impl Workspace {
         this
     }
 
+    /// The left dock only holds tabs the user dragged there. Once the last one is gone, the
+    /// dock goes too, with its button in the center's tab bar.
+    fn drop_empty_left_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dock.update(cx, |area, cx| {
+            let empty = area
+                .layout(DockPlacement::Left)
+                .is_some_and(|tree| tree.panels().next().is_none());
+            if empty {
+                area.remove_dock(DockPlacement::Left, window, cx);
+            }
+        });
+    }
+
     /// The zoom changed by `factor`: the docks around the center keep showing as much as before.
     fn scale_docks(&mut self, factor: f32, window: &mut Window, cx: &mut Context<Self>) {
         self.dock.update(cx, |area, cx| {
@@ -285,11 +304,9 @@ impl Workspace {
         self.schedule_save(cx);
     }
 
-    /// The layout of a first start: sidebar tabs left, board center, inspector right, shell
-    /// below.
+    /// The layout of a first start: board center, inspector right, shell below.
     fn default_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dock = self.dock.clone();
-        let projects = cx.new(ProjectsPanel::new);
         let board = cx.new(BoardPanel::new);
         self.board = PanelId::from(board.entity_id());
         let inspector = cx.new(InspectorPanel::new);
@@ -300,12 +317,6 @@ impl Workspace {
         dock.update(cx, |area, cx| {
             area.set_center(
                 DockLayout::tabs().panel_view(panel_handle(board), cx),
-                window,
-                cx,
-            );
-            area.set_dock(
-                DockPlacement::Left,
-                DockLayout::tabs().panel_view(panel_handle(projects), cx),
                 window,
                 cx,
             );
@@ -321,7 +332,6 @@ impl Workspace {
                 window,
                 cx,
             );
-            area.set_dock_size(DockPlacement::Left, zpx(260.), window, cx);
             area.set_dock_size(DockPlacement::Right, zpx(340.), window, cx);
             area.set_dock_size(DockPlacement::Bottom, zpx(300.), window, cx);
         });
@@ -454,7 +464,7 @@ impl Workspace {
                     }
                 });
             }
-            // Every pane reported its thread; the sidebar highlights the first.
+            // Every pane reported its thread; the Projects view highlights the first.
             AppModel::report_view(CenterView::Thread(shown), true, cx);
             this.schedule_save(cx);
         });
@@ -813,7 +823,7 @@ impl Workspace {
             self.shown_project = m.selected_project();
         }
         // A Graph rebuilt in a side dock may have reported its view already: tell it where
-        // it is, then have the center's top tabs report, so the sidebar highlights what
+        // it is, then have the center's top tabs report, so the Projects view highlights what
         // the middle shows.
         self.sync_placement(cx);
         if let Some(p) = self.shown_project {
@@ -1187,7 +1197,7 @@ impl Workspace {
             if self.tabs.get(&OpenTarget::History { project: old }) == Some(&id) {
                 self.tabs.remove(&OpenTarget::History { project: old });
             }
-            // A center Graph of that project keeps the sidebar's "Graph" link.
+            // A center Graph of that project keeps the repository's Graph button.
             self.tabs
                 .entry(OpenTarget::History { project })
                 .or_insert(id);
@@ -1930,6 +1940,7 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let projects_open = self.model.read(cx).projects_view_open();
         div()
             .size_full()
             .flex()
@@ -1942,6 +1953,7 @@ impl Render for Workspace {
                     .flex()
                     .flex_row()
                     .child(crate::rail::rail(cx))
+                    .when(projects_open, |d| d.child(self.projects.clone()))
                     .child(div().flex_1().min_w_0().h_full().child(self.dock.clone())),
             )
             .child(crate::updater::footer(self.task_summary(cx), cx))

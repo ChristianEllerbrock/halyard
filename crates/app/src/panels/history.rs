@@ -1,6 +1,5 @@
 //! Center tab: the project's commit graph across all branches (GitKraken-style).
 
-use super::projects::{is_task_branch, switch_error_note};
 use crate::avatars::Avatars;
 use crate::fetch::Fetcher;
 use crate::format::{
@@ -9,6 +8,7 @@ use crate::format::{
 };
 use crate::graph::{self, Row};
 use crate::graph_columns::Column;
+use crate::projects_view::{is_task_branch, switch_error_note};
 use crate::state::{AppModel, CenterView, CommitSelection, HistoryRev, ModelEvent, OpenTarget};
 use crate::zoom::zpx;
 use gpui_kit::assets::IconName;

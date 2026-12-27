@@ -8,7 +8,7 @@
 
 use crate::panels::{
     BoardPanel, CodePanel, DiffPanel, HistoryPanel, InspectorPanel, ProjectSettingsPanel,
-    ProjectsPanel, RebasePanel, StatsPanel, TerminalPanel, ThreadPanel, WorkspaceSettingsPanel,
+    RebasePanel, StatsPanel, TerminalPanel, ThreadPanel, WorkspaceSettingsPanel,
 };
 use crate::state::{AppModel, OpenTarget};
 use gpui_kit::base::dock::{
@@ -111,7 +111,14 @@ fn info<T: DeserializeOwned>(state: &PanelState) -> Option<T> {
 }
 
 /// Panels that are always there, exactly once; a layout missing one is not used.
-const FIXED: [&str; 3] = ["projects", "inspector", "board"];
+const FIXED: [&str; 2] = ["inspector", "board"];
+
+/// Tabs that older builds saved and that are gone: the Files and Git tabs, and the Project
+/// panel (now the Projects view, which is not in the dock). A layout with them is still
+/// used, without them.
+fn dropped(name: &str) -> bool {
+    matches!(name, "files" | "git" | "projects")
+}
 
 fn is_leaf(state: &PanelState) -> bool {
     matches!(state.info, PanelInfo::Panel(_))
@@ -122,9 +129,8 @@ pub fn restorable(state: &PanelState, model: &AppModel) -> bool {
     let has_project = |p: ProjectId| model.project(p).is_some();
     let has_task = |t: TaskId| model.task(t).is_some();
     match state.panel_name.as_str() {
-        "projects" | "inspector" | "board" => true,
-        // The Files and Git tabs were dropped; older layouts lose them.
-        "files" | "git" => false,
+        "inspector" | "board" => true,
+        name if dropped(name) => false,
         "terminal" => info::<TerminalInfo>(state).is_some_and(|i| i.shell),
         "thread" => info::<ThreadInfo>(state).is_some_and(|i| has_task(i.task)),
         "history" => info::<ProjectInfo>(state).is_some_and(|i| has_project(i.project)),
@@ -300,9 +306,6 @@ pub fn new_layout(
 /// Register a builder for every panel, so [`DockArea::load`] can rebuild them.
 /// Callers check [`restorable`] first; a builder given bad data makes an empty panel.
 pub fn register(cx: &mut App) {
-    register_panel(cx, "projects", |_, _, cx| {
-        panel_handle(cx.new(ProjectsPanel::new))
-    });
     register_panel(cx, "inspector", |_, _, cx| {
         panel_handle(cx.new(InspectorPanel::new))
     });
@@ -493,16 +496,44 @@ mod tests {
             )),
         };
         let kept = prune_dock(&full, &|s| s.panel_name != "thread").unwrap();
-        // A layout saved with the dropped Files and Git tabs is still used, without them.
-        let dropped = prune_dock(&full, &|s| {
-            !["files", "git"].contains(&s.panel_name.as_str())
-        })
-        .unwrap();
-        let left = dropped.left_dock.as_ref().unwrap().panel();
-        assert_eq!(names(left), ["projects"]);
         assert_eq!(names(&kept.center), ["board"]);
         assert!(prune_dock(&full, &|s| s.panel_name != "inspector").is_none());
         assert!(prune_dock(&full, &|s| s.panel_name != "terminal").is_none());
+    }
+
+    /// A layout as build 20 wrote it, with `left` in the left dock.
+    fn build_20(left: Vec<PanelState>) -> DockAreaState {
+        let shell = panel_state("terminal", &TerminalInfo { shell: true });
+        let dock = |children, placement| {
+            Some(DockState::new(tabs(0, children), placement, px(260.), true))
+        };
+        DockAreaState {
+            version: Some(1),
+            center: tabs(0, vec![leaf("board")]),
+            left_dock: dock(left, DockPlacement::Left),
+            right_dock: dock(vec![leaf("inspector")], DockPlacement::Right),
+            bottom_dock: dock(vec![shell], DockPlacement::Bottom),
+        }
+    }
+
+    #[test]
+    fn the_old_project_panel_is_dropped_from_a_saved_layout() {
+        let keep = |s: &PanelState| !dropped(&s.panel_name);
+        let pruned = prune_dock(&build_20(vec![leaf("projects")]), &keep).unwrap();
+        assert!(pruned.left_dock.is_none());
+        assert_eq!(names(&pruned.center), ["board"]);
+        assert!(pruned.right_dock.is_some() && pruned.bottom_dock.is_some());
+    }
+
+    #[test]
+    fn tabs_dragged_into_the_left_dock_stay() {
+        let keep = |s: &PanelState| !dropped(&s.panel_name);
+        let left = vec![leaf("projects"), leaf("history"), leaf("files")];
+        let pruned = prune_dock(&build_20(left), &keep).unwrap();
+        let left = pruned.left_dock.unwrap();
+        assert_eq!(names(left.panel()), ["history"]);
+        assert_eq!(left.size(), px(260.));
+        assert!(left.open());
     }
 
     #[test]

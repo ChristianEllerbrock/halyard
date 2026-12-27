@@ -36,6 +36,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
+/// Settings key; "false" when the Projects view is closed, else unset.
+const PROJECTS_VIEW_KEY: &str = "view.projects";
+
 /// Something changed that panels may need to redraw for.
 #[derive(Debug, Clone)]
 pub enum ModelEvent {
@@ -91,14 +94,16 @@ pub enum ModelEvent {
     WorkspaceRemoved(WorkspaceId),
     /// The Graph tabs' columns changed.
     GraphColumnsChanged,
+    /// The Projects view was opened or closed.
+    ProjectsViewToggled,
     /// A tab changed what it saves in the layout (e.g. a Markdown file's preview).
     TabStateChanged,
     /// The orchestrator of a project or workspace saved its handoff note: a wrap-up is done.
     HandoffSaved(Scope),
 }
 
-/// What the displayed center tab shows. Sidebars highlight only the row whose view this
-/// is, so one highlight per sidebar matches what the user sees in the middle.
+/// What the displayed center tab shows. Lists highlight only the row whose view this
+/// is, so one highlight per list matches what the user sees in the middle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CenterView {
     /// A task's thread.
@@ -233,6 +238,8 @@ pub struct AppModel {
     /// The Graph tabs' columns (shared, saved in the settings table).
     graph_columns: GraphColumns,
     wrap_lines: bool,
+    /// Whether the Projects view beside the rail is open.
+    projects_view_open: bool,
     /// The project whose branch is being switched.
     switching: Option<ProjectId>,
     /// Why the last switch failed, until dismissed.
@@ -313,6 +320,8 @@ impl AppModel {
 
         let selected_project = projects.first().map(|p| p.id);
         let wrap_lines = crate::wrap::parse(rt.setting(crate::wrap::KEY).as_deref());
+        // Open on a first start.
+        let projects_view_open = rt.setting(PROJECTS_VIEW_KEY).as_deref() != Some("false");
         let graph_columns =
             GraphColumns::from_json(rt.setting(crate::graph_columns::KEY).as_deref());
         let model = cx.new(|_| AppModel {
@@ -336,6 +345,7 @@ impl AppModel {
             subagents,
             graph_columns,
             wrap_lines,
+            projects_view_open,
             switching: None,
             switch_error: None,
             resets: HashMap::new(),
@@ -465,7 +475,7 @@ impl AppModel {
         self.tasks.values().filter(running).count()
     }
 
-    /// What goes on in a project or workspace, for the switcher: "1 working · 2 waiting".
+    /// What goes on in a project or workspace, for its card in the Projects view: "1 working · 2 waiting".
     pub fn scope_activity(&self, scope: Scope) -> Option<String> {
         let projects = self.scope_projects(scope);
         let tasks = self.tasks.values();
@@ -779,6 +789,21 @@ impl AppModel {
         self.set_setting(crate::wrap::KEY, (!on).then_some("false"))
     }
 
+    pub fn projects_view_open(&self) -> bool {
+        self.projects_view_open
+    }
+
+    /// Open or close the Projects view; kept across restarts.
+    pub fn toggle_projects_view(&mut self, cx: &mut Context<Self>) {
+        self.projects_view_open = !self.projects_view_open;
+        let value = (!self.projects_view_open).then_some("false");
+        if let Err(e) = self.set_setting(PROJECTS_VIEW_KEY, value) {
+            tracing::warn!("whether the Projects view is open was not saved: {e:#}");
+        }
+        cx.emit(ModelEvent::ProjectsViewToggled);
+        cx.notify();
+    }
+
     pub fn graph_columns(&self) -> &GraphColumns {
         &self.graph_columns
     }
@@ -895,7 +920,7 @@ impl AppModel {
 
     // ----- selection -----
 
-    /// Show a project or a workspace in the window (the sidebar's switcher).
+    /// Show a project or a workspace in the window (a card in the Projects view).
     pub fn select_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
         if self.scope() == Some(scope) {
             return;
@@ -1843,7 +1868,7 @@ impl AppModel {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         self.rt.set_research(project, on)?;
-        // The sidebar shows the results of research projects.
+        // The Projects view shows the results of research projects.
         cx.emit(ModelEvent::ProjectsChanged);
         cx.notify();
         Ok(())

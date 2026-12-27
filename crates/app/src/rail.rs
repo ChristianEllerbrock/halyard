@@ -1,5 +1,6 @@
-//! The navigation rail at the far left of the main window: the views of the selected project
-//! or workspace, as icons with a label below. It is part of the window, not a dock panel, so it
+//! The navigation rail at the far left of the main window: "Projects", which opens and
+//! closes the view beside it, and the views of the selected project or workspace, as icons
+//! with a label below. It is part of the window, not a dock panel, so it
 //! cannot be closed, moved or resized and is not in the saved layout. `Workspace` draws it and
 //! redraws on every model event but agent output, which covers what the rail shows.
 
@@ -20,9 +21,16 @@ struct Entry {
     id: &'static str,
     icon: IconName,
     label: &'static str,
-    target: OpenTarget,
+    action: Action,
     /// Tasks waiting for the user, shown as a count on the entry.
     waiting: usize,
+}
+
+enum Action {
+    /// Open a center tab.
+    Open(OpenTarget),
+    /// Open or close the Projects view beside the rail.
+    Projects,
 }
 
 pub fn rail(cx: &App) -> impl IntoElement + use<> {
@@ -31,14 +39,20 @@ pub fn rail(cx: &App) -> impl IntoElement + use<> {
     let project = model.selected_project();
     let workspace = model.selected_workspace();
 
-    let mut top = Vec::new();
+    let mut top = vec![Entry {
+        id: "rail-projects",
+        icon: IconName::Folder,
+        label: "Projects",
+        action: Action::Projects,
+        waiting: 0,
+    }];
     let mut bottom = None;
     if model.scope().is_some() {
         top.push(Entry {
             id: "rail-board",
             icon: IconName::SquareKanban,
             label: "Board",
-            target: OpenTarget::Board,
+            action: Action::Open(OpenTarget::Board),
             waiting: model.waiting_tasks(),
         });
     }
@@ -46,10 +60,10 @@ pub fn rail(cx: &App) -> impl IntoElement + use<> {
         id: "rail-settings",
         icon: IconName::Settings,
         label: "Settings",
-        target,
+        action: Action::Open(target),
         waiting: 0,
     };
-    // A workspace's repositories have their Graph, Stats and Settings in the Project panel.
+    // A workspace's repositories have their Graph, Stats and Settings in the Projects view.
     if let Some(workspace) = workspace {
         bottom = Some(settings(OpenTarget::WorkspaceSettings { workspace }));
     } else if let Some(project) = project {
@@ -57,14 +71,14 @@ pub fn rail(cx: &App) -> impl IntoElement + use<> {
             id: "rail-graph",
             icon: IconName::GitGraph,
             label: "Graph",
-            target: OpenTarget::History { project },
+            action: Action::Open(OpenTarget::History { project }),
             waiting: 0,
         });
         top.push(Entry {
             id: "rail-stats",
             icon: IconName::ChartColumn,
             label: "Stats",
-            target: OpenTarget::Stats { project },
+            action: Action::Open(OpenTarget::Stats { project }),
             waiting: 0,
         });
         bottom = Some(settings(OpenTarget::ProjectSettings { project }));
@@ -96,12 +110,18 @@ fn entry(entry: Entry, cx: &App) -> impl IntoElement + use<> {
         id,
         icon,
         label,
-        target,
+        action,
         waiting,
     } = entry;
     let theme = cx.theme();
-    let active = AppModel::global(cx).read(cx).shows(&target);
-    let color = if active {
+    let model = AppModel::global(cx).read(cx);
+    // The displayed tab's entry is highlighted. "Projects" opens a view beside it, so open
+    // it only lights up its icon and label and leaves the highlight to the tab's entry.
+    let (active, open) = match &action {
+        Action::Open(target) => (model.shows(target), None),
+        Action::Projects => (false, Some(model.projects_view_open())),
+    };
+    let color = if active || open == Some(true) {
         theme.foreground
     } else {
         theme.muted_foreground
@@ -117,7 +137,10 @@ fn entry(entry: Entry, cx: &App) -> impl IntoElement + use<> {
         .id(id)
         .role(Role::Button)
         .aria_label(spoken)
-        .aria_selected(active)
+        .map(|d| match open {
+            Some(open) => d.aria_expanded(open),
+            None => d.aria_selected(active),
+        })
         .relative()
         .mx(zpx(6.))
         .py(zpx(6.))
@@ -130,8 +153,10 @@ fn entry(entry: Entry, cx: &App) -> impl IntoElement + use<> {
         .when(active, |d| d.bg(selected))
         .when(!active, |d| d.hover(move |d| d.bg(hover)))
         .on_click(move |_, _, cx| {
-            let target = target.clone();
-            AppModel::global(cx).update(cx, |m, cx| m.open(target, cx));
+            AppModel::global(cx).update(cx, |m, cx| match &action {
+                Action::Open(target) => m.open(target.clone(), cx),
+                Action::Projects => m.toggle_projects_view(cx),
+            });
         })
         .child(Icon::new(icon).with_size(zpx(20.)).text_color(color))
         .child(
