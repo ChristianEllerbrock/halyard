@@ -26,6 +26,7 @@ use gpui_kit::gpui::{
 use orch_core::model::{ProjectId, Scope, TaskId, TaskState, WorkspaceId};
 use orch_git::{Branches, SwitchTo};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::Duration;
 
 /// Settings key for the width, as it is at 100 % zoom.
@@ -33,17 +34,8 @@ const WIDTH_KEY: &str = "view.projects_width";
 const WIDTH: f32 = 320.;
 const MIN_WIDTH: f32 = 240.;
 const MAX_WIDTH: f32 = 520.;
-/// The finished tasks listed in the selected card, the newest ones.
-const DONE_LIMIT: usize = 5;
-/// The order of a card's task groups.
-const LANES: [Lane; 6] = [
-    Lane::Working,
-    Lane::NeedsYou,
-    Lane::ReadyToMerge,
-    Lane::InReview,
-    Lane::Queued,
-    Lane::Done,
-];
+/// The task groups a card lists, in their order; the Board shows the others.
+const LANES: [Lane; 2] = [Lane::Working, Lane::NeedsYou];
 
 /// The cards in their order: workspaces first, then projects.
 fn card_order(workspaces: &[WorkspaceId], projects: &[ProjectId]) -> Vec<Scope> {
@@ -72,34 +64,30 @@ fn split_active(cards: Vec<Scope>, active: impl Fn(Scope) -> bool) -> (Vec<Scope
 #[derive(Debug, PartialEq)]
 struct LaneTasks<T> {
     lane: Lane,
-    /// All in the lane; `tasks` may hold fewer (Done).
-    count: usize,
     /// Newest first.
     tasks: Vec<T>,
 }
 
-/// `tasks`, oldest first, by lane. Empty lanes are left out.
+/// `tasks`, oldest first, by the lanes a card lists. Empty lanes are left out.
 fn by_lane<T: Copy>(tasks: &[(T, Lane)]) -> Vec<LaneTasks<T>> {
     LANES
         .iter()
         .filter_map(|&lane| {
-            let mut ids: Vec<T> = tasks
+            let tasks: Vec<T> = tasks
                 .iter()
                 .rev()
                 .filter(|(_, l)| *l == lane)
                 .map(|(t, _)| *t)
                 .collect();
-            let count = ids.len();
-            if lane == Lane::Done {
-                ids.truncate(DONE_LIMIT);
-            }
-            (count > 0).then_some(LaneTasks {
-                lane,
-                count,
-                tasks: ids,
-            })
+            (!tasks.is_empty()).then_some(LaneTasks { lane, tasks })
         })
         .collect()
+}
+
+/// What a single project's repository row says: its folder's name.
+fn repo_folder(root: &Path, project: &str) -> String {
+    root.file_name()
+        .map_or_else(|| project.to_string(), |f| f.to_string_lossy().into_owned())
 }
 
 /// The stored width, or the default; always within the limits.
@@ -108,6 +96,26 @@ fn parse_width(setting: Option<&str>) -> f32 {
         .and_then(|s| s.parse::<f32>().ok())
         .filter(|w| w.is_finite())
         .map_or(WIDTH, |w| w.clamp(MIN_WIDTH, MAX_WIDTH))
+}
+
+/// A repository in a card that is not selected.
+fn plain_repo_row(name: &str, cx: &App) -> impl IntoElement + use<> {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px(zpx(10.))
+        .py_0p5()
+        .child(avatar(name, 16., true, cx))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .child(name.to_string()),
+        )
 }
 
 /// The rounded square with a project's or workspace's first letter, or the small round one
@@ -683,16 +691,18 @@ pub(crate) fn is_task_branch(name: &str) -> bool {
 }
 
 impl ProjectsView {
-    /// A workspace's repository with buttons for its Graph, Stats and Settings. The button
-    /// whose view is displayed is highlighted; the name opens the Graph.
+    /// A repository in the selected card; its name opens the Graph. With `views`, as in a
+    /// workspace, buttons for its Graph, Stats and Settings, the one whose view is displayed
+    /// highlighted. A single project has those on the rail.
     fn repo_row(
         &self,
         project: ProjectId,
         name: String,
+        views: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
-        let views = [
+        let buttons = [
             (
                 "graph",
                 IconName::GitGraph,
@@ -737,7 +747,7 @@ impl ProjectsView {
                     }))
                     .child(name),
             );
-        for (id, icon, tip, target) in views {
+        for (id, icon, tip, target) in buttons.into_iter().filter(|_| views) {
             let active = self.model.read(cx).shows(&target);
             row = row.child(
                 div()
@@ -808,14 +818,19 @@ impl ProjectsView {
         let selected = m.scope() == Some(scope);
         let activity = m.scope_activity(scope);
         let orchestrator = m.orchestrator_alive(scope, cx);
-        let repos: Vec<(ProjectId, String)> = match scope {
-            Scope::Workspace(_) => m
-                .scope_projects(scope)
-                .into_iter()
-                .filter_map(|p| Some((p, m.project(p)?.name.clone())))
-                .collect(),
-            Scope::Project(_) => Vec::new(),
-        };
+        // A workspace's repositories, or the one of a single project.
+        let repos: Vec<(ProjectId, String)> = m
+            .scope_projects(scope)
+            .into_iter()
+            .filter_map(|p| {
+                let project = m.project(p)?;
+                let name = match scope {
+                    Scope::Workspace(_) => project.name.clone(),
+                    Scope::Project(_) => repo_folder(&project.root, &project.name),
+                };
+                Some((p, name))
+            })
+            .collect();
         let id = SharedString::from(match scope {
             Scope::Project(id) => format!("card-project-{id}"),
             Scope::Workspace(id) => format!("card-workspace-{id}"),
@@ -903,47 +918,29 @@ impl ProjectsView {
                         model.update(cx, |m, cx| m.select_scope(scope, cx));
                     })
                     .when(!repos.is_empty(), |d| {
-                        d.child(divided().children(repos.iter().map(|(_, name)| {
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .px(zpx(10.))
-                                .py_0p5()
-                                .child(avatar(name, 16., true, cx))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_sm()
-                                        .child(name.clone()),
-                                )
-                        })))
+                        d.child(
+                            divided()
+                                .children(repos.iter().map(|(_, name)| plain_repo_row(name, cx))),
+                        )
                     })
                     .into_any_element(),
             );
         }
 
-        // The selected card: its branch or repositories, results and tasks.
-        let branches: Option<AnyElement> = match scope {
-            Scope::Project(p) => self
-                .branch_row(p, cx)
-                .map(|row| divided().px_1().child(row).into_any_element()),
-            Scope::Workspace(_) => {
-                let rows: Vec<_> = repos
-                    .iter()
-                    .map(|(p, name)| {
-                        div().child(self.repo_row(*p, name.clone(), cx)).children(
-                            self.branch_row(*p, cx)
-                                .map(|row| div().pl_6().pr_2().child(row)),
-                        )
-                    })
-                    .collect();
-                Some(divided().children(rows).into_any_element())
-            }
-        };
+        // The selected card: its repositories with their branches, results and tasks.
+        let views = matches!(scope, Scope::Workspace(_));
+        let rows: Vec<_> = repos
+            .iter()
+            .map(|(p, name)| {
+                div()
+                    .child(self.repo_row(*p, name.clone(), views, cx))
+                    .children(
+                        self.branch_row(*p, cx)
+                            .map(|row| div().pl_6().pr_2().child(row)),
+                    )
+            })
+            .collect();
+        let repositories = (!rows.is_empty()).then(|| divided().children(rows));
         let researched: Vec<(ProjectId, Option<String>)> = {
             let m = self.model.read(cx);
             m.scope_projects(scope)
@@ -954,16 +951,17 @@ impl ProjectsView {
         let results = self
             .results_list(&researched, cx)
             .map(|list| divided().child(list));
-        let tasks = divided().children(self.task_list(cx));
+        let tasks = self.task_list(cx);
+        let tasks = (!tasks.is_empty()).then(|| divided().children(tasks));
         Some(
-            card.children(branches)
+            card.children(repositories)
                 .children(results)
-                .child(tasks)
+                .children(tasks)
                 .into_any_element(),
         )
     }
 
-    /// The selected card's tasks, grouped by lane.
+    /// The selected card's working tasks and those that need the user, grouped by lane.
     fn task_list(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme().clone();
         let m = self.model.read(cx);
@@ -973,16 +971,6 @@ impl ProjectsView {
             .map(|t| (t.id, Lane::of(t, m)))
             .collect();
         let groups = by_lane(&tasks);
-        if groups.is_empty() {
-            return vec![
-                div()
-                    .px(zpx(10.))
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("No tasks yet")
-                    .into_any_element(),
-            ];
-        }
         let mut list = Vec::new();
         for group in groups {
             list.push(
@@ -994,7 +982,7 @@ impl ProjectsView {
                     .child(format!(
                         "{} ({})",
                         group.lane.title().to_uppercase(),
-                        group.count
+                        group.tasks.len()
                     ))
                     .into_any_element(),
             );
@@ -1014,14 +1002,10 @@ impl ProjectsView {
         let time = m
             .run_time(tid)
             .map(|(secs, _)| crate::run_clock::fmt_duration(secs));
-        let agent = match t.state {
-            TaskState::Note => format!("note ({})", orch_runtime::note_kind(t)),
-            _ => t.agent.clone(),
-        };
         // Agent and model under the title, aligned with it.
         let mut who = match m.repo_name(t.project_id) {
-            Some(repo) => format!("{repo} \u{b7} {agent}"),
-            None => agent,
+            Some(repo) => format!("{repo} \u{b7} {}", t.agent),
+            None => t.agent.clone(),
         };
         if let Some(model) = m.task_model(t) {
             who.push_str(" \u{b7} ");
@@ -1305,45 +1289,52 @@ mod tests {
     }
 
     #[test]
-    fn tasks_are_grouped_by_lane_newest_first() {
+    fn a_card_lists_working_tasks_and_those_that_need_you_newest_first() {
         let tasks = [
             (1, Lane::Queued),
-            (2, Lane::InReview),
+            (2, Lane::NeedsYou),
             (3, Lane::Done),
             (4, Lane::Working),
             (5, Lane::ReadyToMerge),
-            (6, Lane::NeedsYou),
+            (6, Lane::InReview),
             (7, Lane::Working),
         ];
-        let groups: Vec<(Lane, Vec<i32>)> = by_lane(&tasks)
-            .into_iter()
-            .map(|g| (g.lane, g.tasks))
-            .collect();
         assert_eq!(
-            groups,
+            by_lane(&tasks),
             [
-                (Lane::Working, vec![7, 4]),
-                (Lane::NeedsYou, vec![6]),
-                (Lane::ReadyToMerge, vec![5]),
-                (Lane::InReview, vec![2]),
-                (Lane::Queued, vec![1]),
-                (Lane::Done, vec![3]),
+                LaneTasks {
+                    lane: Lane::Working,
+                    tasks: vec![7, 4],
+                },
+                LaneTasks {
+                    lane: Lane::NeedsYou,
+                    tasks: vec![2],
+                },
             ]
         );
     }
 
     #[test]
-    fn only_the_newest_done_tasks_are_listed_and_empty_lanes_are_left_out() {
-        let tasks: Vec<(i32, Lane)> = (1..=8).map(|n| (n, Lane::Done)).collect();
+    fn empty_lanes_and_those_of_the_board_are_left_out() {
         assert_eq!(
-            by_lane(&tasks),
+            by_lane(&[(1, Lane::NeedsYou)]),
             [LaneTasks {
-                lane: Lane::Done,
-                count: 8,
-                tasks: vec![8, 7, 6, 5, 4],
+                lane: Lane::NeedsYou,
+                tasks: vec![1],
             }]
         );
-        assert!(by_lane::<i32>(&[]).is_empty());
+        let elsewhere = [(1, Lane::Queued), (2, Lane::InReview), (3, Lane::Done)];
+        assert!(by_lane(&elsewhere).is_empty());
+    }
+
+    #[test]
+    fn a_repository_is_named_after_its_folder() {
+        assert_eq!(repo_folder(Path::new("/code/shop-web"), "Shop"), "shop-web");
+        assert_eq!(
+            repo_folder(Path::new("/code/shop-web/"), "Shop"),
+            "shop-web"
+        );
+        assert_eq!(repo_folder(Path::new("/"), "Shop"), "Shop");
     }
 
     #[test]

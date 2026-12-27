@@ -6,7 +6,7 @@ What changed for the people who use Halyard, newest build first. New entries go 
 ## Next build
 
 - **Navigation rail:** a slim bar of icons at the left edge of the window opens Projects, Board, Graph, Stats and Settings. A number on Board shows how many tasks wait for you.
-- **Projects view:** replaces the Project panel and its menu. It opens beside the bar and shows a card for every project and workspace, those with something going on first, with how many tasks are being worked on or wait for you and whether the orchestrator runs. Click a card to switch to it. The selected one holds its branch or repositories, research results and tasks, grouped by state. Drag its right edge to change the width; press Projects again to close it.
+- **Projects view:** replaces the Project panel and its menu. It opens beside the bar and shows a card for every project and workspace, those with something going on first, with how many tasks are being worked on or wait for you and whether the orchestrator runs. Click a card to switch to it. Each card lists its repositories. The selected one also holds their branches, research results, and the tasks that are being worked on or need you. Drag its right edge to change the width; press Projects again to close it.
 
 ## Build 20 (2026-12-24)
 
