@@ -1,4 +1,4 @@
-//! The main window: toolbar on top, then a dock area with projects (left), board and task
+//! The main window: toolbar on top, then the navigation rail (see `rail`) beside a dock area with projects (left), board and task
 //! threads (center), inspector (right) and terminals (bottom). See docs/ui-design.md.
 
 use crate::arrange::{self, Beside};
@@ -1935,7 +1935,15 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .child(self.toolbar(cx))
-            .child(div().flex_1().min_h_0().child(self.dock.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_row()
+                    .child(crate::rail::rail(cx))
+                    .child(div().flex_1().min_w_0().h_full().child(self.dock.clone())),
+            )
             .child(crate::updater::footer(self.task_summary(cx), cx))
     }
 }

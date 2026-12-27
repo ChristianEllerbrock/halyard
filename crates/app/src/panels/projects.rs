@@ -1,5 +1,5 @@
 //! Left dock panel: the selected project or workspace (a switcher to change or add one), its
-//! Board, Graph, Stats and Settings, and its tasks.
+//! branch or repositories, research results and tasks. Its views are on the rail beside it.
 
 use crate::format::selection_bg;
 use crate::results::{Kind, Topic, topics};
@@ -591,40 +591,8 @@ impl Focusable for ProjectsPanel {
 }
 
 impl ProjectsPanel {
-    /// One navigation row (Board, Graph) with an icon.
-    fn nav_row(
-        &self,
-        id: &'static str,
-        icon: IconName,
-        label: &'static str,
-        target: OpenTarget,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let theme = cx.theme().clone();
-        let active = self.model.read(cx).shows(&target);
-        div()
-            .id(id)
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_1()
-            .cursor_pointer()
-            .when(active, |d| d.bg(selection_bg(&theme)))
-            .when(!active, |d| {
-                d.hover(|d| d.bg(theme.list_active.opacity(0.5)))
-            })
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                let t = target.clone();
-                this.model.update(cx, |m, cx| m.open(t, cx));
-            }))
-            .child(Icon::new(icon).small().text_color(theme.muted_foreground))
-            .child(div().text_sm().child(label))
-    }
-
-    /// A workspace's repository with buttons for its Graph, Stats and Settings. Like the nav
-    /// rows, the button whose view is displayed is highlighted; the name opens the Graph.
+    /// A workspace's repository with buttons for its Graph, Stats and Settings. The button
+    /// whose view is displayed is highlighted; the name opens the Graph.
     fn repo_row(
         &self,
         project: ProjectId,
@@ -901,25 +869,12 @@ impl ProjectsPanel {
             .and_then(|p| self.branch_row(p, cx))
             .map(|row| div().px_2().pb_1().child(row));
 
-        let nav = div()
-            .flex()
-            .flex_col()
-            .pb_2()
-            .child(self.nav_row(
-                "nav-board",
-                IconName::SquareKanban,
-                "Board",
-                OpenTarget::Board,
-                cx,
-            ))
-            .when_some(selected_workspace, |d, workspace| {
-                d.child(self.nav_row(
-                    "nav-workspace-settings",
-                    IconName::Settings,
-                    "Settings",
-                    OpenTarget::WorkspaceSettings { workspace },
-                    cx,
-                ))
+        // The workspace's repositories. The views of a single project are on the rail.
+        let repositories = selected_workspace.map(|_| {
+            div()
+                .flex()
+                .flex_col()
+                .pb_2()
                 .child(
                     div()
                         .px_3()
@@ -940,33 +895,7 @@ impl ProjectsPanel {
                         })
                         .collect::<Vec<_>>(),
                 )
-            })
-            .when_some(
-                selected_project.filter(|_| repos.is_empty()),
-                |d, project| {
-                    d.child(self.nav_row(
-                        "nav-graph",
-                        IconName::GitGraph,
-                        "Graph",
-                        OpenTarget::History { project },
-                        cx,
-                    ))
-                    .child(self.nav_row(
-                        "nav-stats",
-                        IconName::ChartColumn,
-                        "Stats",
-                        OpenTarget::Stats { project },
-                        cx,
-                    ))
-                    .child(self.nav_row(
-                        "nav-settings",
-                        IconName::Settings,
-                        "Settings",
-                        OpenTarget::ProjectSettings { project },
-                        cx,
-                    ))
-                },
-            );
+        });
 
         let researched: Vec<(ProjectId, Option<String>)> = scope
             .map(|s| model.read(cx).scope_projects(s))
@@ -982,6 +911,8 @@ impl ProjectsPanel {
             .flex()
             .flex_col()
             .overflow_y_scroll()
+            // Set off from the branch above; REPOSITORIES ends with room of its own.
+            .when(selected_workspace.is_none(), |d| d.pt_2())
             .children(results)
             .child(
                 div()
@@ -1074,7 +1005,7 @@ impl ProjectsPanel {
             .when_some(self.error.clone(), |d, e| {
                 d.child(div().px_3().pb_1().text_xs().text_color(theme.red).child(e))
             })
-            .child(nav)
+            .children(repositories)
             .child(list)
     }
 }

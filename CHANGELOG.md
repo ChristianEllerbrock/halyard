@@ -3,6 +3,10 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
+## Next build
+
+- **Navigation rail:** Board, Graph, Stats and Settings moved from the Project panel to a slim bar of icons at the left edge of the window, which stays when you hide the panel. A number on Board shows how many tasks wait for you.
+
 ## Build 20 (2026-12-24)
 
 - **Research and sites that refuse AI agents:** when a search fails because some sites do not admit AI agents, the agent repeats it without them, looks for the facts elsewhere and lists those sites as not accessible, instead of losing the whole search.

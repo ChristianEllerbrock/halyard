@@ -475,6 +475,12 @@ impl AppModel {
         activity(lanes)
     }
 
+    /// How many of the visible tasks wait for the user, for the badge on the rail's Board.
+    pub fn waiting_tasks(&self) -> usize {
+        let tasks = self.visible_tasks().into_iter();
+        waiting(tasks.map(|t| Lane::of(t, self)))
+    }
+
     /// Tasks of a project, oldest first.
     pub fn tasks_of(&self, project: ProjectId) -> Vec<&Task> {
         let mut v: Vec<&Task> = self
@@ -1907,20 +1913,19 @@ impl AppModel {
 /// How many of the tasks in `lanes` are worked on, and how many wait for someone to review,
 /// merge or help.
 fn activity(lanes: impl Iterator<Item = Lane>) -> Option<String> {
-    let (mut working, mut waiting) = (0, 0);
-    for lane in lanes {
-        match lane {
-            Lane::Working => working += 1,
-            Lane::NeedsYou | Lane::InReview | Lane::ReadyToMerge => waiting += 1,
-            Lane::Queued | Lane::Done => {}
-        }
-    }
-    match (working, waiting) {
+    let lanes: Vec<Lane> = lanes.collect();
+    let working = lanes.iter().filter(|l| **l == Lane::Working).count();
+    match (working, waiting(lanes.into_iter())) {
         (0, 0) => None,
         (w, 0) => Some(format!("{w} working")),
         (0, n) => Some(format!("{n} waiting")),
         (w, n) => Some(format!("{w} working \u{b7} {n} waiting")),
     }
+}
+
+/// How many of the tasks in `lanes` wait for the user.
+fn waiting(lanes: impl Iterator<Item = Lane>) -> usize {
+    lanes.filter(|lane| lane.waits_for_user()).count()
 }
 
 /// Board lane for a task, derived from state (see docs/ui-design.md).
@@ -1963,6 +1968,11 @@ impl Lane {
             TaskState::Review => Lane::InReview,
             TaskState::Done | TaskState::Cancelled => Lane::Done,
         }
+    }
+
+    /// Whether someone has to review, merge or help.
+    pub fn waits_for_user(self) -> bool {
+        matches!(self, Lane::NeedsYou | Lane::InReview | Lane::ReadyToMerge)
     }
 
     pub fn title(self) -> &'static str {
@@ -2024,6 +2034,14 @@ mod tests {
             text(&[Lane::Working, Lane::InReview]).as_deref(),
             Some("1 working \u{b7} 1 waiting")
         );
+    }
+
+    #[test]
+    fn only_tasks_that_need_the_user_are_waiting() {
+        assert_eq!(waiting([].into_iter()), 0);
+        let idle = [Lane::Queued, Lane::Working, Lane::Done];
+        assert_eq!(waiting(idle.into_iter()), 0);
+        assert_eq!(waiting(Lane::ALL.into_iter()), 3);
     }
 
     #[test]
