@@ -10,6 +10,7 @@ What changed for the people who use Halyard, newest build first. New entries go 
 - **One Project settings page:** a project has one or more repositories, and all have the same settings page, "Project settings". You can change the project's name there.
 - **Status updates on long work:** while tasks run for a long time, the orchestrator tells you about every 15 minutes what is running, what finished and whether something looks stuck.
 - **Add and remove repositories** in Project settings. A repository you add becomes part of the project: its tasks move onto the project's board and the project's settings apply to it. One you remove becomes a project of its own, with a copy of the settings and auto-merge off.
+- **Click to place the cursor:** a click into Claude Code's input field in a terminal puts the cursor there. Dragging, double click and Shift+click select text as before.
 - **One card per project:** a repository that is part of a project with several has no card any more and can't be opened on its own.
 - **Old settings of such a repository have no effect,** auto-merge included. Only the project's settings count.
 - **Thinking is shown:** in a task's tab every "Thinking" now shows its text, also earlier ones and those of finished tasks. Click the line to close one.
