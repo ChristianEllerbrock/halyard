@@ -1513,3 +1513,51 @@ fn deletes_branches_here_and_on_the_remote() {
     }
     assert!(has("refs/heads/three") && there("three"));
 }
+
+/// The entry of another worktree as `git worktree add` leaves it for a moment.
+fn half_written_worktree(repo: &Repo) -> PathBuf {
+    let entry = repo.root().join(".git/worktrees/half");
+    fs::create_dir_all(&entry).unwrap();
+    let gitdir = repo.root().join("half/.git");
+    fs::write(entry.join("gitdir"), format!("{}\n", gitdir.display())).unwrap();
+    fs::write(entry.join("commondir"), "").unwrap();
+    entry
+}
+
+#[test]
+fn a_worktree_is_added_once_another_one_is_complete() {
+    let (_t, repo) = temp_repo();
+    let entry = half_written_worktree(&repo);
+    let branch = repo.root().join(".git/refs/heads/halyard/t1");
+    // Another process: it finishes its worktree shortly after ours began.
+    let other = std::thread::spawn(move || {
+        for _ in 0..1000 {
+            if branch.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        fs::remove_dir_all(entry).unwrap();
+    });
+    let wt = repo.root().join(".halyard/worktrees/t1");
+    repo.create_worktree("halyard/t1", &wt, "main").unwrap();
+    other.join().unwrap();
+    assert!(wt.join("a.txt").exists());
+}
+
+#[test]
+fn a_worktree_that_cannot_be_added_leaves_no_branch() {
+    let (_t, repo) = temp_repo();
+    let entry = half_written_worktree(&repo);
+    let wt = repo.root().join(".halyard/worktrees/t1");
+    let err = repo
+        .create_worktree("halyard/t1", &wt, "main")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("commondir"), "{err}");
+    assert!(!repo.branch_exists("halyard/t1"));
+
+    fs::remove_dir_all(entry).unwrap();
+    repo.create_worktree("halyard/t1", &wt, "main").unwrap();
+}

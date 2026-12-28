@@ -157,13 +157,36 @@ impl Repo {
         head_of(&self.root)
     }
 
+    /// Make `branch` from `base` and check it out at `path`. Several may run at once. When it
+    /// fails, the branch is not left behind.
     pub fn create_worktree(&self, branch: &str, path: &Path, base: &str) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let p = path.to_string_lossy();
-        git(&self.root, &["worktree", "add", "-b", branch, &p, base])?;
-        Ok(())
+        git(&self.root, &["branch", branch, base])?;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match git(&self.root, &["worktree", "add", &p, branch]) {
+                Ok(_) => return Ok(()),
+                // Git reads every worktree, also one that another `worktree add` has only half
+                // written: that one is complete a moment later.
+                Err(GitError::Command { stderr, .. })
+                    if attempt < 10
+                        && stderr.contains("failed to read")
+                        && stderr.contains("/commondir") =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20 * attempt));
+                }
+                Err(e) => {
+                    // Not `branch -D`, which reads the worktrees too.
+                    let name = format!("refs/heads/{branch}");
+                    let _ = git(&self.root, &["update-ref", "-d", &name]);
+                    return Err(e);
+                }
+            }
+        }
     }
 
     pub fn remove_worktree(&self, path: &Path, force: bool) -> Result<()> {
