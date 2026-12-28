@@ -687,6 +687,19 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// When the task's latest event was recorded.
+    pub fn last_event_at(&self, task: TaskId) -> StoreResult<Option<DateTime<Utc>>> {
+        let at = self
+            .lock()
+            .query_row(
+                "SELECT at FROM events WHERE task_id = ?1 ORDER BY seq DESC LIMIT 1",
+                params![task.to_string()],
+                |r| parse_ts(0, &r.get::<_, String>(0)?),
+            )
+            .optional()?;
+        Ok(at)
+    }
+
     pub fn last_seq(&self, task: TaskId) -> StoreResult<Option<u64>> {
         let max: Option<i64> = self.lock().query_row(
             "SELECT MAX(seq) FROM events WHERE task_id = ?1",

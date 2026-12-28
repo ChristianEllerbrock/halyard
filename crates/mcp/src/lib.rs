@@ -6,6 +6,7 @@
 pub mod bridge;
 pub mod catalog;
 pub mod launcher;
+mod status;
 mod tools;
 
 pub use tools::futures_shim::BoxFuture;
@@ -86,6 +87,24 @@ pub async fn serve_with_call_limit(
     approver: Arc<dyn MergeApprover>,
     call_limit: std::time::Duration,
 ) -> Result<McpServer> {
+    serve_with_limits(
+        runtime,
+        scope,
+        approver,
+        call_limit,
+        status::UPDATE_INTERVAL,
+    )
+    .await
+}
+
+/// Like [`serve_with_call_limit`], also with a different time between two status updates.
+pub async fn serve_with_limits(
+    runtime: Arc<Runtime>,
+    scope: impl Into<Scope>,
+    approver: Arc<dyn MergeApprover>,
+    call_limit: std::time::Duration,
+    update_interval: std::time::Duration,
+) -> Result<McpServer> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let addr = listener.local_addr()?;
     let token = uuid::Uuid::new_v4().simple().to_string();
@@ -101,11 +120,14 @@ pub async fn serve_with_call_limit(
         ]);
     let scope = scope.into();
     let merges = tools::PendingMerges::default();
+    let clock = status::shared_clock(update_interval);
+    status::watch(runtime.clone(), scope, clock.clone(), cancel.child_token());
     let service = StreamableHttpService::new(
         move || {
             Ok(
                 OrchestratorTools::new(runtime.clone(), scope, approver.clone())
                     .with_merges(merges.clone())
+                    .with_clock(clock.clone())
                     .with_call_limit(call_limit),
             )
         },

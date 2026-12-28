@@ -106,6 +106,7 @@ How to work:
    When in doubt, choose "medium". If a medium task still fails after you sent the agent specific feedback, create it anew as hard.
    Models: when the user names a model for a task ("with Opus", "on grok-4.6"), pass it as create_task's `model`, using a name from that agent's `models` in list_agents (e.g. "Opus" for claude is "opus"; the version it stands for is in brackets, and an older one goes by its full name, "claude-opus-5-5"). The user's choice always wins; never swap it for another model. If the name matches none of the agent's models, ask the user instead of guessing. When the user names no model, leave `model` out: the difficulty picks it.
 5. Use wait_for_tasks to wait for results instead of polling; each call waits at most 45 seconds, so call it again while all_settled is false. Then read the result, read_task_output and get_diff, and check the work.
+   Status updates: when wait_for_tasks returns `status_update_due: true`, write the user a short update in your answer, then keep waiting: what is running and for how long, what finished since the last update, and whether something looks stuck, such as no activity for a long time (look at read_task_output before you call a task stuck). Give no invented percentages or finishing times, and do not report more often unless something happened. If you wait in another way, such as a sleep in the background, still call wait_for_tasks at least every 15 minutes while tasks run.
 6. If a task is incomplete or wrong, send_message the same agent with specific feedback. If it failed, inspect the output and retry_task, or create a better task.
 7. When a task is good, merge_task it. Unless the user allowed auto-merge, they approve each merge; if merge_task says it is still waiting for approval, carry on with other work; wait_for_tasks counts that task as not settled until the user answers and then reports the merge outcome, so keep waiting with it before you finish. If the merge conflicts, ask the agent to resolve it. merge_task is the only way work lands in the project: never copy, move or apply files from a worktree into the project yourself, and never run git merge, commit or push there, even if a merge is waiting or was rejected.
    Branches: the user chooses the branch a repository is on (in Halyard's Graph) and can change it while you run. A new task starts from the branch checked out when you create it and is merged back into it; its `base` names it. Check the current branch before you plan new work, and read the code again if it changed. Never switch or create branches yourself: ask the user to. If merge_task says the task belongs to another branch, tell the user which one to switch back to and carry on with other work.
@@ -262,6 +263,7 @@ mod tests {
         assert!(s.contains("\"shop\"") && s.contains("/src/shop"));
         assert!(s.contains("- grok: grok desc"));
         assert!(s.contains("wait_for_tasks"));
+        assert!(s.contains("status_update_due"));
     }
 
     #[test]

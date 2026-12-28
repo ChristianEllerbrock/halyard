@@ -3,6 +3,7 @@
 //! Every tool returns `Result<String, String>`: Ok is JSON or text for the model, Err becomes an
 //! MCP tool error (is_error = true) with a message the model can act on.
 
+use crate::status::{self, SharedClock, UPDATE_INTERVAL, shared_clock};
 use orch_core::model::{
     AgentEventKind, AgentMode, Difficulty, Note, Project, Scope, Task, TaskId, TaskState,
 };
@@ -52,6 +53,8 @@ pub struct OrchestratorTools {
     pub(crate) merges: PendingMerges,
     /// Longest a single call may block (see [`MAX_CALL_SECS`]).
     pub(crate) call_limit: Duration,
+    /// When the next status update is due, shared by all sessions of a server.
+    pub(crate) clock: SharedClock,
 }
 
 /// The outcome of a merge request once the user answered and git ran; `None` while waiting.
@@ -74,6 +77,7 @@ impl OrchestratorTools {
             approver,
             merges: PendingMerges::default(),
             call_limit: Duration::from_secs(MAX_CALL_SECS),
+            clock: shared_clock(UPDATE_INTERVAL),
         }
     }
 
@@ -86,6 +90,31 @@ impl OrchestratorTools {
     pub(crate) fn with_merges(mut self, merges: PendingMerges) -> Self {
         self.merges = merges;
         self
+    }
+
+    /// Share the status update clock with the other sessions of the same server.
+    pub(crate) fn with_clock(mut self, clock: SharedClock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// A working task as a status update names it.
+    fn running_view(&self, t: &Task) -> RunningView {
+        let now = chrono::Utc::now();
+        let seconds_since = |at: chrono::DateTime<chrono::Utc>| {
+            u64::try_from((now - at).num_seconds()).unwrap_or(0)
+        };
+        // A running task was last changed when it started (or resumed).
+        let running_seconds = seconds_since(t.updated_at);
+        let last = self.rt.store().last_event_at(t.id).ok().flatten();
+        RunningView {
+            id: t.id.to_string(),
+            number: t.number,
+            repo: self.view(t).repo,
+            title: t.title.clone(),
+            running_seconds,
+            idle_seconds: last.map_or(running_seconds, |at| seconds_since(at).min(running_seconds)),
+        }
     }
 
     /// For the given tasks: the outcomes of merges the user answered (each reported once, then
@@ -253,6 +282,20 @@ impl From<&Task> for TaskView {
             tokens: t.tokens,
         }
     }
+}
+
+/// One entry of a status update's `running`.
+#[derive(Serialize)]
+struct RunningView {
+    id: String,
+    number: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
+    title: String,
+    /// Since the task started, or resumed with a follow-up.
+    running_seconds: u64,
+    /// Since its agent was last heard from.
+    idle_seconds: u64,
 }
 
 // ----- parameters -----
@@ -517,8 +560,11 @@ impl OrchestratorTools {
         description = "Block until all given tasks have stopped working (state review, done, \
         failed or cancelled) and none of them has a merge waiting for the user's approval, or \
         at most 45 seconds. Returns their current state and the outcome of merges the user \
-        answered since, and the user's notes not planned yet (`open_notes`); if all_settled is false, call it again to keep waiting. Prefer this \
-        over polling get_task."
+        answered since, and the user's notes not planned yet (`open_notes`); if all_settled is false, call it again to keep waiting. About every 15 minutes while tasks are working it returns \
+        at once with `status_update_due: true` and `running`, every working task of the project \
+        (also ones you did not ask for) with `running_seconds` and `idle_seconds` (since its \
+        agent's last activity): then tell the user how things stand. Prefer this over polling \
+        get_task."
     )]
     async fn wait_for_tasks(
         &self,
@@ -539,6 +585,7 @@ impl OrchestratorTools {
         let limit = self.call_limit.as_secs().max(1);
         let secs = p.timeout_seconds.unwrap_or(limit).clamp(1, limit);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+        status::observe(&self.rt, self.scope, &self.clock);
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             // Short slices so a merge the user answers is noticed within a second.
@@ -547,15 +594,22 @@ impl OrchestratorTools {
             let tasks = self.rt.wait_for(&ids, slice).await.map_err(err)?;
             let (merges, waiting) = self.take_merge_outcomes(&ids);
             let all_settled = tasks.iter().all(|t| t.state.is_settled()) && waiting.is_empty();
-            if all_settled || !merges.is_empty() || remaining.is_zero() {
+            let update = status::take_update(&self.rt, self.scope, &self.clock);
+            if all_settled || !merges.is_empty() || remaining.is_zero() || update.is_some() {
                 let notes = self.rt.open_notes(self.scope);
-                return to_json(&serde_json::json!({
+                let mut answer = serde_json::json!({
                     "open_notes": notes.iter().map(|t| self.view(t)).collect::<Vec<_>>(),
                     "all_settled": all_settled,
                     "tasks": tasks.iter().map(|t| self.view(t)).collect::<Vec<_>>(),
                     "merges": merges,
                     "merges_awaiting_approval": waiting,
-                }));
+                });
+                if let Some(running) = update {
+                    let running: Vec<_> = running.iter().map(|t| self.running_view(t)).collect();
+                    answer["status_update_due"] = true.into();
+                    answer["running"] = serde_json::to_value(running).map_err(err)?;
+                }
+                return to_json(&answer);
             }
             // wait_for returns at once when every task is settled; only merges are pending.
             let spent = started.elapsed();

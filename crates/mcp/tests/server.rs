@@ -543,6 +543,127 @@ async fn wait_for_tasks_reports_a_merge_the_user_approves_later() {
     server.shutdown();
 }
 
+/// An agent that works until the test puts a file `go` into its worktree.
+fn waiting_agent() -> AgentSpec {
+    let agent = fake_agent();
+    let script = fs::read_to_string(&agent.command).unwrap().replacen(
+        "echo \"$PROMPT\" > out.txt",
+        "i=0; while [ ! -f go ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done",
+        1,
+    );
+    fs::write(&agent.command, script).unwrap();
+    agent
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_for_tasks_says_when_a_status_update_is_due() {
+    use std::time::{Duration, Instant};
+    let rt = Runtime::new(
+        Arc::new(Store::open_in_memory().unwrap()),
+        EventBus::default(),
+        vec![waiting_agent()],
+    );
+    let p = rt
+        .add_project(Project {
+            id: ProjectId::new(),
+            name: "demo".into(),
+            root: repo("demo"),
+            orchestrator_agent: "fake".into(),
+            created_at: chrono::Utc::now(),
+        })
+        .unwrap();
+    let interval = Duration::from_secs(3);
+    let server = orch_mcp::serve_with_limits(
+        rt.clone(),
+        p.id,
+        Arc::new(AutoApprove),
+        Duration::from_secs(30),
+        interval,
+    )
+    .await
+    .unwrap();
+    let c = connect(&server).await;
+    let start = |title: &'static str| {
+        let c = &c;
+        async move {
+            let created = call(
+                c,
+                "create_task",
+                serde_json::json!({"title": title, "description": "x", "agent": "fake"}),
+            )
+            .await;
+            let v: serde_json::Value = serde_json::from_str(&text(&created)).unwrap();
+            v["id"].as_str().unwrap().to_string()
+        }
+    };
+    async fn wait(
+        c: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+        id: &str,
+        secs: u64,
+    ) -> serde_json::Value {
+        let a = serde_json::json!({"ids": [id], "timeout_seconds": secs});
+        serde_json::from_str(&text(&call(c, "wait_for_tasks", a).await)).unwrap()
+    }
+    let finish = |id: &str| {
+        let id: TaskId = id.parse().unwrap();
+        let worktree = rt.task(id).unwrap().worktree.unwrap();
+        fs::write(worktree.join("go"), "").unwrap();
+        let rt = rt.clone();
+        async move {
+            for _ in 0..200 {
+                if rt.task(id).unwrap().state == TaskState::Review {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("the task did not finish");
+        }
+    };
+
+    // Due in the middle of a wait: it returns early and names the working task.
+    let id = start("long").await;
+    let began = Instant::now();
+    let v = wait(&c, &id, 30).await;
+    assert!(began.elapsed() < Duration::from_secs(20), "{v}");
+    assert_eq!(v["status_update_due"], true, "{v}");
+    assert_eq!(v["all_settled"], false, "{v}");
+    assert_eq!(v["running"][0]["id"], id.as_str(), "{v}");
+    assert_eq!(v["running"][0]["number"], 1, "{v}");
+    assert_eq!(v["running"][0]["title"], "long", "{v}");
+    assert!(v["running"][0]["running_seconds"].as_u64().is_some(), "{v}");
+    assert!(v["running"][0]["idle_seconds"].as_u64().is_some(), "{v}");
+    assert!(v["running"][0].get("repo").is_none(), "{v}");
+
+    // Reported: the next call has nothing to add.
+    let v = wait(&c, &id, 1).await;
+    assert!(v.get("status_update_due").is_none(), "{v}");
+    assert!(v.get("running").is_none(), "{v}");
+
+    // A new session of the CLI goes on with the same count: already due when it calls.
+    tokio::time::sleep(interval).await;
+    let again = connect(&server).await;
+    let v = wait(&again, &id, 1).await;
+    assert_eq!(v["status_update_due"], true, "{v}");
+
+    // A finished task brings none.
+    finish(&id).await;
+    tokio::time::sleep(interval).await;
+    let v = wait(&c, &id, 1).await;
+    assert_eq!(v["all_settled"], true, "{v}");
+    assert!(v.get("status_update_due").is_none(), "{v}");
+
+    // A break between two calls, in which no one asked, starts the count afresh.
+    let second = start("second").await;
+    wait(&c, &second, 1).await;
+    finish(&second).await;
+    tokio::time::sleep(interval).await;
+    let third = start("third").await;
+    let v = wait(&c, &third, 1).await;
+    assert!(v.get("status_update_due").is_none(), "{v}");
+    finish(&third).await;
+    server.shutdown();
+}
+
 /// Line-based JSON-RPC client over the stdio bridge.
 struct BridgeClient {
     write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
