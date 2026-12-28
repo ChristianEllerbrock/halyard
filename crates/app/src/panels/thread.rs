@@ -51,11 +51,10 @@ enum Item {
         open: bool,
     },
     Assistant(String),
-    /// `open` is the user's choice; `None` follows the run: the latest thinking of a running
-    /// task shows open, so what the agent is doing now can be read as it streams.
+    /// Shows its text unless the user closed it.
     Thinking {
         text: String,
-        open: Option<bool>,
+        open: bool,
     },
     Tool {
         id: String,
@@ -338,7 +337,7 @@ impl ThreadPanel {
                     }
                     prev.push_str(&text);
                 }
-                _ => self.add(parent, Item::Thinking { text, open: None }),
+                _ => self.add(parent, Item::Thinking { text, open: true }),
             },
             AgentEventKind::ToolStart { id, name, input } => {
                 let info = classify(&name, &input);
@@ -422,22 +421,11 @@ impl ThreadPanel {
             .is_some_and(|t| t.state == TaskState::Running)
     }
 
-    /// Whether the thinking at `ix` shows its text (see `Item::Thinking`).
-    fn thinking_open(&self, ix: usize, open: Option<bool>, cx: &App) -> bool {
-        open.unwrap_or_else(|| self.last_of(self.parents[ix]) == Some(ix) && self.running(cx))
-    }
-
     fn toggle(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if let Some(Item::Thinking { open, .. }) = self.items.get(ix) {
-            let shown = self.thinking_open(ix, *open, cx);
-            if let Some(Item::Thinking { open, .. }) = self.items.get_mut(ix) {
-                *open = Some(!shown);
-            }
-            cx.notify();
-            return;
-        }
         match self.items.get_mut(ix) {
-            Some(Item::Tool { open, .. }) | Some(Item::User { open, .. }) => *open = !*open,
+            Some(Item::Thinking { open, .. })
+            | Some(Item::Tool { open, .. })
+            | Some(Item::User { open, .. }) => *open = !*open,
             _ => return,
         }
         cx.notify();
@@ -1136,7 +1124,6 @@ impl ThreadPanel {
                 if text.trim().is_empty() {
                     return None;
                 }
-                let open = &self.thinking_open(ix, *open, cx);
                 let hover = theme.list_hover;
                 div()
                     .flex()
