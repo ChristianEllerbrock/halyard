@@ -13,7 +13,9 @@ use gpui_kit::gpui::{
 };
 use gpui_kit::gpui::{ElementInputHandler, EntityInputHandler, UTF16Selection};
 use orch_core::model::ProjectId;
-use orch_pty::{PtyEvent, ScreenPos, ScrollTo, SelectBy, Size, SpawnOptions, TerminalSession};
+use orch_pty::{
+    PtyEvent, ScreenPos, ScrollTo, SelectBy, Size, Snapshot, SpawnOptions, TerminalSession,
+};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, Weak};
@@ -138,7 +140,8 @@ pub struct TerminalPanel {
     scroll_rest: f32,
     /// Where the pointer is while text is being selected with the mouse.
     selecting: Option<Point<Pixels>>,
-    /// A press that is still a plain click, which the program hears of on release.
+    /// A press that may still be a click for a program that asked for the mouse. Nothing is
+    /// selected while it may, and the program hears of it on release.
     press: Option<Press>,
     /// Whether the tab shows a close button (the shared shell's does not).
     closable: bool,
@@ -402,17 +405,19 @@ impl TerminalPanel {
 
     /// A drag selects text, a double click a word, a triple click a line, and Shift extends
     /// the selection. None of these reach the program, so they work in all of them, also in
-    /// those that ask for the mouse (Claude Code's full-screen interface). A plain click also
-    /// starts a selection, which stays empty; such a program hears of it on release
-    /// (`on_mouse_up`), as only then is it known that it was no drag.
+    /// those that ask for the mouse (Claude Code's full-screen interface). Such a program
+    /// hears of a plain click on release (`on_mouse_up`), as only then is it known that it
+    /// was no drag. For it, a drag starts when the pointer leaves the cell, so that a hand
+    /// that shakes does not select a character instead of clicking.
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window, cx);
         self.press = None;
         let Some(s) = &self.program.session else {
             return;
         };
-        if is_plain_click(ev.click_count, ev.modifiers) && s.snapshot().display_offset == 0 {
-            self.press = self.grid_cell(ev.position, s.size()).map(|cell| Press {
+        let snap = s.snapshot();
+        if may_be_click(ev.click_count, ev.modifiers, &snap) {
+            self.press = self.grid_cell(ev.position, snap.size).map(|cell| Press {
                 session: Arc::downgrade(s),
                 cell,
             });
@@ -444,13 +449,15 @@ impl TerminalPanel {
             self.press = None;
             return;
         }
-        // Once the pointer leaves the cell it is a drag, also if it comes back.
-        if let (Some(press), Some(s)) = (&self.press, &self.program.session)
-            && self.grid_cell(ev.position, s.size()) != Some(press.cell)
-        {
+        self.selecting = Some(ev.position);
+        if let (Some(press), Some(s)) = (&self.press, &self.program.session) {
+            if self.grid_cell(ev.position, s.size()) == Some(press.cell) {
+                return;
+            }
+            // It is a drag from here on, also if the pointer comes back. The selection
+            // starts where the button went down.
             self.press = None;
         }
-        self.selecting = Some(ev.position);
         self.select_to_pointer(cx);
     }
 
@@ -469,12 +476,11 @@ impl TerminalPanel {
             return;
         }
         let snap = s.snapshot();
-        let released = self.grid_cell(ev.position, snap.size);
-        // A drag within the cell, from one half to the other, selects it.
-        if released != Some(press.cell) || s.has_selection() {
-            return;
-        }
-        if snap.mouse_report && snap.display_offset == 0 {
+        // The program may have stopped asking, or the view moved, since the press.
+        if self.grid_cell(ev.position, snap.size) == Some(press.cell)
+            && snap.mouse_report
+            && snap.display_offset == 0
+        {
             s.write(click_report(press.cell, snap.sgr_mouse));
         }
     }
@@ -543,10 +549,11 @@ fn grid_cell(x: f32, y: f32, cell_width: f32, line_height: f32, size: Size) -> O
     (col < size.cols && row < size.rows).then_some((col, row))
 }
 
-/// Whether a press of the left button may turn out to be a click for the program: not the
-/// second or third of a double or triple click, and without Shift or another modifier.
-fn is_plain_click(click_count: usize, modifiers: Modifiers) -> bool {
-    click_count <= 1 && !modifiers.modified()
+/// Whether a press of the left button may turn out to be a click for the program: it asked
+/// for the mouse and its screen is in view, the press is not the second or third of a double
+/// or triple click, and there is no Shift or other modifier.
+fn may_be_click(click_count: usize, modifiers: Modifiers, snap: &Snapshot) -> bool {
+    snap.mouse_report && snap.display_offset == 0 && click_count <= 1 && !modifiers.modified()
 }
 
 /// Bytes for keys that are not text: named keys, Ctrl and Meta combinations.
@@ -1049,16 +1056,29 @@ mod wheel_tests {
 
 #[cfg(test)]
 mod click_tests {
-    use super::{click_report, grid_cell, is_plain_click};
+    use super::{click_report, grid_cell, may_be_click};
     use gpui_kit::gpui::Modifiers;
-    use orch_pty::Size;
+    use orch_pty::{Size, Snapshot};
 
     #[test]
-    fn only_a_single_unmodified_press_is_a_plain_click() {
+    fn only_a_single_unmodified_press_on_a_program_that_asked_may_be_a_click() {
+        let asked = Snapshot {
+            size: Size { cols: 80, rows: 24 },
+            rows: vec![],
+            cursor: None,
+            background: orch_pty::Rgb { r: 0, g: 0, b: 0 },
+            display_offset: 0,
+            history: 100,
+            alt_screen: false,
+            alternate_scroll: false,
+            app_cursor: false,
+            mouse_report: true,
+            sgr_mouse: true,
+        };
         let none = Modifiers::default();
-        assert!(is_plain_click(1, none));
-        assert!(!is_plain_click(2, none));
-        assert!(!is_plain_click(3, none));
+        assert!(may_be_click(1, none, &asked));
+        assert!(!may_be_click(2, none, &asked));
+        assert!(!may_be_click(3, none, &asked));
         for modifiers in [
             Modifiers::shift(),
             Modifiers::control(),
@@ -1066,8 +1086,18 @@ mod click_tests {
             Modifiers::command(),
             Modifiers::function(),
         ] {
-            assert!(!is_plain_click(1, modifiers), "{modifiers:?}");
+            assert!(!may_be_click(1, modifiers, &asked), "{modifiers:?}");
         }
+        let shell = Snapshot {
+            mouse_report: false,
+            ..asked.clone()
+        };
+        assert!(!may_be_click(1, none, &shell));
+        let scrolled = Snapshot {
+            display_offset: 3,
+            ..asked
+        };
+        assert!(!may_be_click(1, none, &scrolled));
     }
 
     #[test]

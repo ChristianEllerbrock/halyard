@@ -445,12 +445,6 @@ impl TerminalSession {
         term.selection = None;
     }
 
-    /// Whether any cell is selected, a blank one too (which `selected_text` leaves out).
-    pub fn has_selection(&self) -> bool {
-        let term = self.term.lock();
-        term.selection.as_ref().is_some_and(|s| !s.is_empty())
-    }
-
     /// The selected text, `None` if nothing is selected. A line the terminal wrapped is one
     /// line, and the blanks programs fill up lines with are left out.
     pub fn selected_text(&self) -> Option<String> {
