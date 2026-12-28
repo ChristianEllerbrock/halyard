@@ -3,7 +3,7 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
-## Next build
+## Build 21 (2026-12-28)
 
 - **One settings page per workspace:** a workspace's Settings now apply to all its repositories: kind of work, workers, credentials, wrap-up and merging. Inside a workspace the repositories' own settings can't be opened and have no effect; they still apply when you work on a repository on its own.
 - **What your workspaces took over:** each was filled once from its repositories' settings. Auto-merge and research are on only if they were on in all of them, fast-forward is off if it was off in any, and the allowed AIs are those every repository allowed (if none, those of the first). Please check auto-merge if you relied on it in one repository.
