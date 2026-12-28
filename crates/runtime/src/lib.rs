@@ -25,8 +25,8 @@ use orch_core::model::{
 use orch_core::store::{Change, Run, Store};
 use orch_core::task_engine::{self, TaskAction};
 use orch_git::{
-    BranchLoss, Branches, MergeOutcome, NewCommit, RebaseRange, Repo, ResetMode, ResetUndo,
-    Rewrite, SwitchTo,
+    BranchLoss, Branches, DiffStat, MergeOutcome, NewCommit, RebaseRange, Repo, ResetMode,
+    ResetUndo, Rewrite, SwitchTo,
 };
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1472,12 +1472,24 @@ impl Runtime {
     /// The task's changes: its branch against the one it started from, or once merged, what
     /// the merge brought in.
     pub fn diff(&self, id: TaskId) -> Result<String> {
+        let (repo, from, to) = self.diff_range(id)?;
+        Ok(repo.diff(&from, &to)?)
+    }
+
+    /// The files [`Runtime::diff`] changes, with the lines added and removed in each.
+    pub fn diff_stat(&self, id: TaskId) -> Result<Vec<DiffStat>> {
+        let (repo, from, to) = self.diff_range(id)?;
+        Ok(repo.diff_stat(&from, &to)?)
+    }
+
+    /// The repository of a task and the two ends of its changes.
+    fn diff_range(&self, id: TaskId) -> Result<(Repo, String, String)> {
         let task = self.task(id)?;
         let project = self.project(task.project_id)?;
         let repo = Repo::open(&project.root)?;
-        if let Some(commit) = &task.merged_commit {
+        if let Some(commit) = task.merged_commit {
             let from = task.merged_from.unwrap_or_else(|| format!("{commit}^1"));
-            return Ok(repo.diff(&from, commit)?);
+            return Ok((repo, from, commit));
         }
         if task.state == TaskState::Done {
             bail!("this task was merged before merge commits were recorded; its branch is gone");
@@ -1489,7 +1501,7 @@ impl Runtime {
             Some(b) => b,
             None => repo.current_branch()?,
         };
-        Ok(repo.diff(&base, &branch)?)
+        Ok((repo, base, branch))
     }
 
     pub fn branches(&self, project: ProjectId) -> Result<Branches> {

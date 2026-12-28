@@ -567,13 +567,13 @@ impl DiffPanel {
             OpenTarget::WorkingDiff { path: None, .. } => "\u{394} Changes".to_string(),
             OpenTarget::CommitDiff { title, .. } => format!("\u{394} {}", truncate(title, 30)),
             OpenTarget::TaskDiff { task } => {
-                let title = self
-                    .model
-                    .read(cx)
-                    .task(*task)
-                    .map(|t| t.title.clone())
-                    .unwrap_or_else(|| "task".into());
-                format!("\u{394} {}", truncate(&title, 30))
+                let model = self.model.read(cx);
+                match model.task(*task) {
+                    Some(t) => {
+                        format!("\u{394} {} {}", model.task_label(t), truncate(&t.title, 30))
+                    }
+                    None => "\u{394} task".to_string(),
+                }
             }
             _ => "Diff".to_string(),
         };

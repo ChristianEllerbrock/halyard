@@ -4,6 +4,7 @@ use crate::zoom::zpx;
 use chrono::{DateTime, Utc};
 use gpui_kit::component::Theme;
 use gpui_kit::gpui::Hsla;
+use orch_core::model::TaskState;
 
 /// "just now", "5m ago", "3h ago", "2d ago", "4mo ago", "1y ago" for an ISO 8601 time.
 pub fn relative_time(iso: &str) -> String {
@@ -18,6 +19,19 @@ pub fn relative_time(iso: &str) -> String {
         86400..=2591999 => format!("{}d ago", secs / 86400),
         2592000..=31535999 => format!("{}mo ago", secs / 2592000),
         _ => format!("{}y ago", secs / 31536000),
+    }
+}
+
+/// A task's state in words, as in the thread's header and the Inspector.
+pub fn state_label(state: TaskState) -> &'static str {
+    match state {
+        TaskState::Note => "Note",
+        TaskState::Backlog => "Queued",
+        TaskState::Running => "Working",
+        TaskState::Review => "In review",
+        TaskState::Done => "Done",
+        TaskState::Failed => "Failed",
+        TaskState::Cancelled => "Cancelled",
     }
 }
 
@@ -151,7 +165,23 @@ pub fn spinner(color: Hsla) -> gpui_kit::component::spinner::Spinner {
 
 #[cfg(test)]
 mod tests {
-    use super::{fmt_tokens, initials, person_index, person_key};
+    use super::{fmt_tokens, initials, person_index, person_key, state_label};
+    use orch_core::model::TaskState;
+
+    #[test]
+    fn states_in_words() {
+        for (state, words) in [
+            (TaskState::Note, "Note"),
+            (TaskState::Backlog, "Queued"),
+            (TaskState::Running, "Working"),
+            (TaskState::Review, "In review"),
+            (TaskState::Done, "Done"),
+            (TaskState::Failed, "Failed"),
+            (TaskState::Cancelled, "Cancelled"),
+        ] {
+            assert_eq!(state_label(state), words);
+        }
+    }
 
     #[test]
     fn a_person_keeps_their_color() {

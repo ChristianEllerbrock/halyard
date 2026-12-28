@@ -1,11 +1,11 @@
 //! The Tools page of the settings dialog: the orchestrator's MCP tools, grouped by what
 //! they do, as the AI sees them (from `orch_mcp::catalog`).
 
+use crate::panels::settings_ui as ui;
 use crate::zoom::zpx;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::gpui::{
-    Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, StatefulInteractiveElement as _, Styled as _, Window, div,
+    Context, FontWeight, IntoElement, ParentElement as _, Render, Styled as _, Window, div,
 };
 use orch_mcp::catalog::{ToolDoc, ToolEffect, tool_catalog};
 
@@ -27,52 +27,33 @@ impl Default for ToolsPanel {
     }
 }
 
-fn group_title(text: &str, color: Hsla) -> Div {
-    div()
-        .px_2()
-        .pt_3()
-        .pb_1()
-        .text_xs()
-        .text_color(color)
-        .child(text.to_string())
-}
-
 impl Render for ToolsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let muted = theme.muted_foreground;
         let mono = theme.mono_font_family.clone();
 
-        let mut col = div()
-            .w_full()
-            .max_w(zpx(760.))
-            .flex_none()
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Orchestrator tools"),
-            )
-            .child(div().text_sm().text_color(muted).child(
-                "The tools Halyard's MCP server gives the orchestrator AI, as the AI sees \
-                 them. Workers do not get these tools; they work in their own git worktrees.",
-            ));
+        let mut col = ui::column().child(ui::title(
+            "Orchestrator tools",
+            Some(
+                "The tools Halyard's MCP server gives the orchestrator AI, as the AI sees them. \
+                 Workers do not get these tools; they work in their own git worktrees."
+                    .into(),
+            ),
+            &theme,
+        ));
 
         let groups = [
-            (ToolEffect::Reads, "READS"),
-            (ToolEffect::ChangesTasks, "CHANGES TASKS"),
-            (ToolEffect::NeedsApproval, "NEEDS YOUR APPROVAL"),
+            (ToolEffect::Reads, "Reads"),
+            (ToolEffect::ChangesTasks, "Changes tasks"),
+            (ToolEffect::NeedsApproval, "Needs your approval"),
         ];
         for (effect, title) in groups {
             let docs: Vec<&ToolDoc> = self.tools.iter().filter(|t| t.effect == effect).collect();
             if docs.is_empty() {
                 continue;
             }
-            col = col.child(group_title(title, muted));
+            let mut rows = Vec::new();
             for doc in docs {
                 let (badge, fg, bg) = match effect {
                     ToolEffect::Reads => ("read-only", muted, theme.muted),
@@ -85,15 +66,8 @@ impl Render for ToolsPanel {
                         theme.danger.opacity(0.15),
                     ),
                 };
-                let mut card = div()
-                    .flex()
-                    .flex_col()
+                let mut row = ui::block()
                     .gap_1()
-                    .p_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.sidebar)
                     .child(
                         div()
                             .flex()
@@ -122,12 +96,13 @@ impl Render for ToolsPanel {
                             .child(doc.description.clone()),
                     );
                 if effect == ToolEffect::NeedsApproval {
-                    card = card.child(div().text_xs().text_color(muted).child(
+                    row = row.child(ui::explanation(
                         "Unless the project allows auto-merge (Project \u{2192} Settings).",
+                        &theme,
                     ));
                 }
                 if doc.params.is_empty() {
-                    card = card.child(div().text_xs().text_color(muted).child("No parameters."));
+                    row = row.child(ui::explanation("No parameters.", &theme));
                 } else {
                     let mut params = div().flex().flex_col().gap_1().pt_1();
                     for p in &doc.params {
@@ -164,17 +139,13 @@ impl Render for ToolsPanel {
                                 ),
                         );
                     }
-                    card = card.child(params);
+                    row = row.child(params);
                 }
-                col = col.child(card);
+                rows.push(row);
             }
+            col = col.child(ui::section(title, None, ui::card(rows, &theme), &theme));
         }
 
-        div()
-            .id("tools-panel")
-            .size_full()
-            .bg(theme.background)
-            .overflow_y_scroll()
-            .child(col)
+        ui::page("tools-panel").child(col)
     }
 }

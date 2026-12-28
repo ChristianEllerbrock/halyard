@@ -169,6 +169,9 @@ async fn task_runs_commits_and_merges() {
     // agent's change was auto-committed on the task branch; main is untouched; root stays clean
     let diff = rt.diff(t.id).unwrap();
     assert!(diff.contains("+hello world"), "{diff}");
+    let stat = rt.diff_stat(t.id).unwrap();
+    assert_eq!(stat.len(), 1);
+    assert_eq!((stat[0].added, stat[0].removed), (Some(1), Some(0)));
     assert!(!p.root.join("out.txt").exists());
     let repo = Repo::open(&p.root).unwrap();
     assert!(
@@ -193,6 +196,9 @@ async fn task_runs_commits_and_merges() {
     assert!(t.merged_commit.is_some());
     let diff = rt.diff(t.id).unwrap();
     assert!(diff.contains("+hello world"), "{diff}");
+    let stat = rt.diff_stat(t.id).unwrap();
+    assert_eq!(stat.len(), 1);
+    assert_eq!((stat[0].added, stat[0].removed), (Some(1), Some(0)));
     // Commits carry the task's number first; the merge names it too.
     assert_eq!(t.number, 1);
     let subject = |rev: &str| {

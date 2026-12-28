@@ -1,11 +1,10 @@
 //! The What's new page of the settings dialog: the repository's CHANGELOG.md.
 
 use crate::panels::build_number;
+use crate::panels::settings_ui as ui;
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::text::TextView;
-use gpui_kit::gpui::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-};
+use gpui_kit::gpui::{Context, IntoElement, ParentElement as _, Render, SharedString, Window};
 
 const CHANGELOG: &str = include_str!("../../../../CHANGELOG.md");
 const NEXT: &str = "Next build";
@@ -43,32 +42,17 @@ impl Default for ChangelogPanel {
 }
 
 impl Render for ChangelogPanel {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("changelog")
-            .size_full()
-            .overflow_y_scroll()
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .text_sm()
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("What's new"),
-            )
-            .children(self.sections.iter().enumerate().map(|(i, (title, text))| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .gap_1()
-                    .pt_3()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title.clone()))
-                    .child(TextView::markdown(("changes", i), text.clone()))
-            }))
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let builds = self.sections.iter().enumerate().map(|(i, (title, text))| {
+            let notes = ui::block().child(TextView::markdown(("changes", i), text.clone()));
+            ui::section(title.clone(), None, ui::card([notes], &theme), &theme)
+        });
+        ui::page("changelog").child(
+            ui::column()
+                .child(ui::title("What's new", None, &theme))
+                .children(builds),
+        )
     }
 }
 
