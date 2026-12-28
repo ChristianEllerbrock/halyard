@@ -2,7 +2,9 @@
 //! Markdown can be shown rendered, JSON and CSV data as a table.
 
 use super::data_table::DataTableView;
+use super::linked;
 use super::picture::{self, Picture};
+use crate::file_links::Places;
 use crate::state::{AppModel, CenterView, ModelEvent, OpenTarget};
 use crate::table_data::{Table, may_be_table};
 use crate::zoom::zpx;
@@ -14,7 +16,6 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
 use gpui_kit::component::input::{Editor, EditorState};
-use gpui_kit::component::text::TextView;
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
@@ -182,8 +183,9 @@ pub fn is_markdown(path: &str) -> bool {
     language_for_path(path) == "markdown"
 }
 
-/// Markdown rendered, filling the space below a tab's header.
-pub fn markdown_view(text: SharedString, color: Hsla) -> impl IntoElement {
+/// Markdown rendered, filling the space below a tab's header. `places` is where its links
+/// lead from ([`Places::beside`]).
+pub fn markdown_view(text: SharedString, color: Hsla, places: &Places) -> impl IntoElement {
     div()
         .id("md-preview")
         .flex_1()
@@ -195,7 +197,7 @@ pub fn markdown_view(text: SharedString, color: Hsla) -> impl IntoElement {
                 .px_6()
                 .py_4()
                 .text_color(color)
-                .child(TextView::markdown("md-preview-text", text)),
+                .child(linked::markdown("md-preview-text", text, places)),
         )
 }
 
@@ -692,7 +694,8 @@ impl Render for CodePanel {
                 .children(self.table.clone())
                 .into_any_element(),
             None if self.preview && self.is_markdown() => {
-                markdown_view(self.text.clone(), theme.foreground).into_any_element()
+                let places = Places::beside(self.project, self.root.clone(), &self.path);
+                markdown_view(self.text.clone(), theme.foreground, &places).into_any_element()
             }
             None => div()
                 .flex_1()

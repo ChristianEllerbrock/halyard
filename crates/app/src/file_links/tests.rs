@@ -364,3 +364,82 @@ fn nothing_outside_the_kept_folder() {
     assert_eq!(kept::resolve(&kept, "../halyard.db"), None);
     assert_eq!(kept::resolve(&kept, &abs), None);
 }
+
+#[test]
+fn links_of_a_file_start_at_its_folder() {
+    let p = Project::new(&[
+        "topic/sub/report.md",
+        "topic/sub/other.md",
+        "topic/sub/C# notes.md",
+        "topic/data/a.json",
+    ]);
+    let worktree = ".halyard/worktrees/e2598e65";
+    let report = format!("{worktree}/topic/sub/report.md");
+    let places = Places::beside(ProjectId::new(), p.root.clone(), &report);
+    let found = |file: &str| in_project(&format!("{worktree}/{file}"));
+    for (url, file) in [
+        ("../data/a.json", "topic/data/a.json"),
+        ("other.md", "topic/sub/other.md"),
+        ("./other.md#section", "topic/sub/other.md"),
+        ("other.md#", "topic/sub/other.md"),
+        ("../data/a.json#a/b", "topic/data/a.json"),
+        ("C#%20notes.md", "topic/sub/C# notes.md"),
+        ("C%23%20notes.md#top", "topic/sub/C# notes.md"),
+    ] {
+        assert_eq!(places.link_target(url), found(file), "{url}");
+    }
+    // Not from the project's folder or the worktree, and a section alone leads nowhere.
+    for url in [
+        "topic/data/a.json",
+        "data/a.json",
+        "#section",
+        "no.md#other.md",
+    ] {
+        assert_eq!(places.link_target(url), None, "{url}");
+    }
+}
+
+#[test]
+fn links_of_a_file_stay_in_the_project() {
+    let p = Project::new(&["topic/report.md"]);
+    let base = p.root.parent().unwrap();
+    let secret = base.join("secret.txt");
+    fs::write(p.root.join("README.md"), "x").unwrap();
+    std::os::unix::fs::symlink(&secret, p.worktree.join("topic/link.txt")).unwrap();
+    std::os::unix::fs::symlink(base, p.worktree.join("topic/up")).unwrap();
+    let places = Places::beside(
+        ProjectId::new(),
+        p.root.clone(),
+        ".halyard/worktrees/e2598e65/topic/report.md",
+    );
+    // Out of the worktree, but still in the project.
+    assert_eq!(
+        places.link_target("../../../../README.md"),
+        in_project("README.md")
+    );
+    for url in [
+        "../../../../../secret.txt",
+        "../../../../../secret.txt#part",
+        "%2E%2E/%2E%2E/%2E%2E/%2E%2E/%2E%2E/secret.txt",
+        "link.txt",
+        "link.txt#part",
+        "up/secret.txt",
+        &format!("file://{}", secret.display()),
+        "file:///etc/hosts#x",
+        "vscode://file/report.md",
+        "x-apple.systempreferences:com.apple.preference.security",
+        "javascript:alert(1)",
+    ] {
+        assert_eq!(places.link_target(url), None, "{url}");
+    }
+}
+
+#[test]
+fn links_of_a_text_about_a_project_start_at_its_folder() {
+    let p = Project::new(&[]);
+    fs::write(p.root.join("README.md"), "x").unwrap();
+    let places = Places::of_project(ProjectId::new(), p.root.clone());
+    assert_eq!(places.link_target("README.md"), in_project("README.md"));
+    assert_eq!(places.link_target("../secret.txt"), None);
+    assert!(places.opens(Lead::Project("README.md".into())).is_some());
+}

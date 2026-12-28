@@ -122,19 +122,6 @@ const HANDOFF: &str = "handoff";
 const HANDOFF_AT: &str = "handoff_at";
 const WRAP_UP: &str = "wrap_up";
 
-/// Everything saved under a scope's keys here, to remove with it (credential sets apart).
-const SCOPE_SETTINGS: [&str; 9] = [
-    WORKERS,
-    PREFERRED_WORKER,
-    AUTO_MERGE,
-    RESEARCH,
-    FAST_FORWARD,
-    HANDOFF,
-    HANDOFF_AT,
-    WRAP_UP,
-    takeover::TAKEN_OVER,
-];
-
 /// Asks a task's agent to say which step it is at, for the progress on its card (the app
 /// reads the lines). Not all CLIs have a to-do list in this mode, but all can write a line.
 /// It names no app: grok went looking for that app's tools.
@@ -420,14 +407,6 @@ impl Runtime {
 
     pub fn workspace(&self, id: WorkspaceId) -> Option<Workspace> {
         self.workspaces().into_iter().find(|w| w.id == id)
-    }
-
-    /// The project or workspace was removed: so is what was set for it.
-    fn remove_settings_of(&self, scope: Scope) {
-        for name in SCOPE_SETTINGS {
-            let _ = self.set_setting(&scope.key(name), None);
-        }
-        self.remove_credentials_of(scope);
     }
 
     /// The projects of a scope, in the workspace's order; read fresh, so a change to the
@@ -1631,11 +1610,11 @@ impl Runtime {
         Ok(outcome)
     }
 
-    /// Tasks in Backlog of other projects that depend on a task of `project`.
-    fn waiting_elsewhere(&self, project: ProjectId, on: &[TaskId]) -> Result<Vec<Task>> {
+    /// Tasks in Backlog of projects other than `but` that depend on one of the tasks `on`.
+    fn waiting_elsewhere(&self, but: &[ProjectId], on: &[TaskId]) -> Result<Vec<Task>> {
         let mut waiting = Vec::new();
         for p in self.store.list_projects()? {
-            if p.id != project {
+            if !but.contains(&p.id) {
                 waiting.extend(self.store.list_tasks(p.id)?.into_iter().filter(|t| {
                     t.state == TaskState::Backlog && t.depends_on.iter().any(|d| on.contains(d))
                 }));
@@ -1647,7 +1626,7 @@ impl Runtime {
     /// A merge is what tasks in a workspace's other repositories wait for: start them.
     fn start_waiting_elsewhere(self: &Arc<Self>, merged: &Task) -> Result<()> {
         let projects: BTreeSet<ProjectId> = self
-            .waiting_elsewhere(merged.project_id, &[merged.id])?
+            .waiting_elsewhere(&[merged.project_id], &[merged.id])?
             .into_iter()
             .map(|t| t.project_id)
             .collect();
@@ -1706,24 +1685,83 @@ impl Runtime {
 
     /// Remove a project from Halyard: its tasks and their threads. The folder and its git
     /// history stay; with `clean_git` the tasks' worktrees and branches are deleted too.
-    /// Refused while one of its tasks runs. Returns what could not be cleaned up.
+    /// Refused while one of its tasks runs or tasks elsewhere wait for them. Returns what
+    /// could not be cleaned up.
     pub fn remove_project(&self, project: ProjectId, clean_git: bool) -> Result<Vec<String>> {
         let p = self.project(project)?;
-        let tasks = self.store.list_tasks(project)?;
-        let running: Vec<String> = tasks
-            .iter()
-            .filter(|t| t.state == TaskState::Running || self.is_running(t.id))
-            .map(|t| t.title.clone())
+        self.remove(&[p], &[], None, clean_git)
+    }
+
+    /// The repositories of `w` as removing it treats them: those that are removed with it,
+    /// and those that stay because another project has them too (old data only).
+    pub fn removal_of(&self, w: &Workspace) -> (Vec<ProjectId>, Vec<ProjectId>) {
+        let others: Vec<Workspace> = self
+            .workspaces()
+            .into_iter()
+            .filter(|o| o.id != w.id)
             .collect();
+        w.projects
+            .iter()
+            .copied()
+            .partition(|p| !others.iter().any(|o| o.projects.contains(p)))
+    }
+
+    /// Remove a project with several repositories from Halyard, with all of them and as
+    /// [`Runtime::remove_project`] does for one; tasks of one may depend on those of
+    /// another. A repository that another project has too only leaves this one. Refused
+    /// for all of them or none.
+    pub fn remove_with_repositories(
+        &self,
+        id: WorkspaceId,
+        clean_git: bool,
+    ) -> Result<Vec<String>> {
+        let w = self
+            .workspace(id)
+            .ok_or_else(|| anyhow!("this project was removed from Halyard"))?;
+        let (gone, stay) = self.removal_of(&w);
+        let read = |ids: &[ProjectId]| -> Result<Vec<Project>> {
+            ids.iter().map(|p| self.project(*p)).collect()
+        };
+        self.remove(&read(&gone)?, &read(&stay)?, Some(id), clean_git)
+    }
+
+    /// Delete the projects `gone` and the workspace `whole` they were removed with, in one
+    /// write. `stay` are the other repositories of `whole`: nothing of theirs is deleted,
+    /// but no task of theirs may be running either.
+    fn remove(
+        &self,
+        gone: &[Project],
+        stay: &[Project],
+        whole: Option<WorkspaceId>,
+        clean_git: bool,
+    ) -> Result<Vec<String>> {
+        let several = gone.len() + stay.len() > 1;
+        let ids: Vec<ProjectId> = gone.iter().map(|p| p.id).collect();
+        let mut tasks = Vec::new();
+        let mut running = Vec::new();
+        for p in gone.iter().chain(stay) {
+            let list = self.store.list_tasks(p.id)?;
+            running.extend(
+                list.iter()
+                    .filter(|t| t.state == TaskState::Running || self.is_running(t.id))
+                    .map(|t| t.title.clone()),
+            );
+            if ids.contains(&p.id) {
+                tasks.push((p, list));
+            }
+        }
         if !running.is_empty() {
             bail!(
                 "these tasks are still running; cancel them first: {}",
                 list_some(&running, 8)
             );
         }
-        let ids: Vec<TaskId> = tasks.iter().map(|t| t.id).collect();
+        let task_ids: Vec<TaskId> = tasks
+            .iter()
+            .flat_map(|(_, list)| list.iter().map(|t| t.id))
+            .collect();
         let waiting: Vec<String> = self
-            .waiting_elsewhere(project, &ids)?
+            .waiting_elsewhere(&ids, &task_ids)?
             .into_iter()
             .map(|t| t.title)
             .collect();
@@ -1733,48 +1771,61 @@ impl Runtime {
                 list_some(&waiting, 8)
             );
         }
-        let workspaces: Vec<Workspace> = self
-            .workspaces()
-            .into_iter()
-            .filter(|w| w.projects.contains(&project))
+        // Other workspaces go on with their other projects; one left empty goes too.
+        let (mut dropped, mut shrunk) = (Vec::new(), Vec::new());
+        for mut w in self.workspaces() {
+            let before = w.projects.len();
+            w.projects.retain(|p| !ids.contains(p));
+            if whole == Some(w.id) || (w.projects.is_empty() && before > 0) {
+                dropped.push(w.id);
+            } else if w.projects.len() < before {
+                shrunk.push(w);
+            }
+        }
+        let scopes: Vec<Scope> = ids
+            .iter()
+            .map(|p| Scope::from(*p))
+            .chain(dropped.iter().map(|w| Scope::from(*w)))
             .collect();
+        let settings: projects::SettingsWrites = scopes
+            .iter()
+            .flat_map(|s| projects::removed_settings(*s))
+            .collect();
+        self.store.apply(&Change {
+            deleted: &dropped,
+            deleted_projects: &ids,
+            settings: &settings,
+            ..Change::default()
+        })?;
+        // Only now that nothing can refuse or fail any more: git, and what is kept beside
+        // the database.
         let mut problems = Vec::new();
         if clean_git {
-            match Repo::open(&p.root) {
-                Ok(repo) => {
-                    for t in &tasks {
-                        if let Some(wt) = t.worktree.as_ref().filter(|w| w.exists())
-                            && let Err(e) = repo.remove_worktree(wt, true)
-                        {
-                            problems.push(format!("worktree {}: {e}", wt.display()));
-                        }
-                        if let Some(b) = t.branch.as_ref().filter(|b| repo.branch_exists(b))
-                            && let Err(e) = repo.delete_branch(b, true)
-                        {
-                            problems.push(format!("branch {b}: {e}"));
-                        }
-                    }
+            for (p, list) in &tasks {
+                let found = clean_up_git(&p.root, list);
+                if several {
+                    let name = folder_name(&p.root);
+                    problems.extend(found.into_iter().map(|e| format!("{name}: {e}")));
+                } else {
+                    problems.extend(found);
                 }
-                Err(e) => problems.push(format!(
-                    "{} is no longer a git repository ({e}); nothing was cleaned up there",
-                    p.root.display()
-                )),
             }
         }
-        self.store.delete_project(project)?;
-        for id in ids {
+        for id in task_ids {
             self.remove_kept(id);
         }
-        self.remove_settings_of(project.into());
-        self.bus.publish(BusEvent::ProjectRemoved(project));
-        // Its workspaces go on with their other projects; one left empty goes too.
-        for mut w in workspaces {
-            w.projects.retain(|p| *p != project);
-            if w.projects.is_empty() {
-                self.remove_workspace(w.id)?;
-            } else {
-                self.save_workspace(w)?;
-            }
+        for scope in scopes {
+            self.drop_values(scope, None);
+        }
+        self.credentials_changed();
+        for id in ids {
+            self.bus.publish(BusEvent::ProjectRemoved(id));
+        }
+        for w in shrunk {
+            self.bus.publish(BusEvent::WorkspaceChanged(w));
+        }
+        for id in dropped {
+            self.bus.publish(BusEvent::WorkspaceRemoved(id));
         }
         Ok(problems)
     }
@@ -1970,6 +2021,34 @@ pub struct ResetLoss {
     pub files: Vec<String>,
     /// Not with merge conflicts: git can't put those aside.
     pub undoable: bool,
+}
+
+/// Delete the worktrees and branches of a removed repository's tasks; returns what could
+/// not be deleted.
+fn clean_up_git(root: &Path, tasks: &[Task]) -> Vec<String> {
+    let repo = match Repo::open(root) {
+        Ok(repo) => repo,
+        Err(e) => {
+            return vec![format!(
+                "{} is no longer a git repository ({e}); nothing was cleaned up there",
+                root.display()
+            )];
+        }
+    };
+    let mut problems = Vec::new();
+    for t in tasks {
+        if let Some(wt) = t.worktree.as_ref().filter(|w| w.exists())
+            && let Err(e) = repo.remove_worktree(wt, true)
+        {
+            problems.push(format!("worktree {}: {e}", wt.display()));
+        }
+        if let Some(b) = t.branch.as_ref().filter(|b| repo.branch_exists(b))
+            && let Err(e) = repo.delete_branch(b, true)
+        {
+            problems.push(format!("branch {b}: {e}"));
+        }
+    }
+    problems
 }
 
 /// "a, b, c and N more"

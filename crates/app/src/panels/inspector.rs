@@ -11,7 +11,6 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
-use gpui_kit::component::text::TextView;
 use gpui_kit::gpui::{
     App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
@@ -313,6 +312,16 @@ impl InspectorPanel {
                     ),
             );
         }
+        let places = Places {
+            worktree: task
+                .worktree
+                .as_ref()
+                .map(|w| w.to_string_lossy().into_owned()),
+            root: self.model.read(cx).project_root(task.project_id),
+            project: Some(task.project_id),
+            task: Some(id),
+            kept: self.model.read(cx).kept_dir(id),
+        };
         if task.state == TaskState::Note {
             return col
                 .child(
@@ -334,7 +343,11 @@ impl InspectorPanel {
                 .child(field("State", state_label(task.state), muted))
                 .child(field("Kind", orch_runtime::note_kind(&task), muted))
                 .child(field("Created", relative_time(task.created_at), muted))
-                .child(TextView::markdown("inspector-note", task.description))
+                .child(linked::markdown(
+                    "inspector-note",
+                    task.description,
+                    &places,
+                ))
                 .into_any_element();
         }
         let mut details = div()
@@ -415,7 +428,7 @@ impl InspectorPanel {
             };
             details = details.child(field(
                 "Your note",
-                TextView::markdown("inspector-note", text),
+                linked::markdown("inspector-note", text, &places),
                 muted,
             ));
         }
@@ -428,16 +441,6 @@ impl InspectorPanel {
         }
         if let Some(r) = &task.result {
             let r: String = r.chars().take(MAX_RESULT).collect();
-            let places = Places {
-                worktree: task
-                    .worktree
-                    .as_ref()
-                    .map(|w| w.to_string_lossy().into_owned()),
-                root: self.model.read(cx).project_root(task.project_id),
-                project: Some(task.project_id),
-                task: Some(id),
-                kept: self.model.read(cx).kept_dir(id),
-            };
             if self.links.want(id, &r, task.state) {
                 let jobs = vec![(id, r.clone())];
                 linked::work_out(places.clone(), jobs, task.state, Self::links_mut, cx);

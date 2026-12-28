@@ -4,6 +4,7 @@
 
 use super::code::{self, Loaded, Stamp};
 use super::picture;
+use crate::file_links::Places;
 use crate::state::{AppModel, CenterView, ModelEvent, OpenTarget};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
@@ -311,6 +312,19 @@ impl DiffPanel {
         }));
     }
 
+    /// Where the links of the rendered file lead from.
+    fn preview_places(&self, cx: &App) -> Places {
+        match self.file() {
+            Some(OpenTarget::File { project, path, .. }) => self
+                .model
+                .read(cx)
+                .project_root(project)
+                .map(|root| Places::beside(project, root, &path))
+                .unwrap_or_default(),
+            _ => Places::default(),
+        }
+    }
+
     /// The file of a diff that shows a single one, as it is after the change.
     fn file(&self) -> Option<OpenTarget> {
         let (project, path, rev) = match &self.target {
@@ -508,7 +522,11 @@ impl Render for DiffPanel {
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .child(code::markdown_view(text, theme.foreground)),
+                .child(code::markdown_view(
+                    text,
+                    theme.foreground,
+                    &self.preview_places(cx),
+                )),
             Some(Ok(s)) if s.files == 0 => centered("No changes".into(), theme.muted_foreground),
             Some(Ok(_)) if let Some(Ok(view)) = &self.picture => {
                 div().flex_1().min_h_0().child(view.clone())

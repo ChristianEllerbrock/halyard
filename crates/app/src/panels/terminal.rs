@@ -4,6 +4,8 @@ use crate::state::{AppModel, ModelEvent};
 use crate::zoom::{self, zpx};
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::dock::Panel;
 use gpui_kit::gpui::{
     App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, Font, FontWeight,
@@ -13,6 +15,7 @@ use gpui_kit::gpui::{
 };
 use gpui_kit::gpui::{ElementInputHandler, EntityInputHandler, UTF16Selection};
 use orch_core::model::ProjectId;
+use orch_core::model::Scope;
 use orch_pty::{
     PtyEvent, ScreenPos, ScrollTo, SelectBy, Size, Snapshot, SpawnOptions, TerminalSession,
 };
@@ -126,6 +129,8 @@ impl Program {
 pub struct TerminalPanel {
     title: SharedString,
     program: Program,
+    /// Whose orchestrator runs here; `None` in any other terminal.
+    orchestrator: Option<Scope>,
     /// The Shell tab only: the project whose shell is shown, and the shells of the other
     /// projects, which keep running.
     project: Option<ProjectId>,
@@ -155,14 +160,23 @@ struct Press {
 }
 
 impl TerminalPanel {
-    pub fn new(title: impl Into<SharedString>, opts: SpawnOptions, cx: &mut Context<Self>) -> Self {
-        Self::with(title.into(), Program::start(&opts), cx)
+    /// The terminal of `scope`'s orchestrator.
+    pub fn orchestrator(
+        scope: Scope,
+        title: impl Into<SharedString>,
+        opts: SpawnOptions,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::with(title.into(), Program::start(&opts), cx);
+        this.orchestrator = Some(scope);
+        this
     }
 
     fn with(title: SharedString, program: Program, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             title,
             program,
+            orchestrator: None,
             project: None,
             hidden: HashMap::new(),
             focus_handle: cx.focus_handle(),
@@ -746,6 +760,34 @@ impl Panel for TerminalPanel {
     fn tab_name(&self, _: &App) -> Option<SharedString> {
         Some(self.title.clone())
     }
+
+    /// "Wrap up" at the right end of the tab bar, while this tab is the active one.
+    fn title_suffix(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        // This runs inside an update of the panel, so only its own session is asked:
+        // `AppModel::orchestrator_alive` reads the panel and would panic.
+        let scope = wrap_up_scope(self.orchestrator, self.program.session.as_deref())?;
+        Some(
+            Button::new("wrap-up")
+                .xsmall()
+                .outline()
+                .tab_stop(false)
+                .label("Wrap up")
+                .tooltip(
+                    "Ask the orchestrator to update the docs and save a handoff note for the \
+                     next session",
+                )
+                // Sent as an event: the workspace reads this panel to type the request, which
+                // it can only do once this click is done with it.
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    AppModel::global(cx).update(cx, |_, cx| cx.emit(ModelEvent::WrapUp(scope)));
+                })),
+        )
+    }
+}
+
+/// The scope whose "Wrap up" a terminal offers: an orchestrator's, while its CLI runs.
+fn wrap_up_scope(orchestrator: Option<Scope>, session: Option<&TerminalSession>) -> Option<Scope> {
+    orchestrator.filter(|_| session.is_some_and(|s| s.exit_status().is_none()))
 }
 
 impl EventEmitter<PanelEvent> for TerminalPanel {}
@@ -1009,6 +1051,48 @@ mod tests {
         assert_eq!(key("5", Some("["), alt), None);
         // Nothing composed: Meta prefix.
         assert_eq!(key("b", Some("b"), alt), Some(b"\x1bb".to_vec()));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod wrap_up_tests {
+    use super::wrap_up_scope;
+    use orch_core::model::ProjectId;
+    use orch_core::model::Scope;
+    use orch_pty::{Size, SpawnOptions, TerminalSession};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn only_a_running_orchestrator_offers_wrap_up() {
+        let session = TerminalSession::spawn(
+            &SpawnOptions {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "read line".into()],
+                ..Default::default()
+            },
+            Size { cols: 80, rows: 24 },
+        )
+        .unwrap();
+        let scope = Scope::Project(ProjectId::default());
+        assert_eq!(
+            wrap_up_scope(Some(scope), Some(&session)),
+            Some(scope),
+            "a running orchestrator"
+        );
+        assert_eq!(
+            wrap_up_scope(None, Some(&session)),
+            None,
+            "another terminal"
+        );
+        assert_eq!(wrap_up_scope(Some(scope), None), None, "did not start");
+
+        session.write(b"\r".to_vec());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while session.exit_status().is_none() {
+            assert!(Instant::now() < deadline, "the shell did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(wrap_up_scope(Some(scope), Some(&session)), None, "exited");
     }
 }
 

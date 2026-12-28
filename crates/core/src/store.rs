@@ -168,6 +168,8 @@ pub struct Change<'a> {
     pub workspace: Option<&'a Workspace>,
     /// Removed; its projects stay.
     pub deleted: &'a [WorkspaceId],
+    /// Removed, with their tasks and those tasks' events.
+    pub deleted_projects: &'a [ProjectId],
     /// Settings to set, or with `None` to remove.
     pub settings: &'a [(String, Option<String>)],
 }
@@ -409,6 +411,12 @@ impl Store {
         for id in change.deleted {
             tx.execute(
                 "DELETE FROM workspaces WHERE id = ?1",
+                params![id.to_string()],
+            )?;
+        }
+        for id in change.deleted_projects {
+            tx.execute(
+                "DELETE FROM projects WHERE id = ?1",
                 params![id.to_string()],
             )?;
         }

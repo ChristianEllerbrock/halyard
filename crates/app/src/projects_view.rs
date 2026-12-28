@@ -443,41 +443,27 @@ impl ProjectsView {
         repo_line(&name, label, cx)
     }
 
-    /// "…" on a card: what removes its project, or splits one with several repositories.
-    fn card_menu(&self, scope: Scope, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// "…" on a card: what removes its project.
+    fn card_menu(&self, scope: Scope) -> impl IntoElement + use<> {
         let model = self.model.clone();
         let key = match scope {
             Scope::Project(id) => format!("project-{id}"),
             Scope::Workspace(id) => format!("workspace-{id}"),
         };
-        let projects = model.read(cx).scope_projects(scope);
         let button = Button::new(SharedString::from(format!("card-menu-{key}")))
             .ghost()
             .xsmall()
             .icon(IconName::Ellipsis)
             .tooltip("More")
-            .dropdown_menu(move |menu, _, _| match (scope, projects.as_slice()) {
-                (Scope::Workspace(id), [_, _, ..]) => menu.item(
-                    PopupMenuItem::new("Split into single projects\u{2026}")
-                        .icon(IconName::Layers)
-                        .on_click(move |_, window, cx| {
-                            crate::workspace_dialogs::ask_split(id, window, cx)
+            .dropdown_menu(move |menu, _, _| {
+                let model = model.clone();
+                menu.item(
+                    PopupMenuItem::new("Remove project\u{2026}")
+                        .icon(IconName::FolderMinus)
+                        .on_click(move |_, _, cx| {
+                            model.update(cx, |_, cx| cx.emit(ModelEvent::AskRemoveProject(scope)));
                         }),
-                ),
-                (_, projects) => {
-                    let (model, project) = (model.clone(), projects.first().copied());
-                    menu.item(
-                        PopupMenuItem::new("Remove project\u{2026}")
-                            .icon(IconName::FolderMinus)
-                            .on_click(move |_, _, cx| {
-                                if let Some(p) = project {
-                                    model.update(cx, |_, cx| {
-                                        cx.emit(ModelEvent::AskRemoveProject(p))
-                                    });
-                                }
-                            }),
-                    )
-                }
+                )
             });
         // The click is the menu's, not the card's.
         div()
@@ -553,7 +539,7 @@ impl ProjectsView {
                         )
                     }),
             )
-            .child(self.card_menu(scope, cx));
+            .child(self.card_menu(scope));
 
         let card = div()
             .id(id)

@@ -91,7 +91,7 @@ pub enum ModelEvent {
     /// A tab's right-click menu: close tabs of its group.
     CloseTabs(PanelId, CloseTabs),
     /// "Remove project…" was chosen: the workspace asks for confirmation.
-    AskRemoveProject(ProjectId),
+    AskRemoveProject(Scope),
     /// A folder to add is not a git repository: the workspace offers to initialize one.
     AskInitRepo(PathBuf),
     /// A project was removed from Halyard: its tabs close.
@@ -104,6 +104,8 @@ pub enum ModelEvent {
     ProjectsViewToggled,
     /// A tab changed what it saves in the layout (e.g. a Markdown file's preview).
     TabStateChanged,
+    /// "Wrap up" was clicked at the Orchestrator tab: the workspace sends the request.
+    WrapUp(Scope),
     /// The orchestrator of a project or workspace saved its handoff note: a wrap-up is done.
     HandoffSaved(Scope),
 }
@@ -462,7 +464,7 @@ impl AppModel {
                 }
                 cx.emit(ModelEvent::ProjectsChanged);
             }
-            BusEvent::ProjectRemoved(id) => self.forget_project(id, cx),
+            BusEvent::ProjectRemoved(id) => self.forget_projects(&[id], cx),
             BusEvent::WorkspaceChanged(w) => self.put_workspace(w, cx),
             BusEvent::WorkspaceRemoved(id) => self.forget_workspace(id, cx),
             BusEvent::TaskChanged(t) => {
@@ -1160,6 +1162,14 @@ impl AppModel {
         self.rt.unmerged_branches(project).unwrap_or_default()
     }
 
+    /// The repositories removing the project with several would delete, and those that stay
+    /// (see `Runtime::removal_of`).
+    pub fn removal_of(&self, id: WorkspaceId) -> (Vec<ProjectId>, Vec<ProjectId>) {
+        self.workspace(id)
+            .map(|w| self.rt.removal_of(w))
+            .unwrap_or_default()
+    }
+
     /// Remove a project from Halyard (see `Runtime::remove_project`). The caller makes
     /// sure its orchestrator is not running. Returns what git cleanup could not do.
     pub fn remove_project(
@@ -1168,11 +1178,35 @@ impl AppModel {
         clean_git: bool,
         cx: &mut Context<Self>,
     ) -> Result<Vec<String>> {
+        self.check_no_merge_waits(&[project])?;
+        let problems = self.enter(|| self.rt.remove_project(project, clean_git))?;
+        self.forget_projects(&[project], cx);
+        Ok(problems)
+    }
+
+    /// [`AppModel::remove_project`] for a project with several repositories, with all of
+    /// them (see `Runtime::remove_with_repositories`).
+    pub fn remove_with_repositories(
+        &mut self,
+        id: WorkspaceId,
+        clean_git: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<Vec<String>> {
+        let (gone, _) = self.removal_of(id);
+        self.check_no_merge_waits(&self.scope_projects(id.into()))?;
+        let problems = self.enter(|| self.rt.remove_with_repositories(id, clean_git))?;
+        // The repositories first, so that none of them is selected once the project is gone.
+        self.forget_projects(&gone, cx);
+        self.forget_workspace(id, cx);
+        Ok(problems)
+    }
+
+    fn check_no_merge_waits(&self, projects: &[ProjectId]) -> Result<()> {
         let waiting: Vec<String> = self
             .pending_merges
             .keys()
             .filter_map(|t| self.tasks.get(t))
-            .filter(|t| t.project_id == project)
+            .filter(|t| projects.contains(&t.project_id))
             .map(|t| t.title.clone())
             .collect();
         if !waiting.is_empty() {
@@ -1181,21 +1215,25 @@ impl AppModel {
                 waiting.join(", ")
             ));
         }
-        let problems = self.enter(|| self.rt.remove_project(project, clean_git))?;
-        self.forget_project(project, cx);
-        Ok(problems)
+        Ok(())
     }
 
-    /// Drop a removed project and everything of it the model holds.
-    fn forget_project(&mut self, project: ProjectId, cx: &mut Context<Self>) {
-        let Some(ix) = self.projects.iter().position(|p| p.id == project) else {
+    /// Drop removed projects and everything of them the model holds. All at once, so that
+    /// none of them is selected in place of another.
+    fn forget_projects(&mut self, projects: &[ProjectId], cx: &mut Context<Self>) {
+        let projects: Vec<ProjectId> = projects
+            .iter()
+            .copied()
+            .filter(|p| self.project(*p).is_some())
+            .collect();
+        if projects.is_empty() {
             return;
-        };
-        self.projects.remove(ix);
+        }
+        self.projects.retain(|p| !projects.contains(&p.id));
         let gone: Vec<TaskId> = self
             .tasks
             .values()
-            .filter(|t| t.project_id == project)
+            .filter(|t| projects.contains(&t.project_id))
             .map(|t| t.id)
             .collect();
         for t in &gone {
@@ -1205,12 +1243,15 @@ impl AppModel {
             self.steps.remove(t);
             self.subagents.remove(t);
         }
-        self.terminals.remove(&project.into());
-        if let Some(s) = self.orchestrators.remove(&project.into()) {
-            s.server.shutdown();
+        for p in &projects {
+            let scope = Scope::Project(*p);
+            self.terminals.remove(&scope);
+            if let Some(s) = self.orchestrators.remove(&scope) {
+                s.server.shutdown();
+            }
         }
         for w in &mut self.workspaces {
-            w.projects.retain(|p| *p != project);
+            w.projects.retain(|p| !projects.contains(p));
         }
         let empty: Vec<WorkspaceId> = self
             .workspaces
@@ -1224,13 +1265,15 @@ impl AppModel {
         if self.selected_task.is_some_and(|t| gone.contains(&t)) {
             self.selected_task = None;
         }
-        if self.selected_project == Some(project) {
+        if self.selected_project.is_some_and(|p| projects.contains(&p)) {
             self.selected_project = self.projects.first().map(|p| p.id);
             self.keep_selection_home();
             self.selected_commit = None;
             cx.emit(ModelEvent::SelectionChanged);
         }
-        cx.emit(ModelEvent::ProjectRemoved(project));
+        for project in projects {
+            cx.emit(ModelEvent::ProjectRemoved(project));
+        }
         cx.emit(ModelEvent::ProjectsChanged);
         cx.notify();
     }

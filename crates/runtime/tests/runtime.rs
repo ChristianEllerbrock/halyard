@@ -1,6 +1,6 @@
 //! End-to-end runtime tests using fake agent scripts that speak claude's stream-json.
 
-use orch_core::bus::EventBus;
+use orch_core::bus::{BusEvent, EventBus};
 use orch_core::model::*;
 use orch_core::store::Store;
 use orch_git::{MergeOutcome, Repo, SwitchTo};
@@ -851,6 +851,247 @@ fn a_workspace_hands_over_all_its_repositories() {
     assert_eq!(rt.handoff(w.id), None);
     let err = rt.save_handoff(w.id, "late").unwrap_err().to_string();
     assert!(err.contains("removed"), "{err}");
+}
+
+/// A task of each repository of `shop`, run to review.
+async fn reviewed_in_both(rt: &Arc<Runtime>, api: &Project, web: &Project) -> Vec<Task> {
+    let mut tasks = Vec::new();
+    for p in [api, web] {
+        let t = rt
+            .create_task(p.id, new_task("writer", "out", vec![]))
+            .unwrap();
+        rt.start_task(t.id).unwrap();
+        tasks.push(rt.wait_for(&[t.id], WAIT).await.unwrap().remove(0));
+    }
+    assert!(tasks.iter().all(|t| t.state == TaskState::Review));
+    tasks
+}
+
+fn writer() -> AgentSpec {
+    fake_agent("writer", r#"echo "$PROMPT" > out.txt"#, true)
+}
+
+/// Whether the task's worktree and branch are both still there.
+fn in_git(p: &Project, t: &Task) -> bool {
+    let branch = Repo::open(&p.root)
+        .unwrap()
+        .branch_exists(t.branch.as_ref().unwrap());
+    let worktree = t.worktree.as_ref().unwrap().exists();
+    assert_eq!(branch, worktree);
+    branch
+}
+
+#[test]
+fn removing_a_project_with_several_removes_all_its_repositories() {
+    let (rt, api, web, w) = shop(three_agents());
+    let other = add(&rt, "docs");
+    set_everything(&rt, w.id.into(), true, "shop");
+    set_everything(&rt, api.id.into(), false, "api");
+    set_everything(&rt, other.id.into(), false, "docs");
+    let kept = stored(&rt, other.id);
+    let t = in_workspace(&rt, api.id, w.id, "a");
+    let u = in_workspace(&rt, web.id, w.id, "a");
+    let mine = rt
+        .create_task(other.id, new_task("a", "z", vec![]))
+        .unwrap();
+    let mut events = rt.bus().subscribe();
+
+    assert!(rt.remove_with_repositories(w.id, false).unwrap().is_empty());
+    for p in [&api, &web] {
+        assert!(rt.project(p.id).is_err());
+        assert!(stored(&rt, p.id).iter().all(Option::is_none));
+        assert!(p.root.join(".git").exists() && p.root.join("README").exists());
+    }
+    assert!(rt.task(t.id).is_err() && rt.task(u.id).is_err());
+    assert!(rt.workspaces().is_empty());
+    assert!(stored(&rt, w.id).iter().all(Option::is_none));
+    assert_eq!(rt.handoff(w.id), None);
+    assert!(rt.credential_sets(w.id).is_empty());
+    assert_eq!(stored(&rt, other.id), kept);
+    assert!(rt.task(mine.id).is_ok());
+    // None of them became a project of its own on the way.
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                BusEvent::ProjectChanged(_) | BusEvent::WorkspaceChanged(_)
+            ),
+            "{event:?}"
+        );
+    }
+}
+
+#[test]
+fn dependencies_between_its_repositories_do_not_keep_a_project() {
+    let (rt, api, web, w) = shop(three_agents());
+    let back = in_workspace(&rt, api.id, w.id, "a");
+    let front = rt
+        .create_task(
+            web.id,
+            NewTask {
+                workspace: Some(w.id),
+                ..new_task("a", "form", vec![back.id])
+            },
+        )
+        .unwrap();
+    // And the other way round.
+    rt.create_task(
+        api.id,
+        NewTask {
+            workspace: Some(w.id),
+            ..new_task("a", "types", vec![front.id])
+        },
+    )
+    .unwrap();
+    rt.remove_with_repositories(w.id, false).unwrap();
+    assert!(rt.store().list_projects().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_task_in_any_repository_keeps_all_of_them() {
+    let slow = fake_agent("slow", "sleep 30", true);
+    let (rt, api, web, w) = shop(vec![writer(), slow]);
+    let done = reviewed_in_both(&rt, &api, &web).await;
+    rt.save_handoff(w.id, "note").unwrap();
+    let busy = rt
+        .create_task(web.id, new_task("slow", "busy", vec![]))
+        .unwrap();
+    rt.start_task(busy.id).unwrap();
+
+    let err = rt
+        .remove_with_repositories(w.id, true)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("still running") && err.contains("task busy"),
+        "{err}"
+    );
+    assert_eq!(rt.workspace(w.id).unwrap().projects, [api.id, web.id]);
+    assert_eq!(rt.handoff(w.id).unwrap().note, "note");
+    for (p, t) in [&api, &web].into_iter().zip(&done) {
+        assert!(rt.task(t.id).is_ok());
+        assert!(in_git(p, t));
+    }
+    rt.cancel_task(busy.id).unwrap();
+}
+
+#[test]
+fn a_task_elsewhere_that_waits_keeps_the_whole_project() {
+    let (rt, api, web, w) = shop(three_agents());
+    let docs = add(&rt, "docs");
+    let projects = vec![api.id, web.id, docs.id];
+    rt.save_workspace(Workspace {
+        projects,
+        ..w.clone()
+    })
+    .unwrap();
+    let back = in_workspace(&rt, web.id, w.id, "a");
+    let waits = rt
+        .create_task(
+            docs.id,
+            NewTask {
+                workspace: Some(w.id),
+                ..new_task("a", "guide", vec![back.id])
+            },
+        )
+        .unwrap();
+    // Its repository leaves the project; the task still waits.
+    rt.save_workspace(w.clone()).unwrap();
+
+    let err = rt
+        .remove_with_repositories(w.id, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("task guide"), "{err}");
+    assert!(rt.project(api.id).is_ok() && rt.project(web.id).is_ok());
+    assert!(rt.task(back.id).is_ok() && rt.workspace(w.id).is_some());
+
+    rt.cancel_task(waits.id).unwrap();
+    rt.remove_with_repositories(w.id, false).unwrap();
+    assert_eq!(rt.store().list_projects().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_project_with_several_cleans_up_in_all_repositories() {
+    let (rt, api, web, w) = shop(vec![writer()]);
+    let tasks = reviewed_in_both(&rt, &api, &web).await;
+    let problems = rt.remove_with_repositories(w.id, true).unwrap();
+    assert!(problems.is_empty(), "{problems:?}");
+    for (p, t) in [&api, &web].into_iter().zip(&tasks) {
+        assert!(!in_git(p, t));
+        assert!(p.root.join(".git").exists());
+    }
+}
+
+#[test]
+fn what_cleanup_could_not_do_names_the_repository() {
+    let (rt, _, web, w) = shop(three_agents());
+    fs::remove_dir_all(web.root.join(".git")).unwrap();
+    let problems = rt.remove_with_repositories(w.id, true).unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].starts_with("web: "), "{problems:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_removal_deletes_nothing() {
+    let db = tmpdir("db").join("halyard.db");
+    let store = Arc::new(Store::open(&db).unwrap());
+    let rt = Runtime::new(store, EventBus::default(), vec![writer()]);
+    let (api, web) = (add(&rt, "api"), add(&rt, "web"));
+    let w = rt.save_workspace(new_workspace(&[&api, &web])).unwrap();
+    let tasks = reviewed_in_both(&rt, &api, &web).await;
+    rt.save_handoff(w.id, "note").unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail BEFORE DELETE ON projects WHEN OLD.name = 'web'
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+    assert!(rt.remove_with_repositories(w.id, true).is_err());
+    assert_eq!(rt.workspace(w.id).unwrap().projects, [api.id, web.id]);
+    assert_eq!(rt.handoff(w.id).unwrap().note, "note");
+    for (p, t) in [&api, &web].into_iter().zip(&tasks) {
+        assert!(rt.task(t.id).is_ok());
+        assert!(in_git(p, t));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repository_of_another_project_stays_when_one_is_removed() {
+    let (rt, api, web, w) = shop(vec![writer()]);
+    let docs = add(&rt, "docs");
+    // As old data can have it: "web" in a second project.
+    let old = old_workspace(&rt, &[&web, &docs]);
+    assert_eq!(rt.removal_of(&w), (vec![api.id], vec![web.id]));
+    let tasks = reviewed_in_both(&rt, &api, &web).await;
+    rt.save_handoff(w.id, "note").unwrap();
+
+    rt.remove_with_repositories(w.id, true).unwrap();
+    assert!(rt.project(api.id).is_err());
+    assert!(!in_git(&api, &tasks[0]));
+    assert!(rt.project(web.id).is_ok() && rt.task(tasks[1].id).is_ok());
+    assert!(in_git(&web, &tasks[1]));
+    assert!(rt.workspace(w.id).is_none());
+    assert_eq!(rt.handoff(w.id), None);
+    assert_eq!(rt.workspace(old.id).unwrap().projects, [web.id, docs.id]);
+}
+
+#[test]
+fn a_project_left_with_one_repository_can_be_removed() {
+    let (rt, api, web, w) = shop(three_agents());
+    let projects = vec![web.id];
+    rt.save_workspace(Workspace {
+        projects,
+        ..w.clone()
+    })
+    .unwrap();
+    rt.save_handoff(w.id, "note").unwrap();
+    rt.remove_project(web.id, false).unwrap();
+    assert!(rt.project(web.id).is_err());
+    assert!(rt.workspaces().is_empty());
+    assert_eq!(rt.handoff(w.id), None);
+    assert!(rt.project(api.id).is_ok(), "it left before");
 }
 
 /// The real `agy` over ACP: a task, then a follow-up that continues its session.

@@ -1,13 +1,14 @@
 //! The "WRAP-UP" section of the "Project settings" page: what "Wrap up" asks the
 //! orchestrator, and the last handoff note.
 
+use crate::file_links::Places;
+use crate::panels::linked;
 use crate::state::AppModel;
 use crate::zoom::zpx;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::text::TextView;
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, Window,
@@ -66,6 +67,16 @@ impl Render for WrapUpSection {
         let theme = cx.theme().clone();
         let handoff = self.model.read(cx).handoff(self.scope);
         let muted = theme.muted_foreground;
+        // The orchestrator works in the project's folder; with several repositories, in the
+        // first.
+        let places = {
+            let model = self.model.read(cx);
+            model
+                .scope_projects(self.scope)
+                .first()
+                .and_then(|&p| Some(Places::of_project(p, model.project_root(p)?)))
+                .unwrap_or_default()
+        };
         div()
             .flex()
             .flex_col()
@@ -105,10 +116,11 @@ impl Render for WrapUpSection {
                             ),
                     )
                     .child(div().text_sm().text_color(muted).child(
-                        "Use Wrap up in the title bar while the orchestrator runs. When you quit \
-                         after the orchestrator has worked, Halyard offers to wrap up first. The \
-                         orchestrator ends with a handoff note, which the next new session gets \
-                         with its instructions, together with the open work Halyard knows of.",
+                        "Use Wrap up at the Orchestrator tab while the orchestrator runs. When \
+                         you quit after the orchestrator has worked, Halyard offers to wrap up \
+                         first. The orchestrator ends with a handoff note, which the next new \
+                         session gets with its instructions, together with the open work Halyard \
+                         knows of.",
                     ))
                     .when_some(self.error.clone(), |d, e| {
                         d.child(div().text_sm().text_color(theme.danger).child(e))
@@ -130,7 +142,7 @@ impl Render for WrapUpSection {
                                 .border_1()
                                 .border_color(theme.border)
                                 .text_sm()
-                                .child(TextView::markdown("handoff-note", h.note)),
+                                .child(linked::markdown("handoff-note", h.note, &places)),
                         )
                     }),
             )
