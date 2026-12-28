@@ -225,6 +225,16 @@ fn selects_text_with_the_mouse() {
     s.clear_selection();
     s.select_to(at(0, 3, true));
     assert_eq!(s.selected_text(), None);
+
+    // What tells a click from a selection: blank cells count, and so does a drag from one
+    // half of a cell to the other.
+    s.select(SelectBy::Cell, at(5, 2, false));
+    assert!(!s.has_selection());
+    s.select_to(at(5, 2, true));
+    assert!(s.has_selection());
+    assert_eq!(s.selected_text(), None);
+    s.clear_selection();
+    assert!(!s.has_selection());
 }
 
 #[test]
