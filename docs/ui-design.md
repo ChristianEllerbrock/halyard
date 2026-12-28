@@ -23,6 +23,7 @@ These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (ag
 ## Visual conventions
 - **Selection highlight:** every selected or active row uses `format::selection_bg(theme)`, the theme's primary color at 25 % opacity. That covers rail entries (Board, Graph), the selected card of the Projects view, tasks, the selected Graph row and files in the commit details. Do not use `theme.list_active`/`list_hover` or `theme.muted` for selection: they are too faint on the dark panels. A selected row shows no hover effect, so the hover color cannot hide the selection.
 - **One highlight per sidebar, tied to the middle:** a rail entry, Projects view or list row that opens a center tab is highlighted only while that tab is the one displayed (`AppModel::shows(&target)` / `center_view()`). Each center panel reports what it shows from its `set_active` and `on_removed` via `AppModel::report_view`. So with the Graph displayed, only the rail's "Graph" and the Git row that selected the Graph row are highlighted; a task lights up only while its thread is shown, a file only while it or its diff is shown. Rows inside the displayed view itself (the Graph's selected row) keep their own selection.
+- **The selected task is the one on screen:** when a task's thread or diff tab becomes the displayed center tab (clicked, left in front by a closed tab, or restored), that task is selected, so the Inspector, the Board and the Projects view agree with it; a selected commit gives way. Only the selection changes. Other tabs leave it as it is, as does a thread next to the Inspector. A task of a project that is not shown is never selected.
 
 ## Board
 - Inspired by orchestrator.inc's board. Lanes are **derived** from task state rather than stored separately:
@@ -64,6 +65,7 @@ These notes come from looking at orchestrator.inc (docs v0.13.3) and zed.dev (ag
 - With two or more tasks, the Working lane's header has two buttons: **Open all as tabs** and **Open all side by side** (`ModelEvent::OpenThreads`, `Workspace::open_threads`). Side by side, up to three threads sit in a row and up to six in two rows (`arrange::splits`); more stay tabs. The first shares its pane with the Board. Both buttons first gather all open threads next to the Board, so tabs undoes a split.
 
 ## Thread view (agent conversation)
+- Until a prompt was recorded (a queued or held task, or one that failed before that), the task's description stands where the conversation would start, in a prompt bubble and in full; the tab opens at its top.
 - A structured timeline:
   - user prompts as right-aligned bubbles
   - assistant text as markdown

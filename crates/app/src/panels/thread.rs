@@ -43,6 +43,8 @@ const DIFF_LINES: usize = 40;
 const SUBAGENT_PROMPT_LINES: usize = 4;
 /// Lines of a prompt shown before "Show more".
 const PROMPT_LINES: usize = 10;
+/// The brief's place among the items' links.
+const BRIEF_LINKS: usize = usize::MAX;
 
 enum Item {
     /// A prompt or follow-up; `open` shows all of a long one.
@@ -84,6 +86,27 @@ fn truncate(s: &str, max: usize) -> String {
         t.push('…');
         t
     }
+}
+
+/// Whether the thread shows the task's description where the conversation starts: until a
+/// prompt was recorded, which then says it.
+fn shows_brief(description: &str, has_prompt: bool) -> bool {
+    !has_prompt && !description.trim().is_empty()
+}
+
+/// The box around what the agent was asked.
+fn prompt_bubble(theme: &Theme) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .px_3()
+        .py_2()
+        .rounded_lg()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.secondary)
+        .text_color(theme.foreground)
 }
 
 /// Whether a tool line opens to show anything.
@@ -171,7 +194,10 @@ impl ThreadPanel {
         for e in model.read(cx).events(task) {
             this.push_event(e);
         }
-        this.scroll.scroll_to_bottom();
+        // A brief is read from its start.
+        if this.brief(cx).is_none() {
+            this.scroll.scroll_to_bottom();
+        }
         this.sync_enabled(window, cx);
         this.relink(cx);
         this.read_kept_note(cx);
@@ -203,10 +229,12 @@ impl ThreadPanel {
             move |this, _, ev: &ModelEvent, window, cx| {
                 match ev {
                     ModelEvent::Agent(e) if e.task_id == this.task => {
-                        let at_bottom = this.at_bottom();
+                        // The prompt that replaces the brief is followed from wherever
+                        // the brief was read.
+                        let follow = this.at_bottom() || this.brief(cx).is_some();
                         if this.push_event(e.clone()) {
                             this.relink(cx);
-                            if at_bottom {
+                            if follow {
                                 this.scroll.scroll_to_bottom();
                             }
                         }
@@ -230,6 +258,17 @@ impl ThreadPanel {
         })
         .detach();
         this
+    }
+
+    /// The task's description, while there is no conversation to show it.
+    fn brief(&self, cx: &App) -> Option<String> {
+        let has_prompt = self
+            .items_of(None)
+            .into_iter()
+            .any(|ix| matches!(self.items[ix], Item::User { .. }));
+        let model = AppModel::global(cx);
+        let description = &model.read(cx).task(self.task)?.description;
+        shows_brief(description, has_prompt).then(|| description.clone())
     }
 
     fn places(&self, cx: &App) -> Places {
@@ -294,6 +333,11 @@ impl ThreadPanel {
             if self.links.want(ix, text, state) {
                 jobs.push((ix, text.clone()));
             }
+        }
+        if let Some(brief) = self.brief(cx)
+            && self.links.want(BRIEF_LINKS, &brief, state)
+        {
+            jobs.push((BRIEF_LINKS, brief));
         }
         linked::work_out(self.places(cx), jobs, state, |this| &mut this.links, cx);
     }
@@ -1132,17 +1176,7 @@ impl ThreadPanel {
                     head(text, PROMPT_LINES)
                 };
                 let link = theme.link;
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.secondary)
-                    .text_color(theme.foreground)
+                prompt_bubble(theme)
                     .child(linked::markdown(("user", ix), shown, places))
                     .when(total > PROMPT_LINES, |d| {
                         d.child(
@@ -1426,6 +1460,10 @@ impl Render for ThreadPanel {
         let places = self.places(cx);
 
         let own = self.items_of(None);
+        let brief = self.brief(cx).map(|b| {
+            let text = self.links.shown(BRIEF_LINKS, &b).to_string();
+            prompt_bubble(&theme).child(linked::markdown("brief", text, &places))
+        });
         let list = div()
             .w_full()
             .flex()
@@ -1433,6 +1471,7 @@ impl Render for ThreadPanel {
             .gap_2()
             .px_3()
             .py_3()
+            .children(brief)
             .children(self.list(&own, &places, &theme, cx))
             .when_some(self.kept_note.clone(), |d, note| {
                 d.child(
@@ -1516,5 +1555,18 @@ impl ThreadPanel {
             None => "Thread".to_string(),
         };
         Some(name.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_brief_shows_until_a_prompt_says_it() {
+        assert!(shows_brief("Fix the login", false));
+        assert!(!shows_brief("Fix the login", true));
+        assert!(!shows_brief("", false));
+        assert!(!shows_brief(" \n", false));
     }
 }
