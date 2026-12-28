@@ -181,7 +181,8 @@ struct MergeRequest {
     reply: oneshot::Sender<bool>,
 }
 
-/// Approver that defers to the user through the UI, unless the project allows auto-merge.
+/// Approver that defers to the user through the UI, unless auto-merge is allowed for the task
+/// (by the settings of the workspace it was made in, else of its project).
 struct UiApprover {
     tx: mpsc::UnboundedSender<MergeRequest>,
     rt: Arc<Runtime>,
@@ -190,7 +191,7 @@ struct UiApprover {
 impl MergeApprover for UiApprover {
     fn approve(&self, task: &Task) -> Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
         // Read at request time, so turning the setting on or off applies to the next merge.
-        if self.rt.auto_merge(task.project_id) {
+        if self.rt.auto_merge(self.rt.settings_scope(task)) {
             return Box::pin(async { true });
         }
         let (reply, rx) = oneshot::channel();
@@ -277,6 +278,7 @@ impl AppModel {
         if let Err(e) = rt.recover(&default_db_path().with_file_name("run")) {
             tracing::error!("checking for interrupted tasks failed: {e:#}");
         }
+        rt.take_over_workspace_settings();
 
         if let Err(e) = tokio.block_on(rt.serve_credentials()) {
             tracing::error!("workers can't use credentials: {e:#}");
@@ -600,6 +602,15 @@ impl AppModel {
             Scope::Project(id) => self.project(id).map(|p| p.name.clone()),
             Scope::Workspace(id) => self.workspace(id).map(|w| w.name.clone()),
         }
+    }
+
+    /// The scope `project` is shown in: the selected workspace if it has the project, else
+    /// the project itself.
+    pub fn shown_scope(&self, project: ProjectId) -> Scope {
+        self.selected_workspace
+            .map(Scope::Workspace)
+            .filter(|w| self.scope_projects(*w).contains(&project))
+            .unwrap_or(Scope::Project(project))
     }
 
     /// The projects of a scope, in the workspace's order.
@@ -1462,35 +1473,35 @@ impl AppModel {
         self.rt.set_difficulty_model(agent, d, model)
     }
 
-    /// The AIs that may take the project's tasks (all unless the user narrowed it).
-    pub fn workers(&self, project: ProjectId) -> Vec<String> {
-        self.rt.workers(project)
+    /// The AIs that may take the scope's tasks (all unless the user narrowed it).
+    pub fn workers(&self, scope: impl Into<Scope>) -> Vec<String> {
+        self.rt.workers(scope)
     }
 
     pub fn set_worker(
         &mut self,
-        project: ProjectId,
+        scope: Scope,
         agent: &str,
         allowed: bool,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        self.rt.set_worker(project, agent, allowed)?;
+        self.rt.set_worker(scope, agent, allowed)?;
         cx.notify();
         Ok(())
     }
 
-    /// The AI the project's tasks go to unless the user names another.
-    pub fn preferred_worker(&self, project: ProjectId) -> Option<String> {
-        self.rt.preferred_worker(project)
+    /// The AI the scope's tasks go to unless the user names another.
+    pub fn preferred_worker(&self, scope: impl Into<Scope>) -> Option<String> {
+        self.rt.preferred_worker(scope)
     }
 
     pub fn set_preferred_worker(
         &mut self,
-        project: ProjectId,
+        scope: Scope,
         agent: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        self.rt.set_preferred_worker(project, agent)?;
+        self.rt.set_preferred_worker(scope, agent)?;
         cx.notify();
         Ok(())
     }
@@ -1814,43 +1825,37 @@ impl AppModel {
         async move { job.await.map_err(|e| anyhow!("diff failed: {e}"))? }
     }
 
-    /// The project's "Research project" setting.
-    pub fn research(&self, project: ProjectId) -> bool {
-        self.rt.research(project)
+    /// The scope's "Research project" setting.
+    pub fn research(&self, scope: impl Into<Scope>) -> bool {
+        self.rt.research(scope)
     }
 
-    pub fn set_research(
-        &mut self,
-        project: ProjectId,
-        on: bool,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        self.rt.set_research(project, on)?;
+    pub fn set_research(&mut self, scope: Scope, on: bool, cx: &mut Context<Self>) -> Result<()> {
+        self.rt.set_research(scope, on)?;
         // The Projects view shows the results of research projects.
         cx.emit(ModelEvent::ProjectsChanged);
         cx.notify();
         Ok(())
     }
 
-    /// The project's "Allow auto-merge when no conflicts" setting.
-    pub fn auto_merge(&self, project: ProjectId) -> bool {
-        self.rt.auto_merge(project)
+    /// The scope's "Allow auto-merge when no conflicts" setting.
+    pub fn auto_merge(&self, scope: impl Into<Scope>) -> bool {
+        self.rt.auto_merge(scope)
     }
 
-    /// Turn auto-merge on or off. Turning it on also approves the project's merges that are
-    /// waiting for the user, since they would have merged on their own.
-    pub fn set_auto_merge(
-        &mut self,
-        project: ProjectId,
-        on: bool,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        self.rt.set_auto_merge(project, on)?;
+    /// Turn auto-merge on or off. Turning it on also approves the merges of the scope's tasks
+    /// that are waiting for the user, since they would have merged on their own.
+    pub fn set_auto_merge(&mut self, scope: Scope, on: bool, cx: &mut Context<Self>) -> Result<()> {
+        self.rt.set_auto_merge(scope, on)?;
         if on {
             let waiting: Vec<TaskId> = self
                 .pending_merges
                 .keys()
-                .filter(|t| self.tasks.get(t).is_some_and(|t| t.project_id == project))
+                .filter(|t| {
+                    self.tasks
+                        .get(t)
+                        .is_some_and(|t| self.rt.settings_scope(t) == scope)
+                })
                 .copied()
                 .collect();
             for id in waiting {
@@ -1861,18 +1866,18 @@ impl AppModel {
         Ok(())
     }
 
-    /// The project's "Fast-forward when possible" setting.
-    pub fn fast_forward(&self, project: ProjectId) -> bool {
-        self.rt.fast_forward(project)
+    /// The scope's "Fast-forward when possible" setting.
+    pub fn fast_forward(&self, scope: impl Into<Scope>) -> bool {
+        self.rt.fast_forward(scope)
     }
 
     pub fn set_fast_forward(
         &mut self,
-        project: ProjectId,
+        scope: Scope,
         on: bool,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        self.rt.set_fast_forward(project, on)?;
+        self.rt.set_fast_forward(scope, on)?;
         cx.notify();
         Ok(())
     }
@@ -2002,6 +2007,77 @@ pub fn is_not_a_repo(e: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Skipping the user's approval: only as the task's own scope allows.
+    #[test]
+    fn a_merge_is_asked_for_unless_the_tasks_scope_allows_auto_merge() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let rt = Runtime::new(store.clone(), EventBus::default(), vec![]);
+        let now = chrono::Utc::now();
+        let project = Project {
+            id: ProjectId::new(),
+            name: "api".into(),
+            root: "/nowhere".into(),
+            orchestrator_agent: "claude".into(),
+            created_at: now,
+        };
+        store.upsert_project(&project).unwrap();
+        let workspace = Workspace {
+            id: WorkspaceId::new(),
+            name: "shop".into(),
+            projects: vec![project.id],
+            orchestrator_agent: "claude".into(),
+            created_at: now,
+        };
+        store.upsert_workspace(&workspace).unwrap();
+        let mut task = Task {
+            id: TaskId::new(),
+            project_id: project.id,
+            number: 1,
+            title: "t".into(),
+            description: String::new(),
+            agent: "a".into(),
+            mode: orch_core::model::AgentMode::Headless,
+            state: TaskState::Review,
+            branch: None,
+            worktree: None,
+            session_id: None,
+            depends_on: vec![],
+            result: None,
+            error: None,
+            cost_usd: None,
+            tokens: None,
+            merged_commit: None,
+            merged_from: None,
+            base: None,
+            model: None,
+            difficulty: None,
+            workspace_id: None,
+            note: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let (tx, mut asked) = mpsc::unbounded_channel();
+        let approver = UiApprover { tx, rt: rt.clone() };
+        for (in_project, in_workspace) in [(true, false), (false, true)] {
+            rt.set_auto_merge(project.id, in_project).unwrap();
+            rt.set_auto_merge(workspace.id, in_workspace).unwrap();
+            for made_in in [Some(workspace.id), None] {
+                task.workspace_id = made_in;
+                let allowed = if made_in.is_some() {
+                    in_workspace
+                } else {
+                    in_project
+                };
+                let _approval = approver.approve(&task);
+                assert_eq!(
+                    asked.try_recv().is_err(),
+                    allowed,
+                    "project {in_project}, workspace {in_workspace}, made in {made_in:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn activity_counts_working_and_waiting_tasks() {

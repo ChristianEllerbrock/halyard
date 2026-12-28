@@ -261,12 +261,13 @@ impl ProjectsView {
         if !m.projects_view_open() {
             return;
         }
+        // The results of a research project, or of a research workspace's repositories.
         let roots: Vec<_> = m
             .scope()
+            .filter(|s| m.research(*s))
             .map(|s| m.scope_projects(s))
             .unwrap_or_default()
             .into_iter()
-            .filter(|p| m.research(*p))
             .filter_map(|p| Some((p, m.project_root(p)?)))
             .collect();
         let read = cx.background_executor().spawn(async move {
@@ -294,6 +295,11 @@ impl ProjectsView {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let theme = cx.theme().clone();
+        // What was read last may be of another card.
+        let m = self.model.read(cx);
+        if !m.scope().is_some_and(|s| m.research(s)) {
+            return None;
+        }
         let shown: Vec<_> = projects
             .iter()
             .filter_map(|(p, repo)| Some((*p, repo, self.results.get(p)?)))
@@ -483,12 +489,6 @@ impl ProjectsView {
                 IconName::ChartColumn,
                 "Stats",
                 OpenTarget::Stats { project },
-            ),
-            (
-                "settings",
-                IconName::Settings,
-                "Settings",
-                OpenTarget::ProjectSettings { project },
             ),
         ];
         let label = div()

@@ -206,7 +206,10 @@ impl CodePanel {
             // Data opens as a table, if the file turns out to hold one, and the reports of
             // a research project are there to be read.
             preview: may_be_table(&path)
-                || is_markdown(&path) && AppModel::global(cx).read(cx).research(project),
+                || is_markdown(&path) && {
+                    let m = AppModel::global(cx).read(cx);
+                    m.research(m.shown_scope(project))
+                },
             table: None,
             path,
             rev,

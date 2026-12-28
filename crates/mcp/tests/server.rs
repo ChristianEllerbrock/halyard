@@ -686,8 +686,14 @@ async fn a_workspace_orchestrator_works_on_all_its_repositories() {
         })
     };
 
+    // The workspace's settings, whatever its repositories say.
+    rt.set_preferred_worker(w.id, Some("fake")).unwrap();
     let agents = json(&call(&c, "list_agents", serde_json::json!({})).await);
-    assert_eq!(agents[0]["allowed_in"], serde_json::json!(["demo", "web"]));
+    assert_eq!(
+        (&agents[0]["allowed"], &agents[0]["preferred"]),
+        (&true.into(), &true.into())
+    );
+    assert!(agents[0].get("allowed_in").is_none());
 
     // Credential sets: names and who can use them, never a value.
     let field = |value: &str| orch_runtime::credentials::FieldInput {
@@ -698,7 +704,7 @@ async fn a_workspace_orchestrator_works_on_all_its_repositories() {
     for (scope, set) in [
         (Scope::from(w.id), "staging"),
         (w.id.into(), "common"),
-        (web.id.into(), "staging"),
+        (web.id.into(), "own"),
         (other.id.into(), "elsewhere"),
     ] {
         rt.save_credential_set(scope, None, set, vec![field("very-secret")])
@@ -715,11 +721,7 @@ async fn a_workspace_orchestrator_works_on_all_its_repositories() {
     sets.sort();
     assert_eq!(
         sets,
-        [
-            r#""common" ["demo","web"]"#,
-            r#""staging" ["demo"]"#,
-            r#""staging" ["web"]"#
-        ]
+        [r#""common" ["demo","web"]"#, r#""staging" ["demo","web"]"#]
     );
 
     // The repository must be named, and be one of the workspace's.
@@ -788,6 +790,26 @@ async fn a_workspace_orchestrator_works_on_all_its_repositories() {
     assert_eq!(r.is_error, Some(true));
     let list = json(&call(&c, "list_tasks", serde_json::json!({})).await);
     assert_eq!(list.as_array().unwrap().len(), 2);
+
+    // A note taken by the workspace's orchestrator becomes a task of the workspace.
+    let note = rt
+        .add_note(
+            web.id,
+            Note {
+                kind: NoteKind::Bug,
+                title: "Login fails".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap();
+    let mut args = task(None, vec![]);
+    args["note"] = note.id.to_string().into();
+    args["start"] = false.into();
+    let taken = json(&call(&c, "create_task", args).await);
+    assert_eq!(taken["id"], note.id.to_string());
+    let stored = rt.task(note.id).unwrap();
+    assert_eq!(stored.workspace_id, Some(w.id));
+    assert_eq!(rt.settings_scope(&stored), Scope::from(w.id));
 
     call(
         &c,

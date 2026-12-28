@@ -10,7 +10,7 @@ use crate::Runtime;
 use anyhow::{Context as _, Result, anyhow, bail};
 use base64::Engine as _;
 use orch_core::bus::BusEvent;
-use orch_core::model::{ProjectId, Scope, Task, TaskId, TaskState, WorkspaceId};
+use orch_core::model::{ProjectId, Scope, Task, TaskId, TaskState, Workspace, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
@@ -78,6 +78,47 @@ struct SavedField {
     hidden: bool,
 }
 
+enum Place {
+    /// The set at this index has the same variables.
+    Same(usize),
+    /// Add it under this name.
+    New(String),
+}
+
+/// Where a repository's `set` goes among `sets`: under its own name, else one with the
+/// repository's name in it, numbered if that is taken too.
+fn place_for(sets: &[SavedSet], set: &SavedSet, repo: &str) -> Place {
+    let slug: String = repo
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "-_.".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(20)
+        .collect();
+    let vars =
+        |s: &SavedSet| -> BTreeSet<String> { s.fields.iter().map(|f| f.name.clone()).collect() };
+    let mut name = set.name.clone();
+    let mut n = 1;
+    loop {
+        match sets.iter().position(|s| s.name == name) {
+            None => return Place::New(name),
+            Some(at) if vars(&sets[at]) == vars(set) => return Place::Same(at),
+            Some(_) => {}
+        }
+        let tail = match n {
+            1 => format!("-{slug}"),
+            _ => format!("-{slug}-{n}"),
+        };
+        let head: String = set.name.chars().take(MAX_SET_NAME - tail.len()).collect();
+        name = head + &tail;
+        n += 1;
+    }
+}
+
 type FieldKey = (Scope, String, String);
 
 /// The values and who waits for them. Never saved, never printed.
@@ -127,7 +168,9 @@ impl Drop for ReplyField {
 }
 
 /// Settings key of a project's or workspace's sets, see `Scope::key`.
-const SETS: &str = "credentials";
+pub(crate) const SETS: &str = "credentials";
+
+const MAX_SET_NAME: usize = 40;
 
 /// A set name goes on a command line, so it needs no quoting.
 fn check_set_name(name: &str) -> Result<()> {
@@ -135,7 +178,7 @@ fn check_set_name(name: &str) -> Result<()> {
         bail!("Give the set a name, e.g. staging.");
     }
     let ok = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
-    if !name.chars().all(ok) || name.starts_with('-') || name.len() > 40 {
+    if !name.chars().all(ok) || name.starts_with('-') || name.len() > MAX_SET_NAME {
         bail!("The name may have letters, digits, \"-\", \"_\" and \".\", 40 at most.");
     }
     Ok(())
@@ -216,10 +259,11 @@ impl Runtime {
             let changed = self.credentials.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let sets = self.usable_credential_sets(task.project_id, task.workspace_id);
-            let Some((scope, set)) = sets.iter().find(|(_, s)| s.name == req.set) else {
+            let scope = self.settings_scope(&task);
+            let sets = self.credential_sets(scope);
+            let Some(set) = sets.iter().find(|s| s.name == req.set) else {
                 self.drop_request(task.id, &req.set);
-                let names: Vec<_> = sets.iter().map(|(_, s)| s.name.as_str()).collect();
+                let names: Vec<_> = sets.iter().map(|s| s.name.as_str()).collect();
                 return Reply::Refused(format!(
                     "there is no credential set \"{}\" (there is: {})",
                     req.set,
@@ -232,9 +276,9 @@ impl Runtime {
             };
             if set.entered() {
                 self.drop_request(task.id, &req.set);
-                return Reply::Fields(self.reply_fields(*scope, set));
+                return Reply::Fields(self.reply_fields(scope, set));
             }
-            self.set_request(task.id, Some((*scope, req.set.clone())));
+            self.set_request(task.id, Some((scope, req.set.clone())));
             if tokio::time::timeout_at(deadline, changed).await.is_err() {
                 return Reply::Waiting;
             }
@@ -291,13 +335,14 @@ impl Runtime {
     /// Tells a worker which credential sets there are and how to use them.
     pub(crate) fn credentials_note(&self, task: &Task) -> Option<String> {
         self.credentials.addr.get()?;
-        let sets = self.usable_credential_sets(task.project_id, task.workspace_id);
+        // Those of the workspace the task was made in, else of its project.
+        let sets = self.credential_sets(self.settings_scope(task));
         if sets.is_empty() {
             return None;
         }
         let list: Vec<String> = sets
             .iter()
-            .map(|(_, s)| {
+            .map(|s| {
                 let fields: Vec<_> = s.fields.iter().map(|f| f.name.as_str()).collect();
                 format!("- {}: {}", s.name, fields.join(", "))
             })
@@ -325,30 +370,55 @@ impl Runtime {
             .unwrap_or_default()
     }
 
-    /// The sets a task of `project` can use, by name, and where each belongs: the project's
-    /// own and those of its workspace. Of two with the same name, the project's own counts.
-    /// `workspace` is the one the task was made in; without it (or if the project left it),
-    /// every workspace with the project counts.
-    pub fn usable_credential_sets(
-        &self,
-        project: ProjectId,
-        workspace: Option<WorkspaceId>,
-    ) -> Vec<(Scope, CredentialSet)> {
-        let mut workspaces = self.workspaces_with(project);
-        if let Some(id) = workspace.filter(|id| workspaces.contains(id)) {
-            workspaces = vec![id];
-        }
-        let mut out: Vec<(Scope, CredentialSet)> = Vec::new();
-        for scope in std::iter::once(project.into()).chain(workspaces.into_iter().map(Scope::from))
-        {
-            for set in self.credential_sets(scope) {
-                if !out.iter().any(|(_, s)| s.name == set.name) {
-                    out.push((scope, set));
+    /// The saved sets of a new workspace: its own, plus those of its repositories. Sets with
+    /// the same name and variables become one; one whose name is taken by other variables gets
+    /// the repository's name added. Values are not copied. `None`: there are none.
+    pub(crate) fn sets_taken_over(&self, w: &Workspace) -> Result<Option<String>> {
+        let variables = |s: &SavedSet| -> BTreeSet<String> {
+            s.fields.iter().map(|f| f.name.clone()).collect()
+        };
+        let mut sets = self.saved_sets(w.id.into());
+        let own = sets.len();
+        // Where each set went: the name it had in its repository, and its place in `sets`.
+        let mut placed: Vec<(String, usize)> =
+            sets.iter().map(|s| s.name.clone()).zip(0..).collect();
+        for project in &w.projects {
+            let repo = self.project(*project)?.name;
+            for set in self.saved_sets((*project).into()) {
+                let vars = variables(&set);
+                let same = placed
+                    .iter()
+                    .find(|(name, at)| *name == set.name && variables(&sets[*at]) == vars)
+                    .map(|(_, at)| *at);
+                let name = set.name.clone();
+                let at = match same {
+                    Some(at) => at,
+                    None => match place_for(&sets, &set, &repo) {
+                        Place::Same(at) => at,
+                        Place::New(free) => {
+                            sets.push(SavedSet {
+                                name: free,
+                                fields: set.fields.clone(),
+                            });
+                            sets.len() - 1
+                        }
+                    },
+                };
+                // A value one repository hides stays hidden; the workspace's own set stays.
+                if at >= own {
+                    for field in &mut sets[at].fields {
+                        field.hidden |= set.fields.iter().any(|f| f.name == field.name && f.hidden);
+                    }
                 }
+                placed.push((name, at));
             }
         }
-        out.sort_by(|(_, a), (_, b)| a.name.cmp(&b.name));
-        out
+        sets.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(if sets.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&sets)?)
+        })
     }
 
     fn workspaces_with(&self, project: ProjectId) -> Vec<WorkspaceId> {

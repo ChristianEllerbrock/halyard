@@ -5,6 +5,9 @@ What changed for the people who use Halyard, newest build first. New entries go 
 
 ## Next build
 
+- **One settings page per workspace:** a workspace's Settings now apply to all its repositories: kind of work, workers, credentials, wrap-up and merging. Inside a workspace the repositories' own settings can't be opened and have no effect; they still apply when you work on a repository on its own.
+- **What your workspaces took over:** each was filled once from its repositories' settings. Auto-merge and research are on only if they were on in all of them, fast-forward is off if it was off in any, and the allowed AIs are those every repository allowed (if none, those of the first). Please check auto-merge if you relied on it in one repository.
+- **Enter credentials again in the workspace:** the names of your credential sets were copied there, but not their values. Sets with the same name and different variables got the repository's name added.
 - **Navigation rail:** a slim bar of icons at the left edge of the window opens Projects, Board, Graph, Stats and Settings. A number on Board shows how many tasks wait for you.
 - **Projects view:** replaces the Project panel and its menu. It opens beside the bar and shows a card for every project and workspace, those with something going on first, with how many tasks are being worked on or wait for you and whether the orchestrator runs. Click a card to switch to it. Each card lists its repositories. The selected one also holds research results and the tasks that are being worked on or need you. Drag its right edge to change the width; press Projects again to close it.
 - **Branches in the Graph:** the branch menu of the Project panel is gone. Switch branches in the Graph by double-clicking a branch label or right-clicking a commit, and create one with "Create branch here".

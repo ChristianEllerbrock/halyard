@@ -300,6 +300,24 @@ impl Store {
         Ok(())
     }
 
+    /// Set (or with `None` remove) several settings at once: all of them or none.
+    pub fn set_settings(&self, values: &[(String, Option<String>)]) -> StoreResult<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        for (key, value) in values {
+            match value {
+                Some(v) => tx.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key, v],
+                )?,
+                None => tx.execute("DELETE FROM settings WHERE key = ?1", params![key])?,
+            };
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn upsert_project(&self, project: &Project) -> StoreResult<()> {
         self.lock().execute(
             "INSERT INTO projects (id, name, root, orchestrator_agent, created_at)

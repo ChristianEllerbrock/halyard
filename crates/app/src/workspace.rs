@@ -102,6 +102,11 @@ pub struct Workspace {
     closers: HashMap<PanelId, RemoveTab>,
 }
 
+/// Whether the tab is the settings of a single project.
+fn is_project_settings(view: &Arc<dyn PanelView>) -> bool {
+    view.view().downcast::<ProjectSettingsPanel>().is_ok()
+}
+
 /// The center's splits in which at least two slots hold one of `panes`, with their slot counts.
 fn splits_with(area: &DockArea, panes: &[PanelId]) -> Vec<(NodeId, usize)> {
     let mut found = Vec::new();
@@ -476,6 +481,14 @@ impl Workspace {
             self.select_tab(self.board, window, cx);
             return;
         }
+        // Within a workspace only its own settings count, and only they are shown.
+        if let OpenTarget::ProjectSettings { project } = target
+            && let Scope::Workspace(workspace) = self.model.read(cx).shown_scope(project)
+        {
+            let settings = OpenTarget::WorkspaceSettings { workspace };
+            self.open_target(settings, window, cx);
+            return;
+        }
         if let OpenTarget::WorkspaceSettings { workspace } = target {
             self.model
                 .update(cx, |m, cx| m.select_scope(workspace.into(), cx));
@@ -819,7 +832,16 @@ impl Workspace {
         // A workspace deleted since: its projects' tabs are sorted out by `sync_project`.
         if self.shown_project.is_some() && workspace.is_some() == saved.shown_workspace.is_some() {
             let m = model.read(cx);
-            self.shown = m.scope().map(|s| (s, m.scope_projects(s)));
+            // A layout from before may have a project's settings open in a workspace:
+            // then `sync_project` has to sort the tabs.
+            let out_of_place = workspace.is_some()
+                && self.owned.iter().any(|(id, tab)| {
+                    is_project_settings(&tab.view) && self.dock.read(cx).panel(*id).is_some()
+                });
+            self.shown = m
+                .scope()
+                .filter(|_| !out_of_place)
+                .map(|s| (s, m.scope_projects(s)));
             self.shown_project = m.selected_project();
         }
         // A Graph rebuilt in a side dock may have reported its view already: tell it where
@@ -1054,8 +1076,11 @@ impl Workspace {
             self.error = None;
         }
         self.shown = shown;
-        let visible = |owner: Scope| {
-            owner == scope || matches!(owner, Scope::Project(p) if projects.contains(&p))
+        // A project's settings are for the project on its own: not shown in a workspace.
+        let visible = |tab: &OwnedTab| {
+            tab.owner == scope
+                || !is_project_settings(&tab.view)
+                    && matches!(tab.owner, Scope::Project(p) if projects.contains(&p))
         };
 
         // Every tab in the center and bottom, and each tab group's active one. Of the right
@@ -1091,6 +1116,15 @@ impl Workspace {
             (ids, actives)
         };
         in_dock.extend(at_side);
+        // They may have been dragged to a side dock: take them out of there too.
+        for (id, placement) in self.project_settings_at_sides(cx) {
+            if let Some(tab) = self.owned.get_mut(&id) {
+                tab.placement = placement;
+                if !in_dock.contains(&id) {
+                    in_dock.push(id);
+                }
+            }
+        }
         // Forget tabs the user closed (neither in the dock nor stashed).
         let stashed: Vec<PanelId> = self.stashed.values().flat_map(|s| s.tabs.clone()).collect();
         self.owned
@@ -1100,7 +1134,7 @@ impl Workspace {
         let leaving: Vec<PanelId> = in_dock
             .iter()
             .copied()
-            .filter(|id| self.owned.get(id).is_some_and(|t| !visible(t.owner)))
+            .filter(|id| self.owned.get(id).is_some_and(|t| !visible(t)))
             .collect();
         for id in &leaving {
             let tab = &self.owned[id];
@@ -1117,9 +1151,17 @@ impl Workspace {
         let mut back = Stash::default();
         let owners = projects.iter().copied().map(Scope::Project);
         for owner in std::iter::once(scope).chain(owners) {
-            if let Some(stash) = self.stashed.remove(&owner) {
-                back.tabs.extend(stash.tabs);
-                back.active.extend(stash.active);
+            if let Some(mut stash) = self.stashed.remove(&owner) {
+                let shows = |id: &PanelId| self.owned.get(id).is_none_or(visible);
+                let (tabs, kept): (Vec<_>, Vec<_>) = stash.tabs.into_iter().partition(shows);
+                let (active, kept_active) = stash.active.into_iter().partition::<Vec<_>, _>(shows);
+                back.tabs.extend(tabs);
+                back.active.extend(active);
+                if !kept.is_empty() {
+                    stash.tabs = kept;
+                    stash.active = kept_active;
+                    self.stashed.insert(owner, stash);
+                }
             }
         }
         for id in &back.tabs {
@@ -1164,6 +1206,23 @@ impl Workspace {
             self.select_tab(show, window, cx);
         }
         self.schedule_save(cx);
+    }
+
+    /// The project settings tabs in the side docks, with where they are.
+    fn project_settings_at_sides(&self, cx: &Context<Self>) -> Vec<(PanelId, DockPlacement)> {
+        let area = self.dock.read(cx);
+        let mut found = Vec::new();
+        for placement in [DockPlacement::Left, DockPlacement::Right] {
+            let Some(tree) = area.layout(placement) else {
+                continue;
+            };
+            for id in tree.panels() {
+                if area.panel(id).is_some_and(is_project_settings) {
+                    found.push((id, placement));
+                }
+            }
+        }
+        found
     }
 
     /// A Graph docked at a side shows the selected project (the center and bottom tabs are

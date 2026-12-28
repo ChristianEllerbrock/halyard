@@ -4,6 +4,7 @@ use orch_core::bus::EventBus;
 use orch_core::model::*;
 use orch_core::store::Store;
 use orch_git::{MergeOutcome, Repo, SwitchTo};
+use orch_runtime::credentials::FieldInput;
 use orch_runtime::{NewTask, Runtime};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -1166,9 +1167,13 @@ fn research_rules_reach_the_orchestrator_of_research_projects_only() {
 
     let alone = rt.session_context(web.id).unwrap();
     assert!(alone.starts_with("This is a research project."), "{alone}");
+    // A repository's setting says nothing about the workspace, and the other way round.
+    assert_eq!(rt.session_context(shop.id), None);
+    rt.set_research(shop.id, true).unwrap();
+    assert_eq!(rt.session_context(api.id), None);
     let joined = rt.session_context(shop.id).unwrap();
     assert!(
-        joined.starts_with("Research projects in this workspace: web."),
+        joined.starts_with("Research projects in this workspace: api, web."),
         "{joined}"
     );
 
@@ -1199,4 +1204,296 @@ async fn workers_of_a_research_project_get_its_rules() {
     }
     rt.remove_project(p.id, false).unwrap();
     assert!(!rt.research(p.id), "the setting is removed");
+}
+
+/// A task of `repo` made in the workspace `w`.
+fn in_workspace(rt: &Runtime, repo: ProjectId, w: WorkspaceId, agent: &str) -> Task {
+    let new = NewTask {
+        workspace: Some(w),
+        ..new_task(agent, "x", vec![])
+    };
+    rt.create_task(repo, new).unwrap()
+}
+
+#[test]
+fn a_task_follows_the_settings_of_where_it_was_made() {
+    let (rt, api, web, mut w) = shop(vec![fake_agent("a", "", true)]);
+    let (ws, alone) = (Scope::Workspace(w.id), Scope::Project(api.id));
+    let t = in_workspace(&rt, api.id, w.id, "a");
+    assert_eq!(rt.settings_scope(&t), ws);
+    let own = rt.create_task(api.id, new_task("a", "y", vec![])).unwrap();
+    assert_eq!(rt.settings_scope(&own), alone, "a single project's task");
+    // The repository is taken out of the workspace, then the workspace is deleted.
+    w.projects = vec![web.id];
+    rt.save_workspace(w.clone()).unwrap();
+    assert_eq!(rt.settings_scope(&t), alone);
+    w.projects = vec![web.id, api.id];
+    rt.save_workspace(w.clone()).unwrap();
+    assert_eq!(rt.settings_scope(&t), ws);
+    rt.remove_workspace(w.id).unwrap();
+    assert_eq!(rt.settings_scope(&t), alone);
+}
+
+#[test]
+fn auto_merge_of_a_workspace_and_of_its_repositories_are_apart() {
+    let (rt, api, _, w) = shop(vec![fake_agent("a", "", true)]);
+    let t = in_workspace(&rt, api.id, w.id, "a");
+    let own = rt.create_task(api.id, new_task("a", "y", vec![])).unwrap();
+    let merges = |t: &Task| rt.auto_merge(rt.settings_scope(t));
+
+    rt.set_auto_merge(api.id, true).unwrap();
+    assert!(!merges(&t), "the repository's setting does not count");
+    assert!(merges(&own));
+    rt.set_auto_merge(api.id, false).unwrap();
+    rt.set_auto_merge(w.id, true).unwrap();
+    assert!(merges(&t));
+    assert!(!merges(&own), "nor the workspace's for the project's own");
+}
+
+#[test]
+fn create_task_checks_the_ais_of_where_the_task_is_made() {
+    let agents = vec![fake_agent("a", "", true), fake_agent("b", "", true)];
+    let (rt, api, _, w) = shop(agents);
+    rt.set_worker(api.id, "b", false).unwrap();
+    rt.set_worker(w.id, "a", false).unwrap();
+    let new = |agent: &str, workspace| NewTask {
+        workspace,
+        ..new_task(agent, "x", vec![])
+    };
+
+    // Allowed in the workspace, not in the project.
+    assert!(rt.create_task(api.id, new("b", Some(w.id))).is_ok());
+    let err = rt.create_task(api.id, new("b", None)).unwrap_err();
+    assert!(
+        err.to_string().contains("this project). Allowed: a"),
+        "{err}"
+    );
+    // And the reverse.
+    assert!(rt.create_task(api.id, new("a", None)).is_ok());
+    let err = rt.create_task(api.id, new("a", Some(w.id))).unwrap_err();
+    assert!(
+        err.to_string().contains("this workspace). Allowed: b"),
+        "{err}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workspace_task_runs_and_merges_by_the_workspace_settings() {
+    let body = r#"echo "$ALL" > args.txt"#;
+    let (rt, api, _, w) = shop(vec![fake_agent("a", body, true)]);
+    rt.set_research(w.id, true).unwrap();
+    rt.set_fast_forward(api.id, false).unwrap();
+    let t = in_workspace(&rt, api.id, w.id, "a");
+    rt.start_task(t.id).unwrap();
+    let t = rt.wait_for(&[t.id], WAIT).await.unwrap().remove(0);
+    let args = fs::read_to_string(t.worktree.unwrap().join("args.txt")).unwrap();
+    assert!(args.contains("This is a research project"), "{args}");
+    rt.merge_task(t.id).unwrap();
+    // Fast-forwarded: the workspace allows it, whatever the repository says.
+    let repo = Repo::open(&api.root).unwrap();
+    let head = repo.head_commit().unwrap();
+    assert_eq!(rt.task(t.id).unwrap().merged_commit, Some(head));
+    let parents = Command::new("git")
+        .arg("-C")
+        .arg(&api.root)
+        .args(["rev-list", "--parents", "-n1", "HEAD"])
+        .output()
+        .unwrap();
+    let parents = String::from_utf8(parents.stdout).unwrap();
+    assert_eq!(parents.split_whitespace().count(), 2, "no merge commit");
+}
+
+#[test]
+fn a_note_becomes_a_task_of_the_workspace() {
+    let (rt, api, _, w) = shop(vec![fake_agent("a", "", true)]);
+    let note = Note {
+        kind: NoteKind::Bug,
+        title: "Login fails".into(),
+        text: String::new(),
+    };
+    let n = rt.add_note(api.id, note).unwrap();
+    let new = NewTask {
+        workspace: Some(w.id),
+        note: Some(n.id),
+        ..new_task("a", "Brief", vec![])
+    };
+    let t = rt.create_task(api.id, new).unwrap();
+    assert_eq!(t.id, n.id);
+    let stored = rt.task(t.id).unwrap();
+    assert_eq!(stored.workspace_id, Some(w.id));
+    assert_eq!(rt.settings_scope(&stored), w.id.into());
+}
+
+/// A workspace of `repos` as one from before workspaces had settings: saved, nothing taken
+/// over yet.
+fn old_workspace(rt: &Runtime, repos: &[&Project]) -> Workspace {
+    let w = Workspace {
+        id: WorkspaceId::new(),
+        name: "old".into(),
+        projects: repos.iter().map(|p| p.id).collect(),
+        orchestrator_agent: "claude".into(),
+        created_at: chrono::Utc::now(),
+    };
+    rt.store().upsert_workspace(&w).unwrap();
+    w
+}
+
+/// Three AIs and the projects "api" and "web".
+fn two_repos() -> (Arc<Runtime>, Project, Project) {
+    let agents = ["a", "b", "c"].map(|n| fake_agent(n, "", true)).into();
+    let (rt, api, web, w) = shop(agents);
+    rt.remove_workspace(w.id).unwrap();
+    (rt, api, web)
+}
+
+#[test]
+fn a_workspace_takes_over_what_all_its_repositories_agree_on() {
+    let (rt, api, web) = two_repos();
+    // Only one of them merges on its own, only one is for research, one never fast-forwards.
+    rt.set_auto_merge(api.id, true).unwrap();
+    rt.set_research(api.id, true).unwrap();
+    rt.set_fast_forward(web.id, false).unwrap();
+    rt.set_worker(api.id, "c", false).unwrap();
+    rt.set_worker(web.id, "a", false).unwrap();
+    rt.set_preferred_worker(api.id, Some("b")).unwrap();
+    rt.set_preferred_worker(web.id, Some("b")).unwrap();
+    let w = old_workspace(&rt, &[&api, &web]);
+    rt.take_over_workspace_settings();
+    assert!(!rt.auto_merge(w.id));
+    assert!(!rt.research(w.id));
+    assert!(!rt.fast_forward(w.id));
+    assert_eq!(rt.workers(w.id), ["b"]);
+    assert_eq!(rt.preferred_worker(w.id).as_deref(), Some("b"));
+    // The repositories keep their own.
+    assert_eq!(rt.workers(api.id), ["a", "b"]);
+    assert!(rt.auto_merge(api.id));
+
+    // All agree now; no AI is allowed in both, and they prefer different ones.
+    rt.set_auto_merge(web.id, true).unwrap();
+    rt.set_research(web.id, true).unwrap();
+    rt.set_fast_forward(web.id, true).unwrap();
+    rt.set_worker(api.id, "c", true).unwrap();
+    rt.set_worker(api.id, "b", false).unwrap();
+    rt.set_worker(api.id, "c", false).unwrap();
+    rt.set_worker(web.id, "a", true).unwrap();
+    rt.set_worker(web.id, "a", false).unwrap();
+    let w = old_workspace(&rt, &[&api, &web]);
+    rt.take_over_workspace_settings();
+    assert!(rt.auto_merge(w.id));
+    assert!(rt.research(w.id));
+    assert!(rt.fast_forward(w.id));
+    assert_eq!(rt.workers(w.id), ["a"], "those of the first repository");
+    assert_eq!(rt.preferred_worker(w.id), None);
+}
+
+#[test]
+fn settings_are_taken_over_once_and_later_changes_stay() {
+    let (rt, api, web) = two_repos();
+    for p in [&api, &web] {
+        rt.set_auto_merge(p.id, true).unwrap();
+    }
+    // A new workspace takes them over at once.
+    let mut w = rt
+        .save_workspace(Workspace {
+            id: WorkspaceId::new(),
+            name: "new".into(),
+            projects: vec![api.id, web.id],
+            orchestrator_agent: "claude".into(),
+            created_at: chrono::Utc::now(),
+        })
+        .unwrap();
+    assert!(rt.auto_merge(w.id));
+    assert_eq!(
+        rt.setting(&Scope::from(w.id).key("workers")),
+        None,
+        "all AIs"
+    );
+
+    rt.set_auto_merge(w.id, false).unwrap();
+    rt.set_worker(w.id, "c", false).unwrap();
+    rt.take_over_workspace_settings();
+    w.name = "renamed".into();
+    rt.save_workspace(w.clone()).unwrap();
+    assert!(!rt.auto_merge(w.id));
+    assert_eq!(rt.workers(w.id), ["a", "b"]);
+
+    // A repository added later follows the workspace.
+    w.projects = vec![api.id];
+    rt.save_workspace(w.clone()).unwrap();
+    w.projects = vec![api.id, web.id];
+    rt.save_workspace(w.clone()).unwrap();
+    assert!(!rt.auto_merge(w.id));
+
+    // Deleting it removes all of its settings.
+    rt.set_research(w.id, true).unwrap();
+    rt.set_fast_forward(w.id, false).unwrap();
+    rt.set_preferred_worker(w.id, Some("a")).unwrap();
+    rt.set_auto_merge(w.id, true).unwrap();
+    rt.remove_workspace(w.id).unwrap();
+    for name in [
+        "auto_merge",
+        "research",
+        "fast_forward",
+        "workers",
+        "preferred_worker",
+        "settings_taken_over",
+    ] {
+        assert_eq!(rt.setting(&Scope::from(w.id).key(name)), None, "{name}");
+    }
+}
+
+#[test]
+fn a_workspace_takes_over_the_names_of_credential_sets() {
+    let (rt, api, web) = two_repos();
+    let fields = |names: &[&str]| -> Vec<FieldInput> {
+        names
+            .iter()
+            .map(|n| FieldInput {
+                name: n.to_string(),
+                hidden: true,
+                value: Some("secret-value".to_string().into()),
+            })
+            .collect()
+    };
+    let save = |scope: Scope, set: &str, vars: &[&str]| {
+        rt.save_credential_set(scope, None, set, fields(vars))
+            .unwrap()
+    };
+    save(api.id.into(), "same", &["USER", "PASS"]);
+    save(web.id.into(), "same", &["PASS", "USER"]);
+    save(api.id.into(), "staging", &["API_PASS"]);
+    save(web.id.into(), "staging", &["WEB_PASS"]);
+    save(web.id.into(), "kept", &["OTHER"]);
+    let w = old_workspace(&rt, &[&api, &web]);
+    save(w.id.into(), "kept", &["MINE"]);
+    rt.take_over_workspace_settings();
+
+    let sets: Vec<(String, Vec<String>)> = rt
+        .credential_sets(w.id)
+        .into_iter()
+        .map(|s| (s.name, s.fields.into_iter().map(|f| f.name).collect()))
+        .collect();
+    let set = |name: &str, vars: &[&str]| {
+        let vars = vars.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        (name.to_string(), vars)
+    };
+    assert_eq!(
+        sets,
+        [
+            set("kept", &["MINE"]),
+            set("kept-web", &["OTHER"]),
+            set("same", &["USER", "PASS"]),
+            set("staging", &["API_PASS"]),
+            set("staging-web", &["WEB_PASS"]),
+        ]
+    );
+    // No value was copied; the repositories keep their sets.
+    let copied = rt.credential_sets(w.id);
+    assert!(
+        copied
+            .iter()
+            .filter(|s| s.name != "kept")
+            .all(|s| !s.entered())
+    );
+    assert_eq!(rt.credential_sets(web.id).len(), 3);
 }

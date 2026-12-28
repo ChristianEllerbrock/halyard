@@ -15,6 +15,7 @@ mod history;
 mod inspector;
 mod project_settings;
 mod rebase;
+mod scope_settings;
 mod settings;
 mod stats;
 mod terminal;
