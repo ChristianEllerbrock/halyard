@@ -152,7 +152,6 @@ gpui_kit::assets::icon_assets!(
         PowerOff,
         ListOrdered,
         Laptop,
-        Layers,
         List,
         ListTodo,
         ListTree,

@@ -568,13 +568,6 @@ impl Runtime {
         Ok(())
     }
 
-    /// The project or workspace was removed.
-    pub(crate) fn remove_credentials_of(&self, scope: Scope) {
-        let _ = self.set_setting(&scope.key(SETS), None);
-        self.drop_values(scope, None);
-        self.credentials_changed();
-    }
-
     /// The values entered for `from` are `to`'s now.
     pub(crate) fn move_values(&self, from: Scope, to: Scope) {
         let mut values = self.credentials.values.lock().expect("values lock");

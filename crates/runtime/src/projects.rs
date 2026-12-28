@@ -16,8 +16,8 @@ use orch_core::model::{Project, ProjectId, Scope, Task, Workspace, WorkspaceId};
 use orch_core::store::Change;
 use std::path::Path;
 
-/// The settings that go along when a repository joins or leaves (credential sets: names only,
-/// values are handled apart).
+/// Everything saved under a scope's keys: what goes along when a repository joins or leaves
+/// (credential sets: names only, values are handled apart), and what is removed with the scope.
 const COPIED: [&str; 9] = [
     WORKERS,
     PREFERRED_WORKER,
@@ -313,6 +313,7 @@ impl Runtime {
             workspace: Some(&w),
             deleted: &gone.workspaces,
             settings: &settings,
+            ..Change::default()
         })?;
         for p in left {
             self.drop_values(p.into(), None);
@@ -383,6 +384,7 @@ impl Runtime {
                 workspace: Some(&w),
                 deleted: &gone.workspaces,
                 settings: &settings,
+                ..Change::default()
             })
             .map_err(|e| anyhow!("the repositories were not added: {e}"))?;
         self.move_values(from, to);
@@ -423,8 +425,8 @@ impl Runtime {
 /// Settings to write, see [`Change::settings`].
 pub(crate) type SettingsWrites = Vec<(String, Option<String>)>;
 
-/// The writes that delete a workspace's settings.
-fn removed_settings(scope: Scope) -> impl Iterator<Item = (String, Option<String>)> {
+/// The writes that delete a scope's settings.
+pub(crate) fn removed_settings(scope: Scope) -> impl Iterator<Item = (String, Option<String>)> {
     COPIED
         .iter()
         .chain([&TAKEN_OVER])

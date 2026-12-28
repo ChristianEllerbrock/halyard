@@ -157,27 +157,36 @@ impl ProjectSettingsPanel {
         .child(div().text_sm().text_color(muted).child(about))
     }
 
-    /// Removing the project, or splitting it into one project per repository.
+    /// Removing the project; one with several repositories can also be split into one
+    /// project per repository.
     fn removal(&self, cx: &App) -> Div {
-        let projects = self.model.read(cx).scope_projects(self.scope);
-        let button = Button::new("remove-project").small().outline();
-        let button = match (self.scope, projects.as_slice()) {
-            (Scope::Workspace(id), [_, _, ..]) => button
-                .label("Split into single projects\u{2026}")
-                .on_click(move |_, window, cx| crate::workspace_dialogs::ask_split(id, window, cx)),
-            (_, projects) => {
-                let project = projects.first().copied();
-                button
-                    .label("Remove project\u{2026}")
-                    .on_click(move |_, _, cx| {
-                        if let Some(p) = project {
-                            AppModel::global(cx)
-                                .update(cx, |_, cx| cx.emit(ModelEvent::AskRemoveProject(p)));
-                        }
-                    })
-            }
+        let scope = self.scope;
+        let remove = Button::new("remove-project")
+            .small()
+            .outline()
+            .label("Remove project\u{2026}")
+            .on_click(move |_, _, cx| {
+                AppModel::global(cx)
+                    .update(cx, |_, cx| cx.emit(ModelEvent::AskRemoveProject(scope)));
+            });
+        let split = match scope {
+            Scope::Workspace(id) if self.model.read(cx).several(scope) => Some(
+                Button::new("split-project")
+                    .small()
+                    .outline()
+                    .label("Split into single projects\u{2026}")
+                    .on_click(move |_, window, cx| {
+                        crate::workspace_dialogs::ask_split(id, window, cx)
+                    }),
+            ),
+            _ => None,
         };
-        div().flex().flex_row().child(button)
+        div()
+            .flex()
+            .flex_row()
+            .gap_2()
+            .child(remove)
+            .children(split)
     }
 }
 

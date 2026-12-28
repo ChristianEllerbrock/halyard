@@ -250,7 +250,7 @@ impl Workspace {
                 ModelEvent::ShowInspector => {
                     this.select_tab(this.inspector, window, cx);
                 }
-                ModelEvent::AskRemoveProject(p) => this.ask_remove_project(*p, window, cx),
+                ModelEvent::AskRemoveProject(s) => this.ask_remove_project(*s, window, cx),
                 ModelEvent::AskInitRepo(path) => this.ask_init_repo(path.clone(), window, cx),
                 ModelEvent::ProjectRemoved(p) => {
                     this.preview.remove(p);
@@ -1505,71 +1505,86 @@ impl Workspace {
         });
     }
 
-    /// "Remove project…", for one with a single repository: confirm, then remove it from
-    /// Halyard.
-    fn ask_remove_project(
-        &mut self,
-        project: ProjectId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// "Remove project…": confirm, then remove it from Halyard, with all its repositories.
+    fn ask_remove_project(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
         let model = self.model.read(cx);
-        // The project may be a `Workspace` that has this one repository left.
-        let scope = model.shown_scope(project);
-        if model.project(project).is_none() || model.several(scope) {
-            return;
-        }
         let Some(name) = model.scope_name(scope) else {
             return;
         };
-        let tasks = model.tasks_of(project);
-        let count = tasks.len();
-        let running: Vec<String> = tasks
-            .iter()
-            .filter(|t| t.state == orch_core::model::TaskState::Running)
-            .map(|t| t.title.clone())
-            .collect();
-        let unmerged = model.unmerged_branches(project);
-        let orchestrator =
-            model.orchestrator_alive(project.into(), cx) || model.orchestrator_alive(scope, cx);
-        let beside = model.running_beside(scope, &[project], cx);
-        let mut blockers = Vec::new();
-        if orchestrator {
-            blockers.push(
-                "Its orchestrator is still running. Quit it in its terminal tab first.".to_string(),
+        let projects = model.scope_projects(scope);
+        let several = projects.len() > 1;
+        // A repository another project has too stays (old data).
+        let (whole, gone, stay) = match scope {
+            Scope::Workspace(id) => {
+                let (gone, stay) = model.removal_of(id);
+                ((several || !stay.is_empty()).then_some(id), gone, stay)
+            }
+            Scope::Project(_) => (None, projects.clone(), Vec::new()),
+        };
+        let Some(&first) = projects.first() else {
+            return;
+        };
+        let repo_name = |p: ProjectId| {
+            model
+                .project(p)
+                .map(|p| orch_runtime::folder_name(&p.root))
+                .unwrap_or_default()
+        };
+        let mut count = 0;
+        let mut running = Vec::new();
+        let mut unmerged = Vec::new();
+        for &p in &projects {
+            let tasks = model.tasks_of(p);
+            running.extend(
+                tasks
+                    .iter()
+                    .filter(|t| t.state == TaskState::Running)
+                    .map(|t| match several {
+                        true => format!("{}: {}", repo_name(p), t.title),
+                        false => t.title.clone(),
+                    }),
             );
+            if gone.contains(&p) {
+                count += tasks.len();
+                unmerged.extend(
+                    model
+                        .unmerged_branches(p)
+                        .into_iter()
+                        .map(|(title, branch)| (several.then(|| repo_name(p)), title, branch)),
+                );
+            }
         }
-        if let Some(other) = beside.filter(|_| !orchestrator) {
-            blockers.push(format!(
-                "The orchestrator of {other} is still running and works on this repository too. \
-                 Quit it in its terminal tab first."
-            ));
-        }
-        if !running.is_empty() {
-            blockers.push(format!(
-                "These tasks are still running; cancel them first: {}.",
-                running.join(", ")
-            ));
-        }
+        let orchestrator = model.orchestrator_alive(scope, cx)
+            || projects
+                .iter()
+                .any(|p| model.orchestrator_alive((*p).into(), cx));
+        let beside = model
+            .running_beside(scope, &projects, cx)
+            .filter(|_| !orchestrator);
+        let blockers = removal_blockers(orchestrator, beside.as_deref(), &running, several);
+        let names = |list: &[ProjectId]| list.iter().map(|p| repo_name(*p)).collect::<Vec<_>>();
+        let about = match whole {
+            Some(_) => removal_of_several(&names(&gone), &names(&stay), count),
+            None => removal_of_one(count),
+        };
+        let cleans = !gone.is_empty();
         let clean = Rc::new(Cell::new(true));
         let this = cx.entity().downgrade();
         let model = self.model.clone();
-        let tasks_text = match count {
-            0 => "It has no tasks.".to_string(),
-            1 => "Its task and the task's thread are deleted from Halyard.".to_string(),
-            n => format!("Its {n} tasks and their threads are deleted from Halyard."),
-        };
         window.open_alert_dialog(cx, move |alert, _, cx| {
             let theme = cx.theme().clone();
             let blocked = !blockers.is_empty();
-            let mut body = div().flex().flex_col().gap_2().text_sm().child(format!(
-                "{tasks_text} The folder, its files and its git history are not touched."
-            ));
+            let mut body = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .text_sm()
+                .child(about.clone());
             if blocked {
                 for b in &blockers {
                     body = body.child(div().text_color(theme.danger).child(b.clone()));
                 }
-            } else {
+            } else if cleans {
                 let c = clean.clone();
                 body = body.child(
                     Checkbox::new("remove-clean-git")
@@ -1588,12 +1603,13 @@ impl Workspace {
                         .pl_6()
                         .text_color(theme.warning)
                         .child("These branches were never merged; their work is deleted:");
-                    for (title, branch) in &unmerged {
+                    for (repo, title, branch) in &unmerged {
                         list = list.child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .gap_2()
+                                .children(repo.clone().map(|r| div().child(r)))
                                 .child(
                                     div()
                                         .font_family(theme.mono_font_family.clone())
@@ -1621,8 +1637,10 @@ impl Workspace {
                     .ok_text("Remove project")
                     .ok_variant(ButtonVariant::Danger)
                     .on_ok(move |_, window, cx| {
-                        let res =
-                            model.update(cx, |m, cx| m.remove_project(project, clean.get(), cx));
+                        let res = model.update(cx, |m, cx| match whole {
+                            Some(id) => m.remove_with_repositories(id, clean.get(), cx),
+                            None => m.remove_project(first, clean.get(), cx),
+                        });
                         let _ = this.update(cx, |this, cx| {
                             this.error = match res {
                                 Ok(problems) if problems.is_empty() => None,
@@ -2334,9 +2352,114 @@ fn type_line(term: &Entity<TerminalPanel>, text: &str, cx: &mut Context<Workspac
     .detach();
 }
 
+/// What the removal dialog says of a project with one repository.
+fn removal_of_one(tasks: usize) -> String {
+    let tasks = match tasks {
+        0 => "It has no tasks.".to_string(),
+        1 => "Its task and the task's thread are deleted from Halyard.".to_string(),
+        n => format!("Its {n} tasks and their threads are deleted from Halyard."),
+    };
+    format!("{tasks} The folder, its files and its git history are not touched.")
+}
+
+/// What it says of a project with several: the repositories that are removed with it, those
+/// that `stay` as another project has them too, and the tasks of the removed ones.
+fn removal_of_several(gone: &[String], stay: &[String], tasks: usize) -> String {
+    let mut text = Vec::new();
+    match gone {
+        [] => {}
+        [one] => text.push(format!("Its repository {one} is removed with it.")),
+        [first @ .., last] => text.push(format!(
+            "Its repositories {} and {last} are removed with it.",
+            first.join(", ")
+        )),
+    }
+    match stay {
+        [] => {}
+        [one] => text.push(format!(
+            "{one} and its tasks stay, as another project has it too."
+        )),
+        many => text.push(format!(
+            "{} and their tasks stay, as other projects have them too.",
+            many.join(", ")
+        )),
+    }
+    if !gone.is_empty() {
+        text.push(match tasks {
+            0 => "There are no tasks to delete.".to_string(),
+            1 => "One task and its thread are deleted from Halyard.".to_string(),
+            n => format!("{n} tasks and their threads are deleted from Halyard."),
+        });
+    }
+    text.push("No folder, file or git history is touched.".to_string());
+    text.join(" ")
+}
+
+/// Why the project can't be removed now; empty if it can.
+fn removal_blockers(
+    orchestrator: bool,
+    beside: Option<&str>,
+    running: &[String],
+    several: bool,
+) -> Vec<String> {
+    let mut blockers = Vec::new();
+    if orchestrator {
+        blockers.push(
+            "Its orchestrator is still running. Quit it in its terminal tab first.".to_string(),
+        );
+    }
+    if let Some(other) = beside {
+        let on = if several {
+            "one of these repositories"
+        } else {
+            "this repository"
+        };
+        blockers.push(format!(
+            "The orchestrator of {other} is still running and works on {on} too. Quit it in its \
+             terminal tab first."
+        ));
+    }
+    if !running.is_empty() {
+        blockers.push(format!(
+            "These tasks are still running; cancel them first: {}.",
+            running.join(", ")
+        ));
+    }
+    blockers
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_several_repositories_says_which_go_and_which_stay() {
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            removal_of_several(&names(&["api", "web", "docs"]), &[], 2),
+            "Its repositories api, web and docs are removed with it. 2 tasks and their threads \
+             are deleted from Halyard. No folder, file or git history is touched."
+        );
+        let shared = removal_of_several(&names(&["api"]), &names(&["web"]), 1);
+        assert!(
+            shared.starts_with("Its repository api is removed with it. web and its tasks stay")
+        );
+        let none = removal_of_several(&[], &names(&["api", "web"]), 0);
+        assert!(
+            !none.contains("removed") && !none.contains("deleted"),
+            "{none}"
+        );
+    }
+
+    #[test]
+    fn a_removal_is_blocked_by_orchestrators_and_running_tasks() {
+        assert!(removal_blockers(false, None, &[], true).is_empty());
+        let all = removal_blockers(true, Some("shop"), &["api: x".into()], true);
+        assert_eq!(all.len(), 3);
+        assert!(all[1].contains("shop") && all[1].contains("one of these repositories"));
+        assert!(all[2].contains("api: x"));
+        assert!(removal_blockers(false, Some("shop"), &[], false)[0].contains("this repository"));
+    }
 
     #[test]
     fn a_scopes_own_tabs_show_only_there() {
