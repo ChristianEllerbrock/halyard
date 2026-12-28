@@ -84,7 +84,7 @@ pub enum ModelEvent {
     CenterViewChanged,
     /// A tab's right-click menu: close tabs of its group.
     CloseTabs(PanelId, CloseTabs),
-    /// "Remove repo…" was chosen: the workspace asks for confirmation.
+    /// "Remove project…" was chosen: the workspace asks for confirmation.
     AskRemoveProject(ProjectId),
     /// A folder to add is not a git repository: the workspace offers to initialize one.
     AskInitRepo(PathBuf),
@@ -186,7 +186,7 @@ struct MergeRequest {
 }
 
 /// Approver that defers to the user through the UI, unless auto-merge is allowed for the task
-/// (by the settings of the workspace it was made in, else of its project).
+/// (see `Runtime::merges_unasked`).
 struct UiApprover {
     tx: mpsc::UnboundedSender<MergeRequest>,
     rt: Arc<Runtime>,
@@ -195,7 +195,7 @@ struct UiApprover {
 impl MergeApprover for UiApprover {
     fn approve(&self, task: &Task) -> Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
         // Read at request time, so turning the setting on or off applies to the next merge.
-        if self.rt.auto_merge(self.rt.settings_scope(task)) {
+        if self.rt.merges_unasked(task) {
             return Box::pin(async { true });
         }
         let (reply, rx) = oneshot::channel();
@@ -252,6 +252,9 @@ pub struct AppModel {
     /// The resets of this run of Halyard that can be undone, the last one at the end.
     resets: HashMap<ProjectId, Vec<ResetUndo>>,
     _save_columns: Option<gpui_kit::gpui::Task<()>>,
+    /// A project that just became one with several repositories: the window turns its Graph,
+    /// Stats and settings tabs into that one's.
+    grown: Option<(ProjectId, WorkspaceId)>,
 }
 
 impl EventEmitter<ModelEvent> for AppModel {}
@@ -356,7 +359,9 @@ impl AppModel {
             switch_error: None,
             resets: HashMap::new(),
             _save_columns: None,
+            grown: None,
         });
+        model.update(cx, |m, _| m.keep_selection_home());
 
         let weak = model.downgrade();
         cx.spawn(async move |cx| {
@@ -608,13 +613,37 @@ impl AppModel {
         }
     }
 
-    /// The scope `project` is shown in: the selected workspace if it has the project, else
+    /// [`AppModel::home_of`] with `selected` for the selected one (a layout being restored).
+    pub fn home_among(
+        &self,
+        project: ProjectId,
+        selected: Option<WorkspaceId>,
+    ) -> Option<WorkspaceId> {
+        home_of(project, &self.workspaces, selected)
+    }
+
+    /// The project with several repositories that `project` is part of (see [`home_of`]).
+    pub fn home_of(&self, project: ProjectId) -> Option<WorkspaceId> {
+        home_of(project, &self.workspaces, self.selected_workspace)
+    }
+
+    /// The scope `project` is shown in: the one with several repositories it is part of, else
     /// the project itself.
     pub fn shown_scope(&self, project: ProjectId) -> Scope {
-        self.selected_workspace
-            .map(Scope::Workspace)
-            .filter(|w| self.scope_projects(*w).contains(&project))
-            .unwrap_or(Scope::Project(project))
+        self.home_of(project)
+            .map_or(Scope::Project(project), Scope::Workspace)
+    }
+
+    /// What can be selected: every project with several repositories, and every project that
+    /// is in none of them.
+    pub fn scopes(&self) -> Vec<Scope> {
+        let projects: Vec<ProjectId> = self.projects.iter().map(|p| p.id).collect();
+        scopes(&self.workspaces, &projects)
+    }
+
+    /// Whether several repositories are on screen, so that each has to be named.
+    pub fn several(&self, scope: Scope) -> bool {
+        self.scope_projects(scope).len() > 1
     }
 
     /// The projects of a scope, in the workspace's order.
@@ -643,21 +672,36 @@ impl AppModel {
         v
     }
 
-    /// The project's name while a workspace is selected, where several are on screen.
+    /// The repository's name while several are on screen.
     pub fn repo_name(&self, project: ProjectId) -> Option<String> {
-        self.selected_workspace?;
-        self.project(project).map(|p| p.name.clone())
+        let selected = self.selected_workspace.and_then(|w| self.workspace(w));
+        repo_beside(selected, self.project(project)?)
     }
 
-    /// A task's number as shown: "#12", in a workspace "backend #12".
+    /// The repositories of a scope as they are listed: (id, name). The only one of a project
+    /// is named after its folder, since the project's name may be another.
+    pub fn repositories(&self, scope: Scope) -> Vec<(ProjectId, String)> {
+        let ids = self.scope_projects(scope);
+        let several = ids.len() > 1;
+        ids.into_iter()
+            .filter_map(|id| {
+                let p = self.project(id)?;
+                let name = if several {
+                    p.name.clone()
+                } else {
+                    orch_runtime::folder_name(&p.root)
+                };
+                Some((id, name))
+            })
+            .collect()
+    }
+
+    /// A task's number as shown: "#12", with several repositories "backend #12".
     pub fn task_label(&self, task: &Task) -> String {
-        match self.repo_name(task.project_id) {
-            Some(repo) => format!("{repo} #{}", task.number),
-            None => format!("#{}", task.number),
-        }
+        numbered(task.number, self.repo_name(task.project_id))
     }
 
-    /// The name of a project's tab: `what`, in a workspace with the project's name.
+    /// The name of a repository's tab: `what`, with several repositories with its name.
     pub fn repo_tab(&self, project: ProjectId, what: &str) -> String {
         match self.repo_name(project) {
             Some(repo) => format!("{what} \u{b7} {repo}"),
@@ -665,7 +709,7 @@ impl AppModel {
         }
     }
 
-    /// Create a workspace, or change its name or projects.
+    /// Create a project with several repositories, or change its name or repositories.
     pub fn save_workspace(&mut self, w: Workspace, cx: &mut Context<Self>) -> Result<WorkspaceId> {
         // A project gained must not bring its own running orchestrator along.
         let scope = Scope::Workspace(w.id);
@@ -673,16 +717,159 @@ impl AppModel {
             && let Some(other) = self.running_beside(scope, &w.projects, cx)
         {
             return Err(anyhow!(
-                "the orchestrator of {other} is still running; quit it before adding its project"
+                "the orchestrator of {other} is still running; wrap up and quit it before adding \
+                 its repository"
             ));
         }
+        let joining: Vec<ProjectId> = w
+            .projects
+            .iter()
+            .filter(|p| {
+                !self
+                    .workspace(w.id)
+                    .is_some_and(|old| old.projects.contains(p))
+            })
+            .copied()
+            .collect();
+        // One that runs on its own would go on without the user being able to open it.
+        self.check_quiet(&joining, cx)?;
         let w = self.rt.save_workspace(w)?;
         let id = w.id;
+        self.joined(&joining);
         self.put_workspace(w, cx);
+        self.reload_projects(cx);
         Ok(id)
     }
 
-    /// Delete a workspace; its projects and their tasks stay.
+    /// Add repositories to what is shown (a settings page's "Add repository…"). A project
+    /// with one repository becomes one with several, which the user notices only by the
+    /// repositories added.
+    pub fn add_repositories(
+        &mut self,
+        scope: Scope,
+        added: &[ProjectId],
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        match scope {
+            Scope::Workspace(id) => {
+                let mut w = self
+                    .workspace(id)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("this project was removed from Halyard"))?;
+                w.projects.extend_from_slice(added);
+                self.save_workspace(w, cx)?;
+            }
+            Scope::Project(base) => {
+                self.check_may_add(scope, added, cx)?;
+                let w = self.rt.grow_project(base, added)?;
+                let mut joined = added.to_vec();
+                joined.push(base);
+                self.joined(&joined);
+                self.grown = Some((base, w.id));
+                self.put_workspace(w, cx);
+                self.reload_projects(cx);
+                cx.emit(ModelEvent::SelectionChanged);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `added` can join what `scope` shows now, as far as running orchestrators go.
+    pub fn check_may_add(&self, scope: Scope, added: &[ProjectId], cx: &App) -> Result<()> {
+        if matches!(scope, Scope::Project(_)) && self.orchestrator_alive(scope, cx) {
+            return Err(anyhow!(
+                "the orchestrator of this project is still running, for this one repository; \
+                 wrap up and quit it first"
+            ));
+        }
+        self.check_quiet(added, cx)
+    }
+
+    /// Refuses while one of `projects` has an orchestrator running of its own.
+    pub fn check_quiet(&self, projects: &[ProjectId], cx: &App) -> Result<()> {
+        for p in projects {
+            if self.orchestrator_alive((*p).into(), cx) {
+                let name = self.project(*p).map(|p| p.name.clone()).unwrap_or_default();
+                return Err(anyhow!(
+                    "the orchestrator of {name} is still running; wrap up and quit it first"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Repositories that joined a project have no orchestrator of their own any more.
+    fn joined(&mut self, projects: &[ProjectId]) {
+        for p in projects {
+            let scope = Scope::Project(*p);
+            self.terminals.remove(&scope);
+            if let Some(s) = self.orchestrators.remove(&scope) {
+                s.server.shutdown();
+            }
+        }
+    }
+
+    /// Projects may have changed their name or orchestrator along with a workspace; the bus
+    /// says so too, but only later.
+    fn reload_projects(&mut self, cx: &mut Context<Self>) {
+        match self.rt.store().list_projects() {
+            Ok(projects) => self.projects = projects,
+            Err(e) => tracing::warn!("reading the projects failed: {e}"),
+        }
+        cx.emit(ModelEvent::ProjectsChanged);
+        cx.notify();
+    }
+
+    /// The repository that just became one of several, if it did; told once.
+    pub fn take_grown(&mut self) -> Option<(ProjectId, WorkspaceId)> {
+        self.grown.take()
+    }
+
+    /// Change a project's name.
+    pub fn rename(&mut self, scope: Scope, name: &str, cx: &mut Context<Self>) -> Result<()> {
+        match scope {
+            Scope::Project(id) => {
+                if self.project(id).is_some_and(|p| p.name == name.trim()) {
+                    return Ok(());
+                }
+                let renamed = self.rt.rename_project(id, name)?;
+                if let Some(p) = self.projects.iter_mut().find(|p| p.id == id) {
+                    *p = renamed;
+                }
+                cx.emit(ModelEvent::ProjectsChanged);
+                cx.notify();
+            }
+            Scope::Workspace(id) => {
+                let Some(w) = self.workspace(id).cloned() else {
+                    return Ok(());
+                };
+                if w.name != name.trim() {
+                    let name = name.to_string();
+                    self.save_workspace(Workspace { name, ..w }, cx)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Take a repository out of a project with several: it becomes a project of its own.
+    pub fn remove_repository(
+        &mut self,
+        id: WorkspaceId,
+        project: ProjectId,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let mut w = self
+            .workspace(id)
+            .cloned()
+            .ok_or_else(|| anyhow!("this project was removed from Halyard"))?;
+        w.projects.retain(|p| *p != project);
+        self.save_workspace(w, cx)?;
+        Ok(())
+    }
+
+    /// Split a project with several repositories into one project each; they and their tasks
+    /// stay.
     pub fn remove_workspace(&mut self, id: WorkspaceId, cx: &mut Context<Self>) -> Result<()> {
         if self.orchestrator_alive(id.into(), cx) {
             return Err(anyhow!(
@@ -691,6 +878,7 @@ impl AppModel {
         }
         self.rt.remove_workspace(id)?;
         self.forget_workspace(id, cx);
+        self.reload_projects(cx);
         Ok(())
     }
 
@@ -700,7 +888,7 @@ impl AppModel {
             Some(x) => *x = w,
             None => self.workspaces.push(w),
         }
-        self.keep_focus_in_workspace();
+        self.keep_selection_home();
         cx.emit(ModelEvent::ProjectsChanged);
         cx.notify();
     }
@@ -716,6 +904,7 @@ impl AppModel {
         }
         if self.selected_workspace == Some(id) {
             self.selected_workspace = None;
+            self.keep_selection_home();
             cx.emit(ModelEvent::SelectionChanged);
         }
         cx.emit(ModelEvent::WorkspaceRemoved(id));
@@ -736,14 +925,18 @@ impl AppModel {
         }
     }
 
-    /// Put `project` in focus. A selected workspace stays selected if it holds the project.
+    /// Put `project` in focus, and select the project it belongs to.
     fn focus_project(&mut self, project: ProjectId) {
         self.selected_project = Some(project);
-        if let Some(w) = self.selected_workspace.and_then(|w| self.workspace(w))
-            && !w.projects.contains(&project)
-        {
-            self.selected_workspace = None;
+        self.selected_workspace = self.home_of(project);
+    }
+
+    /// A repository that is part of a project with several is never selected on its own.
+    fn keep_selection_home(&mut self) {
+        if self.selected_workspace.is_none() {
+            self.selected_workspace = self.selected_project.and_then(|p| self.home_of(p));
         }
+        self.keep_focus_in_workspace();
     }
 
     // ----- running orchestrators -----
@@ -924,7 +1117,7 @@ impl AppModel {
         }
         if self.selected_project == Some(project) {
             self.selected_project = self.projects.first().map(|p| p.id);
-            self.keep_focus_in_workspace();
+            self.keep_selection_home();
             self.selected_commit = None;
             cx.emit(ModelEvent::SelectionChanged);
         }
@@ -935,8 +1128,13 @@ impl AppModel {
 
     // ----- selection -----
 
-    /// Show a project or a workspace in the window (a card in the Projects view).
+    /// Show a project in the window (a card in the Projects view). A repository that is part
+    /// of a project with several selects that one.
     pub fn select_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        let scope = match scope {
+            Scope::Project(p) => self.shown_scope(p),
+            w => w,
+        };
         if self.scope() == Some(scope) {
             return;
         }
@@ -1120,10 +1318,7 @@ impl AppModel {
         if let Some(p) = self.projects.iter().find(|p| p.root == root) {
             return Ok(p.id);
         }
-        let name = root
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "project".into());
+        let name = orch_runtime::folder_name(&root);
         let project = self.rt.add_project(Project {
             id: ProjectId::new(),
             name,
@@ -1164,23 +1359,14 @@ impl AppModel {
     pub fn orchestrator_spawn(&mut self, scope: Scope, goal: String) -> Result<SpawnOptions> {
         let name = self
             .scope_agent(scope)
-            .ok_or_else(|| anyhow!("unknown project or workspace"))?;
+            .ok_or_else(|| anyhow!("unknown project"))?;
         let repos: Vec<Project> = self
             .scope_projects(scope)
             .into_iter()
             .filter_map(|p| self.project(p).cloned())
             .collect();
-        let subject = match scope {
-            Scope::Project(id) => Subject::Project(
-                self.project(id)
-                    .cloned()
-                    .ok_or_else(|| anyhow!("unknown project"))?,
-            ),
-            Scope::Workspace(_) => Subject::Workspace {
-                name: self.scope_name(scope).unwrap_or_default(),
-                repos,
-            },
-        };
+        let subject = subject(self.scope_name(scope).unwrap_or_default(), repos)
+            .ok_or_else(|| anyhow!("unknown project"))?;
         let agents = self.rt.agents();
         let agent = agents
             .iter()
@@ -1241,10 +1427,6 @@ impl AppModel {
 
     // ----- Wrap-up -----
 
-    pub fn copy_handoff(&self, from: ProjectId, to: WorkspaceId) -> Result<()> {
-        self.rt.copy_handoff(from, to)
-    }
-
     /// The handoff note the scope's last orchestrator session saved.
     pub fn handoff(&self, scope: Scope) -> Option<orch_runtime::Handoff> {
         self.rt.handoff(scope)
@@ -1276,11 +1458,13 @@ impl AppModel {
             .iter()
             .filter(|(scope, session)| {
                 let projects = self.scope_projects(**scope);
+                let grouped = matches!(scope, Scope::Project(p) if self.home_of(*p).is_some());
                 let since = self
                     .rt
                     .handoff(**scope)
                     .map_or(session.started, |h| h.saved_at.max(session.started));
-                self.running_beside(**scope, &projects, cx).is_none()
+                !grouped
+                    && self.running_beside(**scope, &projects, cx).is_none()
                     && self
                         .tasks
                         .values()
@@ -1352,11 +1536,7 @@ impl AppModel {
 
     /// The AI for questions about `project`: the one chosen as orchestrator.
     pub fn asked_agent(&self, project: ProjectId) -> Option<String> {
-        let scope = self
-            .scope()
-            .filter(|s| self.scope_projects(*s).contains(&project))
-            .unwrap_or(Scope::Project(project));
-        self.scope_agent(scope)
+        self.scope_agent(self.shown_scope(project))
     }
 
     /// Run `job` on the worker threads. Dropping the future stops it.
@@ -1434,7 +1614,7 @@ impl AppModel {
                     ..self
                         .workspace(id)
                         .cloned()
-                        .ok_or_else(|| anyhow!("unknown workspace"))?
+                        .ok_or_else(|| anyhow!("unknown project"))?
                 };
                 let w = self.rt.save_workspace(w)?;
                 self.put_workspace(w, cx);
@@ -1869,9 +2049,9 @@ impl AppModel {
                 .pending_merges
                 .keys()
                 .filter(|t| {
-                    self.tasks
-                        .get(t)
-                        .is_some_and(|t| self.rt.settings_scope(t) == scope)
+                    self.tasks.get(t).is_some_and(|t| {
+                        self.rt.decides_merge(scope, t) && self.rt.merges_unasked(t)
+                    })
                 })
                 .copied()
                 .collect();
@@ -1912,6 +2092,62 @@ impl AppModel {
     fn enter<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let _g = self.tokio.enter();
         f()
+    }
+}
+
+/// The name of `repo` while `selected` has several repositories, so that each has to be
+/// named; `None` for a project with one, whatever it is inside.
+fn repo_beside(selected: Option<&Workspace>, repo: &Project) -> Option<String> {
+    selected
+        .filter(|w| w.projects.len() > 1)
+        .map(|_| repo.name.clone())
+}
+
+fn numbered(number: u32, repo: Option<String>) -> String {
+    match repo {
+        Some(repo) => format!("{repo} #{number}"),
+        None => format!("#{number}"),
+    }
+}
+
+/// The workspace a repository belongs to: the selected one if it holds it, else the first
+/// that does. Old data may have it in several.
+fn home_of(
+    project: ProjectId,
+    workspaces: &[Workspace],
+    selected: Option<WorkspaceId>,
+) -> Option<WorkspaceId> {
+    let holds = |w: &&Workspace| w.projects.contains(&project);
+    workspaces
+        .iter()
+        .filter(holds)
+        .find(|w| Some(w.id) == selected)
+        .or_else(|| workspaces.iter().find(holds))
+        .map(|w| w.id)
+}
+
+/// Every workspace, then every project that is in none.
+fn scopes(workspaces: &[Workspace], projects: &[ProjectId]) -> Vec<Scope> {
+    let alone = projects
+        .iter()
+        .filter(|p| !workspaces.iter().any(|w| w.projects.contains(p)));
+    workspaces
+        .iter()
+        .map(|w| Scope::Workspace(w.id))
+        .chain(alone.map(|p| Scope::Project(*p)))
+        .collect()
+}
+
+/// What an orchestrator is told it works on. With one repository that is a project, whatever
+/// it is inside.
+fn subject(name: String, mut repos: Vec<Project>) -> Option<Subject> {
+    match repos.len() {
+        0 => None,
+        1 => {
+            let repo = repos.remove(0);
+            Some(Subject::Project(Project { name, ..repo }))
+        }
+        _ => Some(Subject::Workspace { name, repos }),
     }
 }
 
@@ -2025,28 +2261,36 @@ pub fn is_not_a_repo(e: &anyhow::Error) -> bool {
 mod tests {
     use super::*;
 
-    /// Skipping the user's approval: only as the task's own scope allows.
+    fn repo(name: &str) -> Project {
+        Project {
+            id: ProjectId::new(),
+            name: name.into(),
+            root: format!("/nowhere/{name}").into(),
+            orchestrator_agent: "claude".into(),
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    fn workspace(name: &str, projects: &[&Project]) -> Workspace {
+        Workspace {
+            id: WorkspaceId::new(),
+            name: name.into(),
+            projects: projects.iter().map(|p| p.id).collect(),
+            orchestrator_agent: "claude".into(),
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    /// Skipping the user's approval: only as the settings of the project say that the task's
+    /// repository is part of now.
     #[test]
     fn a_merge_is_asked_for_unless_the_tasks_scope_allows_auto_merge() {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let rt = Runtime::new(store.clone(), EventBus::default(), vec![]);
-        let now = chrono::Utc::now();
-        let project = Project {
-            id: ProjectId::new(),
-            name: "api".into(),
-            root: "/nowhere".into(),
-            orchestrator_agent: "claude".into(),
-            created_at: now,
-        };
+        let project = repo("api");
         store.upsert_project(&project).unwrap();
-        let workspace = Workspace {
-            id: WorkspaceId::new(),
-            name: "shop".into(),
-            projects: vec![project.id],
-            orchestrator_agent: "claude".into(),
-            created_at: now,
-        };
-        store.upsert_workspace(&workspace).unwrap();
+        let [shop, blog] = ["shop", "blog"].map(|n| workspace(n, &[&project]));
+        let now = chrono::Utc::now();
         let mut task = Task {
             id: TaskId::new(),
             project_id: project.id,
@@ -2076,24 +2320,90 @@ mod tests {
         };
         let (tx, mut asked) = mpsc::unbounded_channel();
         let approver = UiApprover { tx, rt: rt.clone() };
-        for (in_project, in_workspace) in [(true, false), (false, true)] {
-            rt.set_auto_merge(project.id, in_project).unwrap();
-            rt.set_auto_merge(workspace.id, in_workspace).unwrap();
-            for made_in in [Some(workspace.id), None] {
+        let mut unasked = |task: &Task| {
+            let _approval = approver.approve(task);
+            asked.try_recv().is_err()
+        };
+        let elsewhere = Some(WorkspaceId::new());
+        let allow = |alone: bool, in_shop: bool, in_blog: bool| {
+            rt.set_auto_merge(project.id, alone).unwrap();
+            rt.set_auto_merge(shop.id, in_shop).unwrap();
+            rt.set_auto_merge(blog.id, in_blog).unwrap();
+        };
+
+        // In no project with several repositories: its own setting.
+        for on in [true, false] {
+            allow(on, !on, !on);
+            for made_in in [None, Some(shop.id), elsewhere] {
                 task.workspace_id = made_in;
-                let allowed = if made_in.is_some() {
-                    in_workspace
-                } else {
-                    in_project
-                };
-                let _approval = approver.approve(&task);
-                assert_eq!(
-                    asked.try_recv().is_err(),
-                    allowed,
-                    "project {in_project}, workspace {in_workspace}, made in {made_in:?}"
-                );
+                assert_eq!(unasked(&task), on, "alone, made in {made_in:?}");
             }
         }
+        // In one: that one's, wherever the task was made. Its own has no effect.
+        store.upsert_workspace(&shop).unwrap();
+        for on in [true, false] {
+            allow(!on, on, !on);
+            for made_in in [None, Some(shop.id), Some(blog.id), elsewhere] {
+                task.workspace_id = made_in;
+                assert_eq!(unasked(&task), on, "in shop, made in {made_in:?}");
+            }
+        }
+        // In several (old data): the one it was made in, else only if all allow it.
+        store.upsert_workspace(&blog).unwrap();
+        for (in_shop, in_blog) in [(true, false), (false, true), (true, true), (false, false)] {
+            allow(true, in_shop, in_blog);
+            task.workspace_id = Some(shop.id);
+            assert_eq!(unasked(&task), in_shop);
+            task.workspace_id = Some(blog.id);
+            assert_eq!(unasked(&task), in_blog);
+            for made_in in [None, elsewhere] {
+                task.workspace_id = made_in;
+                assert_eq!(unasked(&task), in_shop && in_blog, "{in_shop} {in_blog}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_repository_in_a_project_with_several_has_no_card_of_its_own() {
+        let [api, web, blog] = ["api", "web", "blog"].map(repo);
+        let shop = workspace("Shop", &[&api, &web]);
+        assert_eq!(
+            scopes(std::slice::from_ref(&shop), &[api.id, web.id, blog.id]),
+            [Scope::Workspace(shop.id), Scope::Project(blog.id)]
+        );
+    }
+
+    #[test]
+    fn selecting_a_repository_selects_the_project_it_is_in() {
+        let [api, web, blog] = ["api", "web", "blog"].map(repo);
+        let shop = workspace("Shop", &[&api, &web]);
+        let other = workspace("Other", &[&api]);
+        let all = [shop.clone(), other.clone()];
+        assert_eq!(home_of(web.id, &all, None), Some(shop.id));
+        assert_eq!(home_of(blog.id, &all, Some(shop.id)), None);
+        // In several: the selected one if it holds it, else the first.
+        assert_eq!(home_of(api.id, &all, Some(other.id)), Some(other.id));
+        assert_eq!(
+            home_of(api.id, &all, Some(WorkspaceId::new())),
+            Some(shop.id)
+        );
+    }
+
+    #[test]
+    fn with_one_repository_left_nothing_names_it() {
+        let [api, web] = ["api", "web"].map(repo);
+        let mut shop = workspace("Shop", &[&api, &web]);
+        assert_eq!(numbered(3, repo_beside(Some(&shop), &api)), "api #3");
+        shop.projects.truncate(1);
+        assert_eq!(numbered(3, repo_beside(Some(&shop), &api)), "#3");
+        assert_eq!(numbered(3, repo_beside(None, &api)), "#3");
+        // Its orchestrator is told of a project, under the project's name.
+        let Some(Subject::Project(p)) = subject("Shop".into(), vec![api.clone()]) else {
+            panic!("not a project");
+        };
+        assert_eq!((p.name.as_str(), p.root), ("Shop", api.root.clone()));
+        let two = subject("Shop".into(), vec![api, web]);
+        assert!(matches!(two, Some(Subject::Workspace { .. })));
     }
 
     #[test]

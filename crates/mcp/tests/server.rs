@@ -68,8 +68,11 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"all done",
     }
 }
 
-fn repo() -> PathBuf {
-    let root = tmpdir("repo");
+/// A repository in a folder of that name, as a repository of a project with several is
+/// called by its folder.
+fn repo(name: &str) -> PathBuf {
+    let root = tmpdir("repo").join(name);
+    fs::create_dir_all(&root).unwrap();
     git(&root, &["init", "-q", "-b", "main"]);
     git(&root, &["config", "user.email", "t@example.com"]);
     git(&root, &["config", "user.name", "T"]);
@@ -81,7 +84,7 @@ fn repo() -> PathBuf {
 }
 
 pub async fn start() -> (Arc<Runtime>, Project, McpServer) {
-    let root = repo();
+    let root = repo("demo");
     let rt = Runtime::new(
         Arc::new(Store::open_in_memory().unwrap()),
         EventBus::default(),
@@ -650,7 +653,7 @@ async fn a_workspace_orchestrator_works_on_all_its_repositories() {
         .add_project(Project {
             id: ProjectId::new(),
             name: "web".into(),
-            root: repo(),
+            root: repo("web"),
             orchestrator_agent: "fake".into(),
             created_at: chrono::Utc::now(),
         })
@@ -659,7 +662,7 @@ async fn a_workspace_orchestrator_works_on_all_its_repositories() {
         .add_project(Project {
             id: ProjectId::new(),
             name: "other".into(),
-            root: repo(),
+            root: repo("other"),
             orchestrator_agent: "fake".into(),
             created_at: chrono::Utc::now(),
         })

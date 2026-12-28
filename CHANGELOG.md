@@ -3,6 +3,13 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
+## Next build
+
+- **One Project settings page:** a project has one or more repositories, and all have the same settings page, "Project settings". You can change the project's name there.
+- **Add and remove repositories** in Project settings. A repository you add becomes part of the project: its tasks move onto the project's board and the project's settings apply to it. One you remove becomes a project of its own, with a copy of the settings and auto-merge off.
+- **One card per project:** a repository that is part of a project with several has no card any more and can't be opened on its own.
+- **Old settings of such a repository have no effect,** auto-merge included. Only the project's settings count.
+
 ## Build 21 (2026-12-28)
 
 - **One settings page per workspace:** a workspace's Settings now apply to all its repositories: kind of work, workers, credentials, wrap-up and merging. Inside a workspace the repositories' own settings can't be opened and have no effect; they still apply when you work on a repository on its own.

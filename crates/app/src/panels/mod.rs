@@ -22,7 +22,6 @@ mod terminal;
 mod thread;
 pub(crate) mod tool_view;
 mod tools;
-mod workspace_settings;
 mod wrap_up;
 
 pub use about::{AboutPanel, build_number, version};
@@ -43,4 +42,3 @@ pub use terminal::TerminalPanel;
 pub use terminal::init as init_terminal;
 pub use thread::ThreadPanel;
 pub use tools::ToolsPanel;
-pub use workspace_settings::WorkspaceSettingsPanel;

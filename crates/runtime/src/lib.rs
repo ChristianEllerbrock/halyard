@@ -4,10 +4,12 @@
 pub mod credentials;
 mod explain;
 mod owner;
+mod projects;
 mod research;
 mod takeover;
 
 pub use explain::Explanation;
+pub use projects::folder_name;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Local, Utc};
@@ -343,22 +345,6 @@ impl Runtime {
         self.set_setting(&difficulty_model_key(agent, d), model)
     }
 
-    /// The scope whose settings a task follows: the workspace it was made in, if that still
-    /// exists and still has the task's project; else the project.
-    pub fn settings_scope(&self, task: &Task) -> Scope {
-        self.scope_for(task.project_id, task.workspace_id)
-    }
-
-    /// [`Runtime::settings_scope`] of a task of `project` made in `workspace`.
-    fn scope_for(&self, project: ProjectId, workspace: Option<WorkspaceId>) -> Scope {
-        workspace
-            .filter(|w| {
-                self.workspace(*w)
-                    .is_some_and(|w| w.projects.contains(&project))
-            })
-            .map_or(Scope::Project(project), Scope::Workspace)
-    }
-
     /// The AIs that may take the scope's tasks, in the agent list's order. All of them
     /// unless the user narrowed it (names no longer configured are ignored).
     pub fn workers(&self, scope: impl Into<Scope>) -> Vec<String> {
@@ -419,46 +405,6 @@ impl Runtime {
         self.workspaces().into_iter().find(|w| w.id == id)
     }
 
-    /// Create a workspace or change its name, projects or orchestrator agent.
-    pub fn save_workspace(&self, w: Workspace) -> Result<Workspace> {
-        let mut projects = Vec::new();
-        for p in &w.projects {
-            self.project(*p)?;
-            if !projects.contains(p) {
-                projects.push(*p);
-            }
-        }
-        let name = w.name.trim().to_string();
-        if name.is_empty() {
-            bail!("the workspace needs a name");
-        }
-        if projects.is_empty() {
-            bail!("a workspace needs at least one project");
-        }
-        let w = Workspace {
-            name,
-            projects,
-            ..w
-        };
-        let new = self.workspace(w.id).is_none();
-        self.store.upsert_workspace(&w)?;
-        if new {
-            self.take_over_settings_of(&w);
-        }
-        self.bus.publish(BusEvent::WorkspaceChanged(w.clone()));
-        // Its credentials are for the projects it has now.
-        self.credentials_changed();
-        Ok(w)
-    }
-
-    /// Delete a workspace and its settings; its projects and their tasks stay.
-    pub fn remove_workspace(&self, id: WorkspaceId) -> Result<()> {
-        self.store.delete_workspace(id)?;
-        self.remove_settings_of(id.into());
-        self.bus.publish(BusEvent::WorkspaceRemoved(id));
-        Ok(())
-    }
-
     /// The project or workspace was removed: so is what was set for it.
     fn remove_settings_of(&self, scope: Scope) {
         for name in SCOPE_SETTINGS {
@@ -497,7 +443,7 @@ impl Runtime {
     pub fn save_handoff(&self, scope: impl Into<Scope>, note: &str) -> Result<Handoff> {
         let scope = scope.into();
         if self.projects_in(scope).is_empty() {
-            bail!("this project or workspace was removed from Halyard");
+            bail!("this project was removed from Halyard");
         }
         let note = note.trim();
         if note.is_empty() {
@@ -511,23 +457,6 @@ impl Runtime {
             note: note.to_string(),
             saved_at,
         })
-    }
-
-    /// Give a new workspace the handoff note of the project it grew from, with the time it was
-    /// saved. A first line says where it is from: task numbers in it are that project's.
-    pub fn copy_handoff(&self, from: ProjectId, to: WorkspaceId) -> Result<()> {
-        let Some(h) = self.handoff(from) else {
-            return Ok(());
-        };
-        let name = self.project(from)?.name;
-        let note = format!(
-            "(From the repository {name}, before it joined this workspace. \
-             Task numbers below are {name}'s.)\n\n{}",
-            h.note
-        );
-        let to = Scope::Workspace(to);
-        self.set_setting(&to.key(HANDOFF), Some(&note))?;
-        self.set_setting(&to.key(HANDOFF_AT), Some(&h.saved_at.to_rfc3339()))
     }
 
     /// What "Wrap up" asks the scope's orchestrator.
@@ -759,12 +688,8 @@ impl Runtime {
         let scope = self.scope_for(project_id, new.workspace);
         let workers = self.workers(scope);
         if !workers.contains(&agent.name) {
-            let of = match scope {
-                Scope::Project(_) => "project",
-                Scope::Workspace(_) => "workspace",
-            };
             bail!(
-                "{} may not take tasks here (the user's setting for this {of}). Allowed: {}",
+                "{} may not take tasks here (the user's setting for this project). Allowed: {}",
                 agent.name,
                 workers.join(", ")
             );
@@ -774,9 +699,7 @@ impl Runtime {
                 .task(*dep)
                 .with_context(|| format!("dependency {dep}"))?;
             if d.project_id != project_id && !self.share_workspace(d.project_id, project_id) {
-                bail!(
-                    "dependency {dep} belongs to a project that shares no workspace with this one"
-                );
+                bail!("dependency {dep} belongs to a repository of another project");
             }
         }
         let model = new
@@ -989,10 +912,12 @@ impl Runtime {
         self.launch(task, prompt, None)
     }
 
-    /// The workspace's other projects, for a task its orchestrator created.
+    /// The workspace's other projects, for a task its orchestrator created, while the
+    /// workspace still has the task's own.
     fn siblings(&self, task: &Task) -> Vec<Project> {
         task.workspace_id
             .map(|w| self.projects_in(w))
+            .filter(|projects| projects.iter().any(|p| p.id == task.project_id))
             .unwrap_or_default()
             .into_iter()
             .filter(|p| p.id != task.project_id)

@@ -8,7 +8,7 @@
 
 use crate::panels::{
     BoardPanel, CodePanel, DiffPanel, HistoryPanel, InspectorPanel, ProjectSettingsPanel,
-    RebasePanel, StatsPanel, TerminalPanel, ThreadPanel, WorkspaceSettingsPanel,
+    RebasePanel, StatsPanel, TerminalPanel, ThreadPanel,
 };
 use crate::state::{AppModel, OpenTarget};
 use gpui_kit::base::dock::{
@@ -298,68 +298,137 @@ pub fn prune_dock(
     (FIXED.iter().all(|n| count(n) == 1) && shells == 1).then_some(pruned)
 }
 
-/// Before a workspace had one Graph and one Stats tab, each of its repositories had its own,
-/// and those on screen belonged to the workspace shown. Of those in the dock of `workspace`
-/// (with `projects`), one Graph and one Stats become the workspace's, the rest go: the tab
-/// on display, else one of `shown_project`, else one in the center. Tabs of the current
-/// layout, and stashed ones (which stay their project's own), are left as they are.
-pub fn merge_workspace_tabs(
-    dock: DockAreaState,
-    workspace: WorkspaceId,
-    projects: &[ProjectId],
-    shown_project: Option<ProjectId>,
-) -> DockAreaState {
-    // The repository an old tab is of.
-    let old = |s: &PanelState| -> Option<ProjectId> {
-        let project = match s.panel_name.as_str() {
-            "history" => info::<GraphInfo>(s).and_then(|i| match i.workspace {
-                None => Some(i.project),
-                Some(_) => None,
-            }),
-            "stats" => info::<StatsInfo>(s).and_then(|i| match i.workspace {
-                None => i.project,
-                Some(_) => None,
-            }),
-            _ => None,
-        };
-        project.filter(|p| projects.contains(p))
-    };
-    // Each old tab in the order visited: its name, repository and rank (lowest is kept).
-    let mut found: Vec<(String, ProjectId, (bool, bool, bool))> = Vec::new();
-    map_dock(&dock, &mut |s, center, active| {
-        if let Some(p) = old(s) {
-            let rank = (!(center && active), shown_project != Some(p), !center);
-            found.push((s.panel_name.clone(), p, rank));
+/// A panel on its way out of a layout.
+const GONE: &str = "gone";
+
+/// The kinds of tab a project with several repositories has one of, and a repository in it
+/// none of its own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Page {
+    Graph,
+    Stats,
+    Settings,
+}
+
+/// The page a tab is, with the repository or the workspace it is of.
+fn page_of(s: &PanelState) -> Option<(Page, Result<ProjectId, WorkspaceId>)> {
+    match s.panel_name.as_str() {
+        "history" => {
+            info::<GraphInfo>(s).map(|i| (Page::Graph, i.workspace.map_or(Ok(i.project), Err)))
         }
+        "stats" => {
+            let i = info::<StatsInfo>(s)?;
+            let of = i.workspace.map(Err).or(i.project.map(Ok))?;
+            Some((Page::Stats, of))
+        }
+        "project_settings" => info::<ProjectInfo>(s).map(|i| (Page::Settings, Ok(i.project))),
+        "workspace_settings" => {
+            info::<WorkspaceInfo>(s).map(|i| (Page::Settings, Err(i.workspace)))
+        }
+        _ => None,
+    }
+}
+
+/// `tab`, a repository's own page, as that of `workspace`.
+fn page_for(tab: &PanelState, workspace: WorkspaceId) -> Option<PanelState> {
+    let (page, of) = page_of(tab)?;
+    let project = of.ok()?;
+    Some(match page {
+        Page::Graph => panel_state(
+            "history",
+            &GraphInfo {
+                project,
+                workspace: Some(workspace),
+            },
+        ),
+        Page::Stats => panel_state(
+            "stats",
+            &StatsInfo {
+                project: None,
+                workspace: Some(workspace),
+            },
+        ),
+        Page::Settings => panel_state("workspace_settings", &WorkspaceInfo { workspace }),
+    })
+}
+
+/// A repository's page that could become its project's: which page, of which project, and its
+/// rank (not on display, not of the shown project, hidden, outside the center).
+type Candidate = (Page, WorkspaceId, (bool, bool, bool, bool));
+
+/// A repository that is in a project with several (`home` says in which) has no Graph, Stats
+/// or settings of its own, though a saved layout may: of those, one of each kind becomes that
+/// project's if it has none (the tab on display, else one of `shown_project`, else one in the
+/// center, else a hidden one) and the rest are dropped. Its other tabs stay.
+pub fn regroup(
+    saved: &SavedLayout,
+    home: &dyn Fn(ProjectId) -> Option<WorkspaceId>,
+) -> SavedLayout {
+    // A repository's own page, and the project it is in.
+    let own = |s: &PanelState| -> Option<(Page, ProjectId, WorkspaceId)> {
+        let (page, of) = page_of(s)?;
+        let project = of.ok()?;
+        Some((page, project, home(project)?))
+    };
+    let mut taken: Vec<(Page, WorkspaceId)> = Vec::new();
+    // Each repository's page in the order visited, with its rank (lowest is kept).
+    let mut found: Vec<Candidate> = Vec::new();
+    let mut visit = |s: &PanelState, hidden: bool, center: bool, active: bool| {
+        if let Some((page, Err(w))) = page_of(s) {
+            taken.push((page, w));
+        }
+        if let Some((page, p, w)) = own(s) {
+            let shown = !hidden && center && active;
+            let rank = (!shown, saved.shown_project != Some(p), hidden, !center);
+            found.push((page, w, rank));
+        }
+    };
+    map_dock(&saved.dock, &mut |s, center, active| {
+        visit(s, false, center, active);
         s.clone()
     });
-    let kept: Vec<usize> = ["history", "stats"]
-        .into_iter()
-        .filter_map(|name| {
-            (0..found.len())
-                .filter(|i| found[*i].0 == name)
-                .min_by_key(|i| found[*i].2)
-        })
-        .collect();
+    for tab in &saved.stashed {
+        let center = tab.placement == DockPlacement::Center;
+        visit(&tab.state, true, center, tab.active);
+    }
+
+    let mut kept = Vec::new();
+    for (i, (page, w, rank)) in found.iter().enumerate() {
+        let better =
+            |(j, o): (usize, &Candidate)| (o.0, o.1) == (*page, *w) && (o.2, j) < (*rank, i);
+        if !taken.contains(&(*page, *w)) && !found.iter().enumerate().any(better) {
+            kept.push(i);
+        }
+    }
+
     let mut ix = 0;
-    let merged = map_dock(&dock, &mut |s, _, _| {
-        let Some(project) = old(s) else {
+    let mut replace = |s: &PanelState| -> PanelState {
+        let Some((_, _, w)) = own(s) else {
             return s.clone();
         };
         ix += 1;
-        if !kept.contains(&(ix - 1)) {
-            return s.clone();
-        }
-        let workspace = Some(workspace);
-        if s.panel_name == "history" {
-            panel_state("history", &GraphInfo { project, workspace })
-        } else {
-            let project = None;
-            panel_state("stats", &StatsInfo { project, workspace })
-        }
-    });
-    // Those not kept still look old. The dock had its fixed panels and keeps them.
-    prune_dock(&merged, &|s| old(s).is_none()).unwrap_or(merged)
+        kept.contains(&(ix - 1))
+            .then(|| page_for(s, w))
+            .flatten()
+            .unwrap_or_else(|| PanelState::new(GONE))
+    };
+    let dock = map_dock(&saved.dock, &mut |s, _, _| replace(s));
+    let stashed = saved
+        .stashed
+        .iter()
+        .map(|tab| SavedTab {
+            state: replace(&tab.state),
+            ..tab.clone()
+        })
+        .filter(|tab| tab.state.panel_name != GONE)
+        .collect();
+    // The fixed panels are never among the dropped, so this keeps them.
+    let dock = prune_dock(&dock, &|s| s.panel_name != GONE).unwrap_or(dock);
+    SavedLayout {
+        dock,
+        stashed,
+        ..saved.clone()
+    }
 }
 
 /// `dock` with every panel replaced by what `f` makes of it, given whether it is in the
@@ -477,13 +546,13 @@ pub fn register(cx: &mut App) {
         let project = info::<ProjectInfo>(ctx.state())
             .map(|i| i.project)
             .unwrap_or_default();
-        panel_handle(cx.new(|cx| ProjectSettingsPanel::new(project, window, cx)))
+        panel_handle(cx.new(|cx| ProjectSettingsPanel::new(project.into(), window, cx)))
     });
     register_panel(cx, "workspace_settings", |ctx, window, cx| {
         let workspace = info::<WorkspaceInfo>(ctx.state())
             .map(|i| i.workspace)
             .unwrap_or_default();
-        panel_handle(cx.new(|cx| WorkspaceSettingsPanel::new(workspace, window, cx)))
+        panel_handle(cx.new(|cx| ProjectSettingsPanel::new(workspace.into(), window, cx)))
     });
     register_panel(cx, "stats", |ctx, window, cx| {
         let scope = info::<StatsInfo>(ctx.state())
@@ -577,6 +646,18 @@ mod tests {
         panel_state("stats", &ProjectInfo { project })
     }
 
+    fn page(project: ProjectId) -> PanelState {
+        panel_state("project_settings", &ProjectInfo { project })
+    }
+
+    fn hidden(state: PanelState) -> SavedTab {
+        SavedTab {
+            state,
+            placement: DockPlacement::Center,
+            active: false,
+        }
+    }
+
     fn dock(center: PanelState, right: PanelState) -> DockAreaState {
         DockAreaState {
             version: Some(1),
@@ -611,9 +692,10 @@ mod tests {
     }
 
     #[test]
-    fn an_old_workspace_layout_gets_one_graph_and_one_stats() {
+    fn repositories_of_a_project_share_one_graph_stats_and_settings() {
         let [app, back, outside] = [ProjectId::new(), ProjectId::new(), ProjectId::new()];
         let workspace = WorkspaceId::new();
+        let home = |p: ProjectId| (p != outside).then_some(workspace);
         // Two groups side by side, one with nothing but a Graph.
         let center = PanelState {
             panel_name: "StackPanel".into(),
@@ -627,8 +709,14 @@ mod tests {
             },
         };
         let right = tabs(1, vec![leaf("inspector"), stats(back), stats(outside)]);
-        let merged = merge_workspace_tabs(dock(center, right), workspace, &[app, back], Some(back));
-        let panels = all(&merged);
+        let saved = new_layout(
+            dock(center, right),
+            Some(back),
+            Some(workspace),
+            vec![hidden(page(app)), hidden(page(back)), hidden(graph(app))],
+        );
+        let regrouped = regroup(&saved, &home);
+        let panels = all(&regrouped.dock);
         let names: Vec<&str> = panels.iter().map(|p| p.0.as_str()).collect();
         assert_eq!(
             names,
@@ -651,12 +739,59 @@ mod tests {
         // Another project's stays its own.
         assert_eq!(info(4)["project"], serde_json::to_value(outside).unwrap());
         // The emptied group is gone, and the kept Graph is still the active tab.
-        assert_eq!(merged.center.children.len(), 1);
-        assert_eq!(merged.center.children[0].info.active_index(), Some(1));
+        assert_eq!(regrouped.dock.center.children.len(), 1);
+        assert_eq!(
+            regrouped.dock.center.children[0].info.active_index(),
+            Some(1)
+        );
+        // Of the hidden ones, one settings page became the project's; it had a Graph.
+        let hidden_names: Vec<_> = regrouped
+            .stashed
+            .iter()
+            .map(|t| t.state.panel_name.as_str())
+            .collect();
+        assert_eq!(hidden_names, ["workspace_settings"]);
 
         // What is in the current form stays as it is.
-        let again = merge_workspace_tabs(merged.clone(), workspace, &[app, back], Some(app));
-        assert_eq!(all(&again), panels);
+        let again = regroup(&regrouped, &home);
+        assert_eq!(all(&again.dock), panels);
+        assert_eq!(again.stashed.len(), 1);
+    }
+
+    #[test]
+    fn a_single_repository_that_is_in_a_project_opens_as_that_project() {
+        let [back, web] = [ProjectId::new(), ProjectId::new()];
+        let workspace = WorkspaceId::new();
+        let home = |_| Some(workspace);
+        let file = panel_state(
+            "code",
+            &FileInfo {
+                project: back,
+                path: "a.rs".into(),
+                preview: false,
+                rev: None,
+            },
+        );
+        let center = tabs(1, vec![leaf("board"), page(back), file]);
+        // Saved while the repository was shown on its own; the project already has a page.
+        let theirs = panel_state("workspace_settings", &WorkspaceInfo { workspace });
+        let saved = new_layout(
+            dock(center, tabs(0, vec![leaf("inspector")])),
+            Some(back),
+            None,
+            vec![hidden(theirs), hidden(graph(web))],
+        );
+        let regrouped = regroup(&saved, &home);
+        assert_eq!(names(&regrouped.dock.center), ["board", "code"]);
+        let kept: Vec<_> = regrouped
+            .stashed
+            .iter()
+            .map(|t| (t.state.panel_name.clone(), info::<GraphInfo>(&t.state)))
+            .collect();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].0, "workspace_settings");
+        // The only Graph there is, a hidden one, becomes the project's.
+        assert_eq!(kept[1].1.as_ref().unwrap().workspace, Some(workspace));
     }
 
     fn names(s: &PanelState) -> Vec<String> {

@@ -1,5 +1,5 @@
 //! The Projects view, a column beside the rail that the rail's "Projects" opens and closes:
-//! a card for each workspace and project, those with something going on first. The selected
+//! a card for each project, those with something going on first. The selected
 //! card holds its repositories, research results and tasks. It is part of the
 //! window, not a dock panel: `Workspace` draws it and it is not in the saved layout.
 
@@ -20,9 +20,8 @@ use gpui_kit::gpui::{
     Role, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
     prelude::FluentBuilder as _,
 };
-use orch_core::model::{ProjectId, Scope, TaskId, TaskState, WorkspaceId};
+use orch_core::model::{ProjectId, Scope, TaskId, TaskState};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::time::Duration;
 
 /// Settings key for the width, as it is at 100 % zoom.
@@ -42,14 +41,6 @@ const CARD_HOVER_FILL: f32 = 0.10;
 const CARD_HOVER_BORDER: f32 = 0.30;
 /// A row under the pointer in the selected card, on top of its fill.
 const ROW_HOVER: f32 = 0.06;
-
-/// The cards in their order: workspaces first, then projects.
-fn card_order(workspaces: &[WorkspaceId], projects: &[ProjectId]) -> Vec<Scope> {
-    let workspaces = workspaces.iter().copied().map(Scope::Workspace);
-    workspaces
-        .chain(projects.iter().copied().map(Scope::Project))
-        .collect()
-}
 
 /// Whether a card belongs under "Active": it is the selected one, its orchestrator runs, or
 /// one of its tasks is worked on or waits for the user.
@@ -88,12 +79,6 @@ fn by_lane<T: Copy>(tasks: &[(T, Lane)]) -> Vec<LaneTasks<T>> {
             (!tasks.is_empty()).then_some(LaneTasks { lane, tasks })
         })
         .collect()
-}
-
-/// What a single project's repository row says: its folder's name.
-fn repo_folder(root: &Path, project: &str) -> String {
-    root.file_name()
-        .map_or_else(|| project.to_string(), |f| f.to_string_lossy().into_owned())
 }
 
 /// The stored width, or the default; always within the limits.
@@ -219,9 +204,8 @@ impl ProjectsView {
         if !m.projects_view_open() {
             return;
         }
-        let workspaces: Vec<_> = m.workspaces().iter().map(|w| w.id).collect();
-        let projects: Vec<_> = m.projects().iter().map(|p| p.id).collect();
-        let orchestrators: Vec<Scope> = card_order(&workspaces, &projects)
+        let orchestrators: Vec<Scope> = m
+            .scopes()
             .into_iter()
             .filter(|s| m.orchestrator_alive(*s, cx))
             .collect();
@@ -487,35 +471,38 @@ impl ProjectsView {
         repo_line(&name, label, cx)
     }
 
-    /// "…" on a card: what removes its project or workspace.
+    /// "…" on a card: what removes its project, or splits one with several repositories.
     fn card_menu(&self, scope: Scope, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let model = self.model.clone();
-        let in_workspace = model.read(cx).selected_workspace().is_some();
         let key = match scope {
             Scope::Project(id) => format!("project-{id}"),
             Scope::Workspace(id) => format!("workspace-{id}"),
         };
+        let projects = model.read(cx).scope_projects(scope);
         let button = Button::new(SharedString::from(format!("card-menu-{key}")))
             .ghost()
             .xsmall()
             .icon(IconName::Ellipsis)
             .tooltip("More")
-            .dropdown_menu(move |menu, _, _| match scope {
-                Scope::Workspace(id) => menu.item(
-                    PopupMenuItem::new("Delete workspace\u{2026}")
-                        .icon(IconName::Trash)
+            .dropdown_menu(move |menu, _, _| match (scope, projects.as_slice()) {
+                (Scope::Workspace(id), [_, _, ..]) => menu.item(
+                    PopupMenuItem::new("Split into single projects\u{2026}")
+                        .icon(IconName::Layers)
                         .on_click(move |_, window, cx| {
-                            crate::workspace_dialogs::ask_delete(id, window, cx)
+                            crate::workspace_dialogs::ask_split(id, window, cx)
                         }),
                 ),
-                Scope::Project(p) => {
-                    let model = model.clone();
+                (_, projects) => {
+                    let (model, project) = (model.clone(), projects.first().copied());
                     menu.item(
-                        PopupMenuItem::new("Remove repo\u{2026}")
+                        PopupMenuItem::new("Remove project\u{2026}")
                             .icon(IconName::FolderMinus)
-                            .disabled(in_workspace)
                             .on_click(move |_, _, cx| {
-                                model.update(cx, |_, cx| cx.emit(ModelEvent::AskRemoveProject(p)));
+                                if let Some(p) = project {
+                                    model.update(cx, |_, cx| {
+                                        cx.emit(ModelEvent::AskRemoveProject(p))
+                                    });
+                                }
                             }),
                     )
                 }
@@ -528,7 +515,7 @@ impl ProjectsView {
             .child(button)
     }
 
-    /// The card of a project or workspace.
+    /// The card of a project.
     fn card(&self, scope: Scope, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = cx.theme().clone();
         let m = self.model.read(cx);
@@ -536,19 +523,7 @@ impl ProjectsView {
         let selected = m.scope() == Some(scope);
         let activity = m.scope_activity(scope);
         let orchestrator = m.orchestrator_alive(scope, cx);
-        // A workspace's repositories, or the one of a single project.
-        let repos: Vec<(ProjectId, String)> = m
-            .scope_projects(scope)
-            .into_iter()
-            .filter_map(|p| {
-                let project = m.project(p)?;
-                let name = match scope {
-                    Scope::Workspace(_) => project.name.clone(),
-                    Scope::Project(_) => repo_folder(&project.root, &project.name),
-                };
-                Some((p, name))
-            })
-            .collect();
+        let repos = m.repositories(scope);
         let id = SharedString::from(match scope {
             Scope::Project(id) => format!("card-project-{id}"),
             Scope::Workspace(id) => format!("card-workspace-{id}"),
@@ -789,19 +764,14 @@ impl ProjectsView {
         )
     }
 
-    /// The "+" beside the heading: what adds a repository or workspace.
+    /// The "+" beside the heading: what adds a project.
     fn add_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let m = self.model.read(cx);
-        // Only a single project can grow into a workspace.
-        let single = m
-            .selected_project()
-            .filter(|_| m.selected_workspace().is_none());
         let this = cx.entity().downgrade();
         Button::new("projects-add")
             .ghost()
             .small()
             .icon(IconName::Plus)
-            .tooltip("Add a repo or workspace")
+            .tooltip("Add a project")
             .dropdown_menu(move |menu, _, _| {
                 let this = this.clone();
                 menu.item(
@@ -811,17 +781,8 @@ impl ProjectsView {
                             let _ = this.update(cx, |this, cx| this.pick_folder(cx));
                         }),
                 )
-                .when_some(single, |menu, p| {
-                    menu.item(
-                        PopupMenuItem::new("Add another repo\u{2026}")
-                            .icon(IconName::Layers)
-                            .on_click(move |_, window, cx| {
-                                crate::workspace_dialogs::ask_grow(p, window, cx)
-                            }),
-                    )
-                })
                 .item(
-                    PopupMenuItem::new("New workspace\u{2026}")
+                    PopupMenuItem::new("New project with several repos\u{2026}")
                         .icon(IconName::Layers)
                         .on_click(|_, window, cx| crate::workspace_dialogs::ask_new(window, cx)),
                 )
@@ -849,9 +810,7 @@ impl ProjectsView {
                 )
                 .into_any_element();
         }
-        let workspaces: Vec<_> = m.workspaces().iter().map(|w| w.id).collect();
-        let projects: Vec<_> = m.projects().iter().map(|p| p.id).collect();
-        let (active, other) = split_active(card_order(&workspaces, &projects), |s| {
+        let (active, other) = split_active(m.scopes(), |s| {
             let owned = m.scope_projects(s);
             let lanes: Vec<Lane> = owned
                 .iter()
@@ -971,16 +930,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn workspaces_come_before_projects_in_the_order_given() {
-        let (w1, w2) = (WorkspaceId::new(), WorkspaceId::new());
-        let (p1, p2) = (ProjectId::new(), ProjectId::new());
-        assert_eq!(
-            card_order(&[w1, w2], &[p1, p2]),
-            [w1.into(), w2.into(), Scope::Project(p1), Scope::Project(p2)]
-        );
-    }
-
-    #[test]
     fn a_card_is_active_when_selected_running_or_busy() {
         assert!(is_active(true, false, &[]));
         assert!(is_active(false, true, &[]));
@@ -1041,16 +990,6 @@ mod tests {
         );
         let elsewhere = [(1, Lane::Queued), (2, Lane::InReview), (3, Lane::Done)];
         assert!(by_lane(&elsewhere).is_empty());
-    }
-
-    #[test]
-    fn a_repository_is_named_after_its_folder() {
-        assert_eq!(repo_folder(Path::new("/code/shop-web"), "Shop"), "shop-web");
-        assert_eq!(
-            repo_folder(Path::new("/code/shop-web/"), "Shop"),
-            "shop-web"
-        );
-        assert_eq!(repo_folder(Path::new("/"), "Shop"), "Shop");
     }
 
     #[test]

@@ -5138,6 +5138,7 @@ dependencies = [
  "orch-agents",
  "orch-core",
  "orch-git",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

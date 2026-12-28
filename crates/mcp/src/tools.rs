@@ -45,7 +45,7 @@ impl MergeApprover for NeverApprove {
 #[derive(Clone)]
 pub struct OrchestratorTools {
     pub(crate) rt: Arc<Runtime>,
-    /// What this orchestrator works on: one project, or a workspace of several.
+    /// What this orchestrator works on: a project with one repository, or with several.
     pub(crate) scope: Scope,
     pub(crate) approver: Arc<dyn MergeApprover>,
     /// Merges waiting for the user or running, shared by all sessions of a server.
@@ -117,7 +117,7 @@ impl OrchestratorTools {
         (done, waiting)
     }
 
-    /// The projects this orchestrator works on, read fresh (the user can change a workspace).
+    /// The repositories this orchestrator works on, read fresh (the user can change them).
     fn projects(&self) -> Vec<Project> {
         self.rt.projects_in(self.scope)
     }
@@ -136,14 +136,20 @@ impl OrchestratorTools {
         let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
             return match projects.len() {
                 1 => Ok(projects.remove(0)),
-                0 => Err("this project or workspace was removed from Halyard".to_string()),
+                0 => Err("this project was removed from Halyard".to_string()),
                 _ => Err(format!(
                     "say which repository the task is for (`repo`): {}",
                     known()
                 )),
             };
         };
-        projects.retain(|p| p.name.eq_ignore_ascii_case(name) || p.root.as_os_str() == name);
+        let matches = |p: &Project| p.name.eq_ignore_ascii_case(name) || p.root.as_os_str() == name;
+        if projects.iter().any(matches) {
+            projects.retain(matches);
+        } else {
+            // The user can rename a project of one repository; its folder keeps its name.
+            projects.retain(|p| orch_runtime::folder_name(&p.root).eq_ignore_ascii_case(name));
+        }
         match projects.len() {
             1 => Ok(projects.remove(0)),
             0 => Err(format!(
@@ -157,7 +163,8 @@ impl OrchestratorTools {
         }
     }
 
-    /// The task as the model sees it; in a workspace with its repository's name.
+    /// The task as the model sees it; in a project of several repositories with its
+    /// repository's name.
     fn view(&self, t: &Task) -> TaskView {
         let mut view = TaskView::from(t);
         if matches!(self.scope, Scope::Workspace(_)) {
@@ -170,7 +177,7 @@ impl OrchestratorTools {
         view
     }
 
-    /// Parse an id and check the task belongs to this server's project or workspace.
+    /// Parse an id and check the task belongs to this server's project.
     pub(crate) fn own_task(&self, id: &str) -> Result<Task, String> {
         let id: TaskId = id
             .trim()
@@ -198,7 +205,7 @@ pub(crate) struct TaskView {
     id: String,
     /// The task's number in the project, as the user sees it ("#12").
     number: u32,
-    /// The repository's name, in a workspace (numbers are counted per repository).
+    /// The repository's name, in a project with several (numbers are counted per repository).
     #[serde(skip_serializing_if = "Option::is_none")]
     repo: Option<String>,
     title: String,
@@ -261,12 +268,12 @@ pub struct CreateTaskParams {
     /// Agent name from list_agents: one with `allowed: true`. Use the `preferred` agent unless
     /// the user named another.
     pub agent: String,
-    /// The repository the task works in, by name. Needed in a workspace with several
+    /// The repository the task works in, by name. Needed in a project with several
     /// repositories; a task changes only this one.
     #[serde(default)]
     pub repo: Option<String>,
     /// Ids of tasks that must reach review/done before this one starts. One in another
-    /// repository of the workspace must be merged first.
+    /// repository of the project must be merged first.
     #[serde(default)]
     pub depends_on: Vec<String>,
     /// Start right away when dependencies allow (default true).
@@ -348,8 +355,8 @@ pub struct DiffParams {
 impl OrchestratorTools {
     #[tool(
         description = "List the worker agents with their strengths, the models each accepts \
-        (for create_task's `model`), which ones the user allows for the tasks of this project or \
-        workspace and which one is preferred."
+        (for create_task's `model`), which ones the user allows for the tasks of this project \
+        and which one is preferred."
     )]
     async fn list_agents(&self) -> Result<String, String> {
         #[derive(Serialize)]
@@ -370,8 +377,8 @@ impl OrchestratorTools {
             medium_model: Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
             easy_model: Option<String>,
-            /// Whether the user lets this agent take tasks here: in this project, or in any
-            /// repository of the workspace.
+            /// Whether the user lets this agent take tasks here, in any repository of this
+            /// project.
             allowed: bool,
             /// The agent to use unless the user names another.
             #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -380,6 +387,7 @@ impl OrchestratorTools {
         let rt = self.rt.clone();
         let scope = self.scope;
         let agents = tokio::task::spawn_blocking(move || {
+            let scope = rt.home_scope(scope);
             let workers = rt.workers(scope);
             let preferred = rt.preferred_worker(scope);
             rt.agents()
@@ -558,7 +566,7 @@ impl OrchestratorTools {
     }
 
     #[tool(
-        description = "List every task of this project, or of every repository in the workspace \
+        description = "List every task of this project, in all its repositories \
         (oldest first), with its state, agent and result. State \"note\" is a bug or task the \
         user wrote down that you have not planned yet."
     )]
@@ -712,11 +720,11 @@ impl OrchestratorTools {
             variables: Vec<String>,
             entered: bool,
         }
-        // The sets of the workspace, for all its repositories, or those of the project.
+        // The project's sets, for all its repositories.
         let repos: Vec<String> = self.projects().into_iter().map(|p| p.name).collect();
         let sets: Vec<SetView> = self
             .rt
-            .credential_sets(self.scope)
+            .credential_sets(self.rt.home_scope(self.scope))
             .into_iter()
             .map(|s| SetView {
                 entered: s.entered(),
@@ -730,7 +738,7 @@ impl OrchestratorTools {
 
     #[tool(
         description = "Save a handoff note for the next orchestrator session of this project \
-        or workspace (replaces the last one). The next session gets it in its first message. Call it at the \
+        (replaces the last one). The next session gets it in its first message. Call it at the \
         end of a wrap-up."
     )]
     async fn save_handoff(
@@ -747,7 +755,7 @@ impl OrchestratorTools {
     #[tool(
         description = "Merge a reviewed task's branch into the project branch it started from \
         (`base`). Only works for tasks in review, while that branch is checked out. Asks the user for approval first, unless they allowed \
-        auto-merge for this project or workspace; then it merges at once. A merge that conflicts is never made."
+        auto-merge in this project's Project settings; then it merges at once. A merge that conflicts is never made."
     )]
     async fn merge_task(&self, Parameters(p): Parameters<TaskIdParams>) -> Result<String, String> {
         let task = self.own_task(&p.id)?;

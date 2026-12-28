@@ -251,9 +251,11 @@ async fn a_task_uses_the_sets_of_where_it_was_made() {
         orchestrator_agent: "ai".into(),
         created_at: chrono::Utc::now(),
     };
-    let mut w = rt.save_workspace(workspace(vec![other, p])).unwrap();
-    // One the project is not in: nobody gets its sets here.
-    let far = rt.save_workspace(workspace(vec![other])).unwrap();
+    let mut w = rt.save_workspace(workspace(vec![other])).unwrap();
+    // One the repository is not in: nobody gets its sets here. (Only old data has a
+    // repository in two, so it is written as is.)
+    let far = workspace(vec![other]);
+    rt.store().upsert_workspace(&far).unwrap();
     rt.save_credential_set(far.id, None, "far", staging(Some("faraway")))
         .unwrap();
     let mut of_workspace = staging(Some("shared-pw"));
@@ -265,14 +267,17 @@ async fn a_task_uses_the_sets_of_where_it_was_made() {
     rt.save_credential_set(p, None, "staging", staging(Some(PASSWORD)))
         .unwrap();
 
-    // Made in the project on its own: its own sets only, none of the workspace's.
+    // In a project of its own: that one's sets only, none of the others'.
     let id = start(&rt, p);
     let out = rt.wait_for(&[id], WAIT).await.unwrap().remove(0);
     let out = out.result.unwrap();
     assert!(out.contains(&format!("user=anna pass={MASK}")), "{out}");
     assert!(out.contains("(there is: staging)"), "{out}");
 
-    // Made in the workspace: the workspace's sets only. The missing one is asked for there.
+    // Part of a project with several: that one's sets only, also for a task made before or
+    // without it. The missing one is asked for there.
+    w.projects = vec![other, p];
+    rt.save_workspace(w.clone()).unwrap();
     let id = start_in(&rt, p, Some(w.id));
     let shared = |name: &str| (Scope::from(w.id), name.to_string());
     let until = std::time::Instant::now() + WAIT;
@@ -291,7 +296,8 @@ async fn a_task_uses_the_sets_of_where_it_was_made() {
     let err = rt.send_message(id, "use common-pw".into()).unwrap_err();
     assert!(err.to_string().contains("credentials"), "{err}");
 
-    // A worker that waits is told when its repository leaves the workspace.
+    // A worker that waits, and whose repository leaves, waits for the set of the same name
+    // that the repository has from then on, without a value.
     rt.forget_credentials(w.id, "common");
     let id = start_in(&rt, p, Some(w.id));
     let until = std::time::Instant::now() + WAIT;
@@ -302,9 +308,16 @@ async fn a_task_uses_the_sets_of_where_it_was_made() {
     w.projects = vec![other];
     let id_w = w.id;
     rt.save_workspace(w).unwrap();
-    let t = rt.wait_for(&[id], WAIT).await.unwrap().remove(0);
-    assert!(t.result.unwrap().contains("there is no credential set"));
-    assert_eq!(rt.credential_request(id), None);
+    let own = |name: &str| (Scope::from(p), name.to_string());
+    let until = std::time::Instant::now() + WAIT;
+    while rt.credential_request(id).is_none_or(|r| r.0 != p.into()) {
+        assert!(std::time::Instant::now() < until, "no request");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(rt.credential_request(id), Some(own("common")));
+    assert!(rt.credential_sets(p).iter().all(|s| !s.entered()));
+    rt.cancel_task(id).unwrap();
+    rt.wait_for(&[id], WAIT).await.unwrap();
     // Deleting the workspace deletes its sets.
     rt.remove_workspace(id_w).unwrap();
     assert!(rt.credential_sets(id_w).is_empty());

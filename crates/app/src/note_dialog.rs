@@ -23,7 +23,7 @@ struct Draft {
     error: Option<String>,
 }
 
-/// "Add a bug or task" for the project shown, or one of the workspace's.
+/// "Add a bug or task" for the project shown, in one of its repositories.
 pub fn ask_new(window: &mut Window, cx: &mut App) {
     let Some(project) = AppModel::global(cx).read(cx).selected_project() else {
         return;
@@ -55,7 +55,7 @@ fn ask(id: Option<TaskId>, project: ProjectId, window: &mut Window, cx: &mut App
         };
         // Only a new note can choose: its number is counted in its repository.
         let repos: Vec<(ProjectId, String)> = match (id, m.selected_workspace()) {
-            (None, Some(w)) => m
+            (None, Some(w)) if m.several(w.into()) => m
                 .scope_projects(w.into())
                 .into_iter()
                 .filter_map(|p| Some((p, m.project(p)?.name.clone())))

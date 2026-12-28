@@ -158,6 +158,83 @@ fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
+/// Several writes that belong together (see [`Store::apply`]).
+#[derive(Default)]
+pub struct Change<'a> {
+    pub projects: &'a [Project],
+    /// Created or replaced, with its projects in the given order.
+    pub workspace: Option<&'a Workspace>,
+    /// Removed; its projects stay.
+    pub deleted: Option<WorkspaceId>,
+    /// Settings to set, or with `None` to remove.
+    pub settings: &'a [(String, Option<String>)],
+}
+
+fn write_project(conn: &rusqlite::Connection, project: &Project) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO projects (id, name, root, orchestrator_agent, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            root = excluded.root,
+            orchestrator_agent = excluded.orchestrator_agent,
+            created_at = excluded.created_at",
+        params![
+            project.id.to_string(),
+            project.name,
+            path_str(&project.root),
+            project.orchestrator_agent,
+            ts(&project.created_at),
+        ],
+    )?;
+    Ok(())
+}
+
+fn write_workspace(conn: &rusqlite::Connection, w: &Workspace) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO workspaces (id, name, orchestrator_agent, created_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            orchestrator_agent = excluded.orchestrator_agent",
+        params![
+            w.id.to_string(),
+            w.name,
+            w.orchestrator_agent,
+            ts(&w.created_at)
+        ],
+    )?;
+    conn.execute(
+        "DELETE FROM workspace_projects WHERE workspace_id = ?1",
+        params![w.id.to_string()],
+    )?;
+    for (ix, p) in w.projects.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO workspace_projects (workspace_id, project_id, position)
+             VALUES (?1, ?2, ?3)",
+            params![w.id.to_string(), p.to_string(), ix as i64],
+        )?;
+    }
+    Ok(())
+}
+
+fn write_settings(
+    conn: &rusqlite::Connection,
+    values: &[(String, Option<String>)],
+) -> StoreResult<()> {
+    for (key, value) in values {
+        match value {
+            Some(v) => conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, v],
+            )?,
+            None => conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?,
+        };
+    }
+    Ok(())
+}
+
 fn project_from_row(r: &Row<'_>) -> rusqlite::Result<Project> {
     let id: String = r.get(0)?;
     let root: String = r.get(2)?;
@@ -302,40 +379,35 @@ impl Store {
 
     /// Set (or with `None` remove) several settings at once: all of them or none.
     pub fn set_settings(&self, values: &[(String, Option<String>)]) -> StoreResult<()> {
+        self.apply(&Change {
+            settings: values,
+            ..Change::default()
+        })
+    }
+
+    /// Write everything in `change`, or nothing when any part of it fails.
+    pub fn apply(&self, change: &Change<'_>) -> StoreResult<()> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        for (key, value) in values {
-            match value {
-                Some(v) => tx.execute(
-                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    params![key, v],
-                )?,
-                None => tx.execute("DELETE FROM settings WHERE key = ?1", params![key])?,
-            };
+        for project in change.projects {
+            write_project(&tx, project)?;
         }
+        if let Some(w) = change.workspace {
+            write_workspace(&tx, w)?;
+        }
+        if let Some(id) = change.deleted {
+            tx.execute(
+                "DELETE FROM workspaces WHERE id = ?1",
+                params![id.to_string()],
+            )?;
+        }
+        write_settings(&tx, change.settings)?;
         tx.commit()?;
         Ok(())
     }
 
     pub fn upsert_project(&self, project: &Project) -> StoreResult<()> {
-        self.lock().execute(
-            "INSERT INTO projects (id, name, root, orchestrator_agent, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                root = excluded.root,
-                orchestrator_agent = excluded.orchestrator_agent,
-                created_at = excluded.created_at",
-            params![
-                project.id.to_string(),
-                project.name,
-                path_str(&project.root),
-                project.orchestrator_agent,
-                ts(&project.created_at),
-            ],
-        )?;
-        Ok(())
+        write_project(&self.lock(), project)
     }
 
     pub fn get_project(&self, id: ProjectId) -> StoreResult<Option<Project>> {
@@ -371,34 +443,10 @@ impl Store {
 
     /// Create a workspace or replace it, with its projects in the given order.
     pub fn upsert_workspace(&self, w: &Workspace) -> StoreResult<()> {
-        let mut conn = self.lock();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO workspaces (id, name, orchestrator_agent, created_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                orchestrator_agent = excluded.orchestrator_agent",
-            params![
-                w.id.to_string(),
-                w.name,
-                w.orchestrator_agent,
-                ts(&w.created_at)
-            ],
-        )?;
-        tx.execute(
-            "DELETE FROM workspace_projects WHERE workspace_id = ?1",
-            params![w.id.to_string()],
-        )?;
-        for (ix, p) in w.projects.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO workspace_projects (workspace_id, project_id, position)
-                 VALUES (?1, ?2, ?3)",
-                params![w.id.to_string(), p.to_string(), ix as i64],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+        self.apply(&Change {
+            workspace: Some(w),
+            ..Change::default()
+        })
     }
 
     /// Ordered by created_at ascending.
