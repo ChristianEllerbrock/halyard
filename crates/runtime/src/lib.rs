@@ -5,6 +5,7 @@ pub mod credentials;
 mod explain;
 mod owner;
 mod research;
+mod takeover;
 
 pub use explain::Explanation;
 
@@ -101,21 +102,34 @@ fn difficulty_model_key(agent: &str, d: Difficulty) -> String {
     format!("agent.{agent}.model.{}", d.as_str())
 }
 
-/// Settings key of the AIs that may take a project's tasks (comma separated; unset: all).
-fn workers_key(project: ProjectId) -> String {
-    format!("project.{project}.workers")
-}
-
-/// Settings key of the AI a project's tasks go to unless the user names another.
-fn preferred_worker_key(project: ProjectId) -> String {
-    format!("project.{project}.preferred_worker")
-}
+/// Settings names (see [`Scope::key`]) of what a project or workspace can set: the AIs that may
+/// take its tasks (comma separated; unset: all), the AI they go to unless the user names
+/// another, "Allow auto-merge when no conflicts", "Research project" and "Fast-forward when
+/// possible" (unset: on).
+const WORKERS: &str = "workers";
+const PREFERRED_WORKER: &str = "preferred_worker";
+const AUTO_MERGE: &str = "auto_merge";
+const RESEARCH: &str = "research";
+const FAST_FORWARD: &str = "fast_forward";
 
 /// Settings names (see [`Scope::key`]) of the handoff note, when it was saved (RFC 3339) and
 /// the scope's own wrap-up request (unset: [`default_wrap_up`]).
 const HANDOFF: &str = "handoff";
 const HANDOFF_AT: &str = "handoff_at";
 const WRAP_UP: &str = "wrap_up";
+
+/// Everything saved under a scope's keys here, to remove with it (credential sets apart).
+const SCOPE_SETTINGS: [&str; 9] = [
+    WORKERS,
+    PREFERRED_WORKER,
+    AUTO_MERGE,
+    RESEARCH,
+    FAST_FORWARD,
+    HANDOFF,
+    HANDOFF_AT,
+    WRAP_UP,
+    takeover::TAKEN_OVER,
+];
 
 /// Asks a task's agent to say which step it is at, for the progress on its card (the app
 /// reads the lines). Not all CLIs have a to-do list in this mode, but all can write a line.
@@ -163,21 +177,6 @@ pub fn default_wrap_up(scope: Scope) -> &'static str {
 pub struct Handoff {
     pub note: String,
     pub saved_at: DateTime<Utc>,
-}
-
-/// Settings key of a project's "Allow auto-merge when no conflicts".
-fn auto_merge_key(project: ProjectId) -> String {
-    format!("project.{project}.auto_merge")
-}
-
-/// Settings key of a project's "Research project".
-fn research_key(project: ProjectId) -> String {
-    format!("project.{project}.research")
-}
-
-/// Settings key of a project's "Fast-forward when possible" (unset: on).
-fn fast_forward_key(project: ProjectId) -> String {
-    format!("project.{project}.fast_forward")
 }
 
 impl Runtime {
@@ -344,11 +343,27 @@ impl Runtime {
         self.set_setting(&difficulty_model_key(agent, d), model)
     }
 
-    /// The AIs that may take this project's tasks, in the agent list's order. All of them
+    /// The scope whose settings a task follows: the workspace it was made in, if that still
+    /// exists and still has the task's project; else the project.
+    pub fn settings_scope(&self, task: &Task) -> Scope {
+        self.scope_for(task.project_id, task.workspace_id)
+    }
+
+    /// [`Runtime::settings_scope`] of a task of `project` made in `workspace`.
+    fn scope_for(&self, project: ProjectId, workspace: Option<WorkspaceId>) -> Scope {
+        workspace
+            .filter(|w| {
+                self.workspace(*w)
+                    .is_some_and(|w| w.projects.contains(&project))
+            })
+            .map_or(Scope::Project(project), Scope::Workspace)
+    }
+
+    /// The AIs that may take the scope's tasks, in the agent list's order. All of them
     /// unless the user narrowed it (names no longer configured are ignored).
-    pub fn workers(&self, project: ProjectId) -> Vec<String> {
+    pub fn workers(&self, scope: impl Into<Scope>) -> Vec<String> {
         let all = self.agents().into_iter().map(|a| a.name);
-        match self.setting(&workers_key(project)) {
+        match self.setting(&scope.into().key(WORKERS)) {
             None => all.collect(),
             Some(list) => {
                 let set: Vec<&str> = list.split(',').map(str::trim).collect();
@@ -357,9 +372,10 @@ impl Runtime {
         }
     }
 
-    /// Allow or disallow an AI for this project's tasks. The last allowed AI cannot be removed.
-    pub fn set_worker(&self, project: ProjectId, agent: &str, allowed: bool) -> Result<()> {
-        let mut list = self.workers(project);
+    /// Allow or disallow an AI for the scope's tasks. The last allowed AI cannot be removed.
+    pub fn set_worker(&self, scope: impl Into<Scope>, agent: &str, allowed: bool) -> Result<()> {
+        let scope = scope.into();
+        let mut list = self.workers(scope);
         list.retain(|a| a != agent);
         if allowed {
             list.push(agent.to_string());
@@ -368,27 +384,29 @@ impl Runtime {
         }
         let all: Vec<String> = self.agents().into_iter().map(|a| a.name).collect();
         let value = (!all.iter().all(|a| list.contains(a))).then(|| list.join(","));
-        self.set_setting(&workers_key(project), value.as_deref())?;
-        if !allowed && self.preferred_worker(project).as_deref() == Some(agent) {
-            self.set_preferred_worker(project, None)?;
+        self.set_setting(&scope.key(WORKERS), value.as_deref())?;
+        if !allowed && self.preferred_worker(scope).as_deref() == Some(agent) {
+            self.set_preferred_worker(scope, None)?;
         }
         Ok(())
     }
 
-    /// The AI this project's tasks go to unless the user names another; it is always one of
+    /// The AI the scope's tasks go to unless the user names another; it is always one of
     /// [`Runtime::workers`].
-    pub fn preferred_worker(&self, project: ProjectId) -> Option<String> {
-        let p = self.setting(&preferred_worker_key(project))?;
-        self.workers(project).contains(&p).then_some(p)
+    pub fn preferred_worker(&self, scope: impl Into<Scope>) -> Option<String> {
+        let scope = scope.into();
+        let p = self.setting(&scope.key(PREFERRED_WORKER))?;
+        self.workers(scope).contains(&p).then_some(p)
     }
 
-    pub fn set_preferred_worker(&self, project: ProjectId, agent: Option<&str>) -> Result<()> {
+    pub fn set_preferred_worker(&self, scope: impl Into<Scope>, agent: Option<&str>) -> Result<()> {
+        let scope = scope.into();
         if let Some(a) = agent
-            && !self.workers(project).iter().any(|w| w == a)
+            && !self.workers(scope).iter().any(|w| w == a)
         {
-            bail!("{a} is not allowed to take this project's tasks");
+            bail!("{a} is not allowed to take these tasks");
         }
-        self.set_setting(&preferred_worker_key(project), agent)
+        self.set_setting(&scope.key(PREFERRED_WORKER), agent)
     }
 
     // ----- workspaces -----
@@ -422,7 +440,11 @@ impl Runtime {
             projects,
             ..w
         };
+        let new = self.workspace(w.id).is_none();
         self.store.upsert_workspace(&w)?;
+        if new {
+            self.take_over_settings_of(&w);
+        }
         self.bus.publish(BusEvent::WorkspaceChanged(w.clone()));
         // Its credentials are for the projects it has now.
         self.credentials_changed();
@@ -432,12 +454,17 @@ impl Runtime {
     /// Delete a workspace and its settings; its projects and their tasks stay.
     pub fn remove_workspace(&self, id: WorkspaceId) -> Result<()> {
         self.store.delete_workspace(id)?;
-        for name in [HANDOFF, HANDOFF_AT, WRAP_UP] {
-            let _ = self.set_setting(&Scope::Workspace(id).key(name), None);
-        }
-        self.remove_credentials_of(id.into());
+        self.remove_settings_of(id.into());
         self.bus.publish(BusEvent::WorkspaceRemoved(id));
         Ok(())
+    }
+
+    /// The project or workspace was removed: so is what was set for it.
+    fn remove_settings_of(&self, scope: Scope) {
+        for name in SCOPE_SETTINGS {
+            let _ = self.set_setting(&scope.key(name), None);
+        }
+        self.remove_credentials_of(scope);
     }
 
     /// The projects of a scope, in the workspace's order; read fresh, so a change to the
@@ -622,50 +649,50 @@ impl Runtime {
         (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 
-    /// Whether the orchestrator may merge this project's reviewed tasks without asking the
+    /// Whether the orchestrator may merge the scope's reviewed tasks without asking the
     /// user. A merge that conflicts is still not made (see `Repo::merge`).
-    pub fn auto_merge(&self, project: ProjectId) -> bool {
-        self.setting(&auto_merge_key(project)).as_deref() == Some("true")
+    pub fn auto_merge(&self, scope: impl Into<Scope>) -> bool {
+        self.setting(&scope.into().key(AUTO_MERGE)).as_deref() == Some("true")
     }
 
-    pub fn set_auto_merge(&self, project: ProjectId, on: bool) -> Result<()> {
-        self.set_setting(&auto_merge_key(project), on.then_some("true"))
+    pub fn set_auto_merge(&self, scope: impl Into<Scope>, on: bool) -> Result<()> {
+        self.set_setting(&scope.into().key(AUTO_MERGE), on.then_some("true"))
     }
 
-    /// Whether the project collects facts from the web instead of changing code: its
-    /// orchestrator and its workers get other instructions (`research.rs`).
-    pub fn research(&self, project: ProjectId) -> bool {
-        self.setting(&research_key(project)).as_deref() == Some("true")
+    /// Whether the scope's work is collecting facts from the web instead of changing code:
+    /// its orchestrator and its workers get other instructions (`research.rs`).
+    pub fn research(&self, scope: impl Into<Scope>) -> bool {
+        self.setting(&scope.into().key(RESEARCH)).as_deref() == Some("true")
     }
 
-    pub fn set_research(&self, project: ProjectId, on: bool) -> Result<()> {
-        self.set_setting(&research_key(project), on.then_some("true"))
+    pub fn set_research(&self, scope: impl Into<Scope>, on: bool) -> Result<()> {
+        self.set_setting(&scope.into().key(RESEARCH), on.then_some("true"))
     }
 
-    /// The research instructions for the scope's orchestrator, if any of its projects is one.
+    /// The research instructions for the scope's orchestrator, if it is for research.
     fn research_rules(&self, scope: Scope) -> Option<String> {
-        match scope {
-            Scope::Project(p) => self.research(p).then(|| research::orchestrator_rules(&[])),
-            Scope::Workspace(_) => {
-                let projects = self.projects_in(scope);
-                let names: Vec<String> = projects
-                    .into_iter()
-                    .filter(|p| self.research(p.id))
-                    .map(|p| p.name)
-                    .collect();
-                (!names.is_empty()).then(|| research::orchestrator_rules(&names))
-            }
+        if !self.research(scope) {
+            return None;
         }
+        let repos: Vec<String> = match scope {
+            Scope::Project(_) => Vec::new(),
+            Scope::Workspace(_) => self
+                .projects_in(scope)
+                .into_iter()
+                .map(|p| p.name)
+                .collect(),
+        };
+        Some(research::orchestrator_rules(&repos))
     }
 
-    /// Whether merging a task fast-forwards the project's branch when it can (the default),
-    /// rather than always making a merge commit.
-    pub fn fast_forward(&self, project: ProjectId) -> bool {
-        self.setting(&fast_forward_key(project)).as_deref() != Some("false")
+    /// Whether merging a task fast-forwards the branch when it can (the default), rather
+    /// than always making a merge commit.
+    pub fn fast_forward(&self, scope: impl Into<Scope>) -> bool {
+        self.setting(&scope.into().key(FAST_FORWARD)).as_deref() != Some("false")
     }
 
-    pub fn set_fast_forward(&self, project: ProjectId, on: bool) -> Result<()> {
-        self.set_setting(&fast_forward_key(project), (!on).then_some("false"))
+    pub fn set_fast_forward(&self, scope: impl Into<Scope>, on: bool) -> Result<()> {
+        self.set_setting(&scope.into().key(FAST_FORWARD), (!on).then_some("false"))
     }
 
     /// The models an agent's CLI accepts. The first call may run the CLI's list command
@@ -729,10 +756,15 @@ impl Runtime {
     pub fn create_task(&self, project_id: ProjectId, new: NewTask) -> Result<Task> {
         let project = self.project(project_id)?;
         let agent = self.agent(&new.agent)?;
-        let workers = self.workers(project_id);
+        let scope = self.scope_for(project_id, new.workspace);
+        let workers = self.workers(scope);
         if !workers.contains(&agent.name) {
+            let of = match scope {
+                Scope::Project(_) => "project",
+                Scope::Workspace(_) => "workspace",
+            };
             bail!(
-                "{} may not take this project's tasks (the user's setting). Allowed: {}",
+                "{} may not take tasks here (the user's setting for this {of}). Allowed: {}",
                 agent.name,
                 workers.join(", ")
             );
@@ -1041,7 +1073,7 @@ impl Runtime {
         self.transition(&mut task, TaskAction::Start)?;
 
         let cwd = task.worktree.clone().expect("worktree set above");
-        let rules = if self.research(task.project_id) {
+        let rules = if self.research(self.settings_scope(&task)) {
             format!("{}\n\n{STEP_RULES}", research::WORKER_RULES)
         } else {
             STEP_RULES.to_string()
@@ -1545,7 +1577,7 @@ impl Runtime {
             };
             bail!(
                 "can't merge #{} yet: it belongs to the branch \"{base}\", but {} is on \
-                 {current}. The user has to switch back to \"{base}\" in the sidebar first",
+                 {current}. The user has to switch back to \"{base}\" in the Graph first",
                 task.number,
                 project.name
             );
@@ -1605,7 +1637,7 @@ impl Runtime {
         let outcome = repo.merge(
             &branch,
             &format!("Merge #{}: {}", task.number, task.title),
-            self.fast_forward(project.id),
+            self.fast_forward(self.settings_scope(&task)),
         )?;
         drop(tree);
         if matches!(outcome, MergeOutcome::Conflict { .. }) {
@@ -1765,19 +1797,7 @@ impl Runtime {
             }
         }
         self.store.delete_project(project)?;
-        for key in [
-            auto_merge_key(project),
-            fast_forward_key(project),
-            research_key(project),
-            workers_key(project),
-            preferred_worker_key(project),
-            Scope::Project(project).key(HANDOFF),
-            Scope::Project(project).key(HANDOFF_AT),
-            Scope::Project(project).key(WRAP_UP),
-        ] {
-            let _ = self.set_setting(&key, None);
-        }
-        self.remove_credentials_of(project.into());
+        self.remove_settings_of(project.into());
         self.bus.publish(BusEvent::ProjectRemoved(project));
         // Its workspaces go on with their other projects; one left empty goes too.
         for mut w in workspaces {

@@ -28,37 +28,16 @@ impl CredentialsSection {
             error: None,
         }
     }
-
-    /// Names the workspace sets that the tasks of this project can use as well.
-    fn shared(&self, cx: &Context<Self>) -> Option<String> {
-        let Scope::Project(project) = self.scope else {
-            return None;
-        };
-        let m = self.model.read(cx);
-        let sets: Vec<String> = m
-            .runtime()
-            .usable_credential_sets(project, None)
-            .into_iter()
-            .filter(|(scope, _)| *scope != self.scope)
-            .map(|(scope, s)| {
-                let workspace = m.scope_name(scope).unwrap_or_default();
-                format!("{} (workspace {workspace})", s.name)
-            })
-            .collect();
-        (!sets.is_empty()).then(|| format!("Also usable here: {}", sets.join(", ")))
-    }
 }
 
 impl Render for CredentialsSection {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let scope = self.scope;
-        let shared = self.shared(cx);
         let whose = match scope {
-            Scope::Project(_) => "Only tasks of this repository can use these sets.",
+            Scope::Project(_) => "Only tasks of this project on its own can use these sets.",
             Scope::Workspace(_) => {
-                "Tasks of all repositories in this workspace can use these sets; if a \
-                 repository has its own set with the same name, its tasks use that one."
+                "Only tasks made in this workspace can use these sets, in all its repositories."
             }
         };
         let sets = self.model.read(cx).runtime().credential_sets(scope);
@@ -143,9 +122,6 @@ impl Render for CredentialsSection {
             );
         }
         let list = list
-            .when_some(shared, |d, text| {
-                d.child(div().text_sm().text_color(theme.muted_foreground).child(text))
-            })
             .child(
                 div().flex().flex_row().child(
                     Button::new("credentials-add")

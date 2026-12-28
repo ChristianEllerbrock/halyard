@@ -1,6 +1,6 @@
-//! Token and cost totals of a project's tasks, for the Stats tab.
+//! Token and cost totals of a project's or a workspace's tasks, for the Stats tab.
 
-use orch_core::model::{Task, TaskId, TaskState};
+use orch_core::model::{ProjectId, Task, TaskId, TaskState};
 
 /// Totals of a group of tasks (one agent, one model, or all).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -36,6 +36,7 @@ impl Row {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopTask {
     pub id: TaskId,
+    pub project: ProjectId,
     pub title: String,
     pub agent: String,
     pub tokens: u64,
@@ -82,6 +83,7 @@ pub fn compute<'a>(
         if t.tokens.is_some() || t.cost_usd.is_some() {
             top.push(TopTask {
                 id: t.id,
+                project: t.project_id,
                 title: t.title.clone(),
                 agent: t.agent.clone(),
                 tokens: t.tokens.unwrap_or(0),
@@ -96,6 +98,27 @@ pub fn compute<'a>(
     top.truncate(TOP);
     s.top = top;
     s
+}
+
+/// One row per repository of a workspace, in the order given, also for those without tasks.
+/// Notes do not count, as in [`compute`].
+pub fn by_repository<'a>(
+    repositories: &[(ProjectId, String)],
+    tasks: impl IntoIterator<Item = &'a Task>,
+) -> Vec<Row> {
+    let mut rows: Vec<Row> = repositories
+        .iter()
+        .map(|(_, name)| Row {
+            label: name.clone(),
+            ..Row::default()
+        })
+        .collect();
+    for t in tasks.into_iter().filter(|t| t.state != TaskState::Note) {
+        if let Some(i) = repositories.iter().position(|(p, _)| *p == t.project_id) {
+            rows[i].add(t);
+        }
+    }
+    rows
 }
 
 fn group<'r>(rows: &'r mut Vec<Row>, label: &str) -> &'r mut Row {
@@ -123,6 +146,48 @@ pub fn cost_text(row: &Row) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_workspace_totals_its_repositories_and_lists_each_one() {
+        let [a, b, empty, outside] = std::array::from_fn(|_| ProjectId::new());
+        let of = |project, state, tokens| Task {
+            project_id: project,
+            ..task("t", "claude", None, state, Some(tokens), Some(1.))
+        };
+        let tasks = [
+            of(a, TaskState::Done, 10),
+            of(b, TaskState::Failed, 5),
+            of(a, TaskState::Running, 1),
+            of(b, TaskState::Note, 100),
+        ];
+        let repositories = [
+            (empty, "empty".to_string()),
+            (b, "back".to_string()),
+            (a, "app".to_string()),
+        ];
+        let total = compute(&tasks, |_| None).total;
+        assert_eq!((total.tasks, total.tokens, total.priced), (3, 16, 3));
+        let rows = by_repository(&repositories, &tasks);
+        let seen: Vec<_> = rows
+            .iter()
+            .map(|r| (r.label.as_str(), r.tasks, r.finished, r.failed, r.tokens))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("empty", 0, 0, 0, 0),
+                ("back", 1, 0, 1, 5),
+                ("app", 2, 1, 0, 11)
+            ]
+        );
+        // A repository that is not listed adds no row.
+        let other = [of(outside, TaskState::Done, 7)];
+        assert!(
+            by_repository(&repositories, &other)
+                .iter()
+                .all(|r| r.tasks == 0)
+        );
+    }
 
     fn task(
         title: &str,

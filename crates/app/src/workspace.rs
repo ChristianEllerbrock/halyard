@@ -1,13 +1,15 @@
-//! The main window: toolbar on top, then a dock area with projects (left), board and task
-//! threads (center), inspector (right) and terminals (bottom). See docs/ui-design.md.
+//! The main window: toolbar on top, then the navigation rail (see `rail`), the Projects view
+//! when open (see `projects_view`) and a dock area with board and task threads (center),
+//! inspector (right) and terminals (bottom). See docs/ui-design.md.
 
 use crate::arrange::{self, Beside};
 use crate::format::fmt_tokens;
 use crate::layout;
 use crate::panels::{
     BoardPanel, CodePanel, DiffPanel, HistoryPanel, InspectorPanel, ProjectSettingsPanel,
-    ProjectsPanel, RebasePanel, StatsPanel, TerminalPanel, ThreadPanel, WorkspaceSettingsPanel,
+    RebasePanel, StatsPanel, TerminalPanel, ThreadPanel, WorkspaceSettingsPanel,
 };
+use crate::projects_view::ProjectsView;
 use crate::state::{AppModel, CenterView, Lane, ModelEvent, OpenTarget};
 use crate::tab_history::{Group, TabHistory};
 use crate::tab_menu::CloseTabs;
@@ -59,6 +61,8 @@ struct Stash {
 pub struct Workspace {
     model: Entity<AppModel>,
     dock: Entity<DockArea>,
+    /// The column beside the rail, drawn while it is open.
+    projects: Entity<ProjectsView>,
     /// Center tabs by what they show; a closed tab is noticed and opened anew.
     threads: HashMap<TaskId, PanelId>,
     tabs: HashMap<OpenTarget, PanelId>,
@@ -96,6 +100,23 @@ pub struct Workspace {
     save_window: Option<Task<()>>,
     /// How to take each closable tab out of the dock (removal needs the typed entity).
     closers: HashMap<PanelId, RemoveTab>,
+}
+
+/// Whether the tab is of its owner's scope alone: the Graph, Stats and Settings of a project
+/// are not shown in a workspace that holds it, nor the workspace's for one of its projects.
+/// Other tabs of a project (files, diffs, rebases, threads) show in both.
+fn of_its_scope_alone(view: &Arc<dyn PanelView>) -> bool {
+    let view = view.view();
+    view.clone().downcast::<HistoryPanel>().is_ok()
+        || view.clone().downcast::<StatsPanel>().is_ok()
+        || view.clone().downcast::<ProjectSettingsPanel>().is_ok()
+        || view.downcast::<WorkspaceSettingsPanel>().is_ok()
+}
+
+/// Whether a tab of `owner` is shown while `scope`, holding `projects`, is selected.
+/// `alone`: see [`of_its_scope_alone`].
+fn tab_visible(owner: Scope, alone: bool, scope: Scope, projects: &[ProjectId]) -> bool {
+    owner == scope || !alone && matches!(owner, Scope::Project(p) if projects.contains(&p))
 }
 
 /// The center's splits in which at least two slots hold one of `panes`, with their slot counts.
@@ -136,6 +157,7 @@ impl Workspace {
         let mut this = Self {
             model: model.clone(),
             dock: dock.clone(),
+            projects: cx.new(ProjectsView::new),
             threads: HashMap::new(),
             tabs: HashMap::new(),
             history: TabHistory::default(),
@@ -191,6 +213,7 @@ impl Workspace {
 
         cx.subscribe_in(&dock, window, |this, _, ev: &DockEvent, window, cx| {
             if matches!(ev, DockEvent::LayoutChanged) {
+                this.drop_empty_left_dock(window, cx);
                 this.sync_history(window, cx);
                 if this.sync_placement(cx) {
                     this.report_center(window, cx);
@@ -269,6 +292,19 @@ impl Workspace {
         this
     }
 
+    /// The left dock only holds tabs the user dragged there. Once the last one is gone, the
+    /// dock goes too, with its button in the center's tab bar.
+    fn drop_empty_left_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dock.update(cx, |area, cx| {
+            let empty = area
+                .layout(DockPlacement::Left)
+                .is_some_and(|tree| tree.panels().next().is_none());
+            if empty {
+                area.remove_dock(DockPlacement::Left, window, cx);
+            }
+        });
+    }
+
     /// The zoom changed by `factor`: the docks around the center keep showing as much as before.
     fn scale_docks(&mut self, factor: f32, window: &mut Window, cx: &mut Context<Self>) {
         self.dock.update(cx, |area, cx| {
@@ -285,11 +321,9 @@ impl Workspace {
         self.schedule_save(cx);
     }
 
-    /// The layout of a first start: sidebar tabs left, board center, inspector right, shell
-    /// below.
+    /// The layout of a first start: board center, inspector right, shell below.
     fn default_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dock = self.dock.clone();
-        let projects = cx.new(ProjectsPanel::new);
         let board = cx.new(BoardPanel::new);
         self.board = PanelId::from(board.entity_id());
         let inspector = cx.new(InspectorPanel::new);
@@ -300,12 +334,6 @@ impl Workspace {
         dock.update(cx, |area, cx| {
             area.set_center(
                 DockLayout::tabs().panel_view(panel_handle(board), cx),
-                window,
-                cx,
-            );
-            area.set_dock(
-                DockPlacement::Left,
-                DockLayout::tabs().panel_view(panel_handle(projects), cx),
                 window,
                 cx,
             );
@@ -321,7 +349,6 @@ impl Workspace {
                 window,
                 cx,
             );
-            area.set_dock_size(DockPlacement::Left, zpx(260.), window, cx);
             area.set_dock_size(DockPlacement::Right, zpx(340.), window, cx);
             area.set_dock_size(DockPlacement::Bottom, zpx(300.), window, cx);
         });
@@ -454,7 +481,7 @@ impl Workspace {
                     }
                 });
             }
-            // Every pane reported its thread; the sidebar highlights the first.
+            // Every pane reported its thread; the Projects view highlights the first.
             AppModel::report_view(CenterView::Thread(shown), true, cx);
             this.schedule_save(cx);
         });
@@ -466,7 +493,39 @@ impl Workspace {
             self.select_tab(self.board, window, cx);
             return;
         }
-        if let OpenTarget::WorkspaceSettings { workspace } = target {
+        // A workspace has one Graph, Stats and Settings page for all its projects.
+        if let OpenTarget::ProjectSettings { project }
+        | OpenTarget::Stats { project }
+        | OpenTarget::History { project } = target
+            && let Scope::Workspace(workspace) = self.model.read(cx).shown_scope(project)
+        {
+            match target {
+                OpenTarget::ProjectSettings { .. } => {
+                    let settings = OpenTarget::WorkspaceSettings { workspace };
+                    self.open_target(settings, window, cx);
+                }
+                OpenTarget::Stats { .. } => {
+                    let stats = OpenTarget::WorkspaceStats { workspace };
+                    self.open_target(stats, window, cx);
+                }
+                // The Graph switches to the repository asked for.
+                _ => {
+                    self.model
+                        .update(cx, |m, cx| m.show_repository(project, cx));
+                    self.sync_project(window, cx);
+                    let graph = OpenTarget::WorkspaceHistory { workspace };
+                    self.open_target(graph.clone(), window, cx);
+                    if let Some(panel) = self.graph_of(&graph) {
+                        panel.update(cx, |p, cx| p.set_project(project, cx));
+                    }
+                }
+            }
+            return;
+        }
+        if let OpenTarget::WorkspaceSettings { workspace }
+        | OpenTarget::WorkspaceHistory { workspace }
+        | OpenTarget::WorkspaceStats { workspace } = target
+        {
             self.model
                 .update(cx, |m, cx| m.select_scope(workspace.into(), cx));
             self.sync_project(window, cx);
@@ -493,8 +552,16 @@ impl Workspace {
             }
             OpenTarget::History { project: p } => {
                 let p = *p;
-                let panel = cx.new(|cx| HistoryPanel::new(p, window, cx));
+                let panel = cx.new(|cx| HistoryPanel::new(p, None, window, cx));
                 self.add_center(panel, project, window, cx)
+            }
+            OpenTarget::WorkspaceHistory { workspace } => {
+                let w = *workspace;
+                let Some(p) = self.model.read(cx).selected_project() else {
+                    return;
+                };
+                let panel = cx.new(|cx| HistoryPanel::new(p, Some(w), window, cx));
+                self.add_tab(panel, Some(w.into()), DockPlacement::Center, window, cx)
             }
             OpenTarget::Rebase { project: p, commit } => {
                 let (p, commit) = (*p, commit.clone());
@@ -511,8 +578,13 @@ impl Workspace {
             }
             OpenTarget::Stats { project: p } => {
                 let p = *p;
-                let panel = cx.new(|cx| StatsPanel::new(p, window, cx));
+                let panel = cx.new(|cx| StatsPanel::new(p.into(), window, cx));
                 self.add_center(panel, project, window, cx)
+            }
+            OpenTarget::WorkspaceStats { workspace } => {
+                let w = *workspace;
+                let panel = cx.new(|cx| StatsPanel::new(w.into(), window, cx));
+                self.add_tab(panel, Some(w.into()), DockPlacement::Center, window, cx)
             }
             OpenTarget::WorkspaceSettings { workspace } => {
                 let w = *workspace;
@@ -569,10 +641,20 @@ impl Workspace {
         self.close_tabs(id, CloseTabs::This, window, cx);
         if matches!(target, OpenTarget::Rebase { .. })
             && let Some(project) = project
-            && let Some(graph) = self.tabs.get(&OpenTarget::History { project }).copied()
+            // One that finished while its project is hidden stays out of the way.
+            && self
+                .shown
+                .as_ref()
+                .is_some_and(|(_, projects)| projects.contains(&project))
         {
-            self.select_tab(graph, window, cx);
+            self.open_target(OpenTarget::History { project }, window, cx);
         }
+    }
+
+    /// The Graph tab for `target`, in the dock or stashed.
+    fn graph_of(&self, target: &OpenTarget) -> Option<Entity<HistoryPanel>> {
+        let tab = self.owned.get(self.tabs.get(target)?)?;
+        tab.view.view().downcast::<HistoryPanel>().ok()
     }
 
     /// Keep track of the displayed center tabs. Where one was closed, go back to the tab
@@ -740,7 +822,17 @@ impl Workspace {
         let model = self.model.clone();
         let Some(state) = ({
             let m = model.read(cx);
-            layout::prune_dock(&saved.dock, &|s| layout::restorable(s, m))
+            let dock = match saved.shown_workspace.and_then(|w| m.workspace(w)) {
+                // A layout from before may have each repository's Graph and Stats there.
+                Some(w) => layout::merge_workspace_tabs(
+                    saved.dock.clone(),
+                    w.id,
+                    &w.projects,
+                    saved.shown_project,
+                ),
+                None => saved.dock.clone(),
+            };
+            layout::prune_dock(&dock, &|s| layout::restorable(s, m))
         }) else {
             return false;
         };
@@ -806,19 +898,28 @@ impl Workspace {
                 m.select_project(p, cx);
             }
         });
+        // A Graph rebuilt in a side dock may have reported its view already: tell it where
+        // it is and have it follow the selection.
+        self.sync_placement(cx);
+        self.retarget_side_graphs(cx);
         // A workspace deleted since: its projects' tabs are sorted out by `sync_project`.
         if self.shown_project.is_some() && workspace.is_some() == saved.shown_workspace.is_some() {
             let m = model.read(cx);
-            self.shown = m.scope().map(|s| (s, m.scope_projects(s)));
+            // A layout from before may have a project's own tabs open in a workspace, or
+            // another project's at a side: then `sync_project` has to sort the tabs.
+            let scope = m.scope();
+            let out_of_place = self.owned.iter().any(|(id, tab)| {
+                Some(tab.owner) != scope
+                    && of_its_scope_alone(&tab.view)
+                    && self.dock.read(cx).panel(*id).is_some()
+            });
+            self.shown = scope
+                .filter(|_| !out_of_place)
+                .map(|s| (s, m.scope_projects(s)));
             self.shown_project = m.selected_project();
         }
-        // A Graph rebuilt in a side dock may have reported its view already: tell it where
-        // it is, then have the center's top tabs report, so the sidebar highlights what
-        // the middle shows.
-        self.sync_placement(cx);
-        if let Some(p) = self.shown_project {
-            self.retarget_side_graphs(p, cx);
-        }
+        // Have the center's top tabs report, so the Projects view and the rail highlight
+        // what the middle shows.
         self.report_center(window, cx);
         true
     }
@@ -901,9 +1002,13 @@ impl Workspace {
             self.tabs.insert(target, id);
         } else if let Ok(p) = any.clone().downcast::<HistoryPanel>() {
             self.closers.insert(id, closer(p.clone()));
-            let project = p.read(cx).project();
-            self.own(p, view, project, placement);
-            self.tabs.insert(OpenTarget::History { project }, id);
+            let (scope, target) = {
+                let graph = p.read(cx);
+                (graph.scope(), graph.target())
+            };
+            self.own(p, view, scope, placement);
+            // The dock's before a stashed one.
+            self.tabs.entry(target).or_insert(id);
         } else if let Ok(p) = any.clone().downcast::<RebasePanel>() {
             self.closers.insert(id, closer(p.clone()));
             let target = p.read(cx).target();
@@ -919,9 +1024,12 @@ impl Workspace {
                 .insert(OpenTarget::ProjectSettings { project }, id);
         } else if let Ok(p) = any.clone().downcast::<StatsPanel>() {
             self.closers.insert(id, closer(p.clone()));
-            let project = p.read(cx).project();
-            self.own(p, view, project, placement);
-            self.tabs.insert(OpenTarget::Stats { project }, id);
+            let (scope, target) = {
+                let stats = p.read(cx);
+                (stats.scope(), stats.target())
+            };
+            self.own(p, view, scope, placement);
+            self.tabs.entry(target).or_insert(id);
         } else if let Ok(p) = any.clone().downcast::<WorkspaceSettingsPanel>() {
             self.closers.insert(id, closer(p.clone()));
             let workspace = p.read(cx).workspace();
@@ -1001,7 +1109,10 @@ impl Workspace {
             | OpenTarget::ProjectSettings { project }
             | OpenTarget::Stats { project } => Some(*project),
             OpenTarget::TaskDiff { task } => self.model.read(cx).task(*task).map(|t| t.project_id),
-            OpenTarget::Board | OpenTarget::WorkspaceSettings { .. } => None,
+            OpenTarget::Board
+            | OpenTarget::WorkspaceSettings { .. }
+            | OpenTarget::WorkspaceHistory { .. }
+            | OpenTarget::WorkspaceStats { .. } => None,
         }
     }
 
@@ -1030,12 +1141,14 @@ impl Workspace {
             return;
         };
         let projects = self.model.read(cx).scope_projects(scope);
+        let shown = Some((scope, projects.clone()));
+        if self.shown_project != Some(project) || self.shown != shown {
+            self.retarget_side_graphs(cx);
+        }
         if self.shown_project != Some(project) {
             self.shown_project = Some(project);
-            self.retarget_side_graphs(project, cx);
             self.schedule_save(cx);
         }
-        let shown = Some((scope, projects.clone()));
         if self.shown == shown {
             return;
         }
@@ -1044,8 +1157,8 @@ impl Workspace {
             self.error = None;
         }
         self.shown = shown;
-        let visible = |owner: Scope| {
-            owner == scope || matches!(owner, Scope::Project(p) if projects.contains(&p))
+        let visible = |tab: &OwnedTab| {
+            tab_visible(tab.owner, of_its_scope_alone(&tab.view), scope, &projects)
         };
 
         // Every tab in the center and bottom, and each tab group's active one. Of the right
@@ -1081,6 +1194,15 @@ impl Workspace {
             (ids, actives)
         };
         in_dock.extend(at_side);
+        // They may have been dragged to a side dock: take them out of there too.
+        for (id, placement) in self.scoped_tabs_at_sides(cx) {
+            if let Some(tab) = self.owned.get_mut(&id) {
+                tab.placement = placement;
+                if !in_dock.contains(&id) {
+                    in_dock.push(id);
+                }
+            }
+        }
         // Forget tabs the user closed (neither in the dock nor stashed).
         let stashed: Vec<PanelId> = self.stashed.values().flat_map(|s| s.tabs.clone()).collect();
         self.owned
@@ -1090,7 +1212,7 @@ impl Workspace {
         let leaving: Vec<PanelId> = in_dock
             .iter()
             .copied()
-            .filter(|id| self.owned.get(id).is_some_and(|t| !visible(t.owner)))
+            .filter(|id| self.owned.get(id).is_some_and(|t| !visible(t)))
             .collect();
         for id in &leaving {
             let tab = &self.owned[id];
@@ -1107,9 +1229,17 @@ impl Workspace {
         let mut back = Stash::default();
         let owners = projects.iter().copied().map(Scope::Project);
         for owner in std::iter::once(scope).chain(owners) {
-            if let Some(stash) = self.stashed.remove(&owner) {
-                back.tabs.extend(stash.tabs);
-                back.active.extend(stash.active);
+            if let Some(mut stash) = self.stashed.remove(&owner) {
+                let shows = |id: &PanelId| self.owned.get(id).is_none_or(visible);
+                let (tabs, kept): (Vec<_>, Vec<_>) = stash.tabs.into_iter().partition(shows);
+                let (active, kept_active) = stash.active.into_iter().partition::<Vec<_>, _>(shows);
+                back.tabs.extend(tabs);
+                back.active.extend(active);
+                if !kept.is_empty() {
+                    stash.tabs = kept;
+                    stash.active = kept_active;
+                    self.stashed.insert(owner, stash);
+                }
             }
         }
         for id in &back.tabs {
@@ -1156,9 +1286,37 @@ impl Workspace {
         self.schedule_save(cx);
     }
 
-    /// A Graph docked at a side shows the selected project (the center and bottom tabs are
-    /// swapped per project instead; the side docks stay).
-    fn retarget_side_graphs(&mut self, project: ProjectId, cx: &mut Context<Self>) {
+    /// The tabs of one scope alone in the side docks, with where they are.
+    fn scoped_tabs_at_sides(&self, cx: &Context<Self>) -> Vec<(PanelId, DockPlacement)> {
+        let area = self.dock.read(cx);
+        let mut found = Vec::new();
+        for placement in [DockPlacement::Left, DockPlacement::Right] {
+            let Some(tree) = area.layout(placement) else {
+                continue;
+            };
+            for id in tree.panels() {
+                if area.panel(id).is_some_and(of_its_scope_alone) {
+                    found.push((id, placement));
+                }
+            }
+        }
+        found
+    }
+
+    /// A Graph docked at a side shows the selected project, and is the Graph of what is
+    /// selected (the center and bottom tabs are swapped per scope instead; the side docks
+    /// stay).
+    fn retarget_side_graphs(&mut self, cx: &mut Context<Self>) {
+        let (Some(scope), Some(project)) = ({
+            let m = self.model.read(cx);
+            (m.scope(), m.selected_project())
+        }) else {
+            return;
+        };
+        let workspace = match scope {
+            Scope::Workspace(w) => Some(w),
+            Scope::Project(_) => None,
+        };
         let mut graphs = Vec::new();
         {
             let area = self.dock.read(cx);
@@ -1176,21 +1334,25 @@ impl Workspace {
             }
         }
         for (id, panel) in graphs {
-            let old = panel.read(cx).project();
-            if old == project {
-                continue;
-            }
-            panel.update(cx, |p, cx| p.set_project(project, cx));
+            let old = panel.read(cx).target();
+            let new = panel.update(cx, |p, cx| {
+                p.show(workspace, project, cx);
+                p.target()
+            });
             if let Some(tab) = self.owned.get_mut(&id) {
-                tab.owner = project.into();
+                tab.owner = scope;
             }
-            if self.tabs.get(&OpenTarget::History { project: old }) == Some(&id) {
-                self.tabs.remove(&OpenTarget::History { project: old });
+            if old != new && self.tabs.get(&old) == Some(&id) {
+                self.tabs.remove(&old);
             }
-            // A center Graph of that project keeps the sidebar's "Graph" link.
-            self.tabs
-                .entry(OpenTarget::History { project })
-                .or_insert(id);
+            // A Graph of that scope elsewhere keeps the rail's button; a closed one does not.
+            let taken = self.tabs.get(&new).is_some_and(|other| {
+                self.dock.read(cx).panel(*other).is_some()
+                    || self.stashed.values().any(|s| s.tabs.contains(other))
+            });
+            if !taken {
+                self.tabs.insert(new, id);
+            }
         }
     }
 
@@ -1930,12 +2092,22 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let projects_open = self.model.read(cx).projects_view_open();
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(self.toolbar(cx))
-            .child(div().flex_1().min_h_0().child(self.dock.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_row()
+                    .child(crate::rail::rail(cx))
+                    .when(projects_open, |d| d.child(self.projects.clone()))
+                    .child(div().flex_1().min_w_0().h_full().child(self.dock.clone())),
+            )
             .child(crate::updater::footer(self.task_summary(cx), cx))
     }
 }
@@ -2053,4 +2225,29 @@ fn type_line(term: &Entity<TerminalPanel>, text: &str, cx: &mut Context<Workspac
         session.write(b"\r".to_vec());
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orch_core::model::WorkspaceId;
+
+    #[test]
+    fn a_scopes_own_tabs_show_only_there() {
+        let [app, back, other] = [ProjectId::new(), ProjectId::new(), ProjectId::new()];
+        let workspace = Scope::Workspace(WorkspaceId::new());
+        let repositories = [app, back];
+        let in_workspace = |owner, alone| tab_visible(owner, alone, workspace, &repositories);
+        // Graph, Stats and Settings: the workspace's there, a project's on its own.
+        assert!(in_workspace(workspace, true));
+        assert!(!in_workspace(app.into(), true));
+        assert!(tab_visible(app.into(), true, app.into(), &[app]));
+        assert!(!tab_visible(workspace, true, app.into(), &[app]));
+        assert!(!tab_visible(back.into(), true, app.into(), &[app]));
+        // A repository's other tabs show in both.
+        assert!(in_workspace(back.into(), false));
+        assert!(tab_visible(back.into(), false, back.into(), &[back]));
+        assert!(!in_workspace(other.into(), false));
+        assert!(!tab_visible(workspace, false, app.into(), &[app]));
+    }
 }

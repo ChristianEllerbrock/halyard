@@ -348,8 +348,8 @@ pub struct DiffParams {
 impl OrchestratorTools {
     #[tool(
         description = "List the worker agents with their strengths, the models each accepts \
-        (for create_task's `model`), which ones the user allows for this project's tasks and \
-        which one is preferred."
+        (for create_task's `model`), which ones the user allows for the tasks of this project or \
+        workspace and which one is preferred."
     )]
     async fn list_agents(&self) -> Result<String, String> {
         #[derive(Serialize)]
@@ -370,42 +370,23 @@ impl OrchestratorTools {
             medium_model: Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
             easy_model: Option<String>,
-            /// Whether the user lets this agent take tasks in this project.
+            /// Whether the user lets this agent take tasks here: in this project, or in any
+            /// repository of the workspace.
             allowed: bool,
             /// The agent to use unless the user names another.
             #[serde(skip_serializing_if = "std::ops::Not::not")]
             preferred: bool,
-            /// In a workspace: the repositories whose tasks it may take, and those whose
-            /// tasks go to it unless the user names another.
-            #[serde(skip_serializing_if = "Option::is_none")]
-            allowed_in: Option<Vec<String>>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            preferred_in: Option<Vec<String>>,
         }
         let rt = self.rt.clone();
-        let projects = self.projects();
-        let workspace = matches!(self.scope, Scope::Workspace(_));
+        let scope = self.scope;
         let agents = tokio::task::spawn_blocking(move || {
-            let repos: Vec<_> = projects
-                .into_iter()
-                .map(|p| (p.name, rt.workers(p.id), rt.preferred_worker(p.id)))
-                .collect();
-            let allowed_in = |agent: &String| -> Vec<String> {
-                let of = repos.iter().filter(|(_, w, _)| w.contains(agent));
-                of.map(|(name, ..)| name.clone()).collect()
-            };
-            let preferred_in = |agent: &String| -> Vec<String> {
-                let of = repos.iter().filter(|(_, _, p)| p.as_ref() == Some(agent));
-                of.map(|(name, ..)| name.clone()).collect()
-            };
+            let workers = rt.workers(scope);
+            let preferred = rt.preferred_worker(scope);
             rt.agents()
                 .into_iter()
                 .map(|a| AgentView {
-                    allowed: !allowed_in(&a.name).is_empty(),
-                    // Per repository in a workspace (`preferred_in`).
-                    preferred: !workspace && !preferred_in(&a.name).is_empty(),
-                    allowed_in: workspace.then(|| allowed_in(&a.name)),
-                    preferred_in: workspace.then(|| preferred_in(&a.name)),
+                    allowed: workers.contains(&a.name),
+                    preferred: preferred.as_ref() == Some(&a.name),
                     hard_model: rt.difficulty_model(&a.name, Difficulty::Hard),
                     medium_model: rt.difficulty_model(&a.name, Difficulty::Medium),
                     easy_model: rt.difficulty_model(&a.name, Difficulty::Easy),
@@ -731,26 +712,19 @@ impl OrchestratorTools {
             variables: Vec<String>,
             entered: bool,
         }
-        let workspace = match self.scope {
-            Scope::Workspace(id) => Some(id),
-            Scope::Project(_) => None,
-        };
-        // By where a set belongs: a workspace's set is there once, for several repositories.
-        let mut sets = std::collections::BTreeMap::new();
-        for p in self.projects() {
-            for (scope, s) in self.rt.usable_credential_sets(p.id, workspace) {
-                sets.entry((s.name.clone(), scope))
-                    .or_insert_with(|| SetView {
-                        entered: s.entered(),
-                        name: s.name,
-                        repos: Vec::new(),
-                        variables: s.fields.into_iter().map(|f| f.name).collect(),
-                    })
-                    .repos
-                    .push(p.name.clone());
-            }
-        }
-        let sets: Vec<SetView> = sets.into_values().collect();
+        // The sets of the workspace, for all its repositories, or those of the project.
+        let repos: Vec<String> = self.projects().into_iter().map(|p| p.name).collect();
+        let sets: Vec<SetView> = self
+            .rt
+            .credential_sets(self.scope)
+            .into_iter()
+            .map(|s| SetView {
+                entered: s.entered(),
+                name: s.name,
+                repos: repos.clone(),
+                variables: s.fields.into_iter().map(|f| f.name).collect(),
+            })
+            .collect();
         to_json(&sets)
     }
 
@@ -772,8 +746,8 @@ impl OrchestratorTools {
 
     #[tool(
         description = "Merge a reviewed task's branch into the project branch it started from \
-        (`base`). Only works for tasks in review, while that branch is checked out. Asks the user for approval first, unless the project allows \
-        auto-merge; then it merges at once. A merge that conflicts is never made."
+        (`base`). Only works for tasks in review, while that branch is checked out. Asks the user for approval first, unless they allowed \
+        auto-merge for this project or workspace; then it merges at once. A merge that conflicts is never made."
     )]
     async fn merge_task(&self, Parameters(p): Parameters<TaskIdParams>) -> Result<String, String> {
         let task = self.own_task(&p.id)?;

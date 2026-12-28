@@ -14,6 +14,8 @@ mod links;
 mod note_dialog;
 mod panels;
 mod pdf;
+mod projects_view;
+mod rail;
 mod rebase;
 mod rebase_plan;
 mod reset;

@@ -15,6 +15,17 @@ pub struct Progress {
     pub title: String,
 }
 
+impl Progress {
+    /// "Step 3 of 6 · Run the tests".
+    pub fn line(&self) -> String {
+        let mut line = format!("Step {} of {}", self.step, self.total);
+        if !self.title.is_empty() {
+            line.push_str(&format!(" \u{b7} {}", self.title));
+        }
+        line
+    }
+}
+
 /// Fed event by event, one per task.
 #[derive(Debug, Clone, Default)]
 pub struct Steps {

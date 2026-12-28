@@ -94,6 +94,11 @@ fn staging(password: Option<&str>) -> Vec<FieldInput> {
 }
 
 fn start(rt: &Arc<Runtime>, p: ProjectId) -> TaskId {
+    start_in(rt, p, None)
+}
+
+/// A task of `p`, made in `workspace` or in the project on its own.
+fn start_in(rt: &Arc<Runtime>, p: ProjectId, workspace: Option<WorkspaceId>) -> TaskId {
     let t = rt
         .create_task(
             p,
@@ -105,7 +110,7 @@ fn start(rt: &Arc<Runtime>, p: ProjectId) -> TaskId {
                 depends_on: vec![],
                 model: None,
                 difficulty: None,
-                workspace: None,
+                workspace,
                 note: None,
             },
         )
@@ -221,7 +226,7 @@ echo "it is $(cat login.txt)""#;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_workspace_shares_its_sets_with_its_repositories() {
+async fn a_task_uses_the_sets_of_where_it_was_made() {
     let body = r#"
 "$H" with staging -- sh -c 'echo "user=$APP_USER pass=$APP_PASS"'
 "$H" with common -- sh -c 'echo "common=$APP_PASS"'; echo "exit=$?""#;
@@ -251,43 +256,44 @@ async fn a_workspace_shares_its_sets_with_its_repositories() {
     let far = rt.save_workspace(workspace(vec![other])).unwrap();
     rt.save_credential_set(far.id, None, "far", staging(Some("faraway")))
         .unwrap();
-    rt.save_credential_set(w.id, None, "staging", staging(Some("not-this-one")))
+    let mut of_workspace = staging(Some("shared-pw"));
+    of_workspace[0].value = Some("ben".to_string().into());
+    rt.save_credential_set(w.id, None, "staging", of_workspace)
         .unwrap();
     rt.save_credential_set(w.id, None, "common", staging(None))
         .unwrap();
-    let mut own = staging(Some(PASSWORD));
-    own[0].value = Some("ben".to_string().into());
-    rt.save_credential_set(p, None, "staging", own).unwrap();
-    let names = |p| -> Vec<(Scope, String)> {
-        let sets = rt.usable_credential_sets(p, None);
-        sets.into_iter().map(|(s, set)| (s, set.name)).collect()
-    };
-    let shared = |name: &str| (Scope::from(w.id), name.to_string());
-    assert_eq!(names(p), [shared("common"), (p.into(), "staging".into())]);
-    assert_eq!(rt.usable_credential_sets(other, Some(w.id)).len(), 2);
-    assert_eq!(names(other).len(), 3);
+    rt.save_credential_set(p, None, "staging", staging(Some(PASSWORD)))
+        .unwrap();
 
-    // The project's own set counts; the workspace's is asked for on the board.
+    // Made in the project on its own: its own sets only, none of the workspace's.
     let id = start(&rt, p);
+    let out = rt.wait_for(&[id], WAIT).await.unwrap().remove(0);
+    let out = out.result.unwrap();
+    assert!(out.contains(&format!("user=anna pass={MASK}")), "{out}");
+    assert!(out.contains("(there is: staging)"), "{out}");
+
+    // Made in the workspace: the workspace's sets only. The missing one is asked for there.
+    let id = start_in(&rt, p, Some(w.id));
+    let shared = |name: &str| (Scope::from(w.id), name.to_string());
     let until = std::time::Instant::now() + WAIT;
     while rt.credential_request(id).is_none() {
         assert!(std::time::Instant::now() < until, "no request");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(rt.credential_request(id), Some(shared("common")));
-    rt.save_credential_set(w.id, Some("common"), "common", staging(Some("shared-pw")))
+    rt.save_credential_set(w.id, Some("common"), "common", staging(Some("common-pw")))
         .unwrap();
     let t = rt.wait_for(&[id], WAIT).await.unwrap().remove(0);
     let out = t.result.unwrap();
     assert!(out.contains(&format!("user=ben pass={MASK}")), "{out}");
     assert!(out.contains(&format!("common={MASK}|exit=0")), "{out}");
     // A value of the workspace is caught like one of the project.
-    let err = rt.send_message(id, "use shared-pw".into()).unwrap_err();
+    let err = rt.send_message(id, "use common-pw".into()).unwrap_err();
     assert!(err.to_string().contains("credentials"), "{err}");
 
     // A worker that waits is told when its repository leaves the workspace.
     rt.forget_credentials(w.id, "common");
-    let id = start(&rt, p);
+    let id = start_in(&rt, p, Some(w.id));
     let until = std::time::Instant::now() + WAIT;
     while rt.credential_request(id).is_none() {
         assert!(std::time::Instant::now() < until, "no request");

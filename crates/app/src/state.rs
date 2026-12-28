@@ -36,6 +36,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
+/// Settings key; "false" when the Projects view is closed, else unset.
+const PROJECTS_VIEW_KEY: &str = "view.projects";
+
 /// Something changed that panels may need to redraw for.
 #[derive(Debug, Clone)]
 pub enum ModelEvent {
@@ -91,14 +94,16 @@ pub enum ModelEvent {
     WorkspaceRemoved(WorkspaceId),
     /// The Graph tabs' columns changed.
     GraphColumnsChanged,
+    /// The Projects view was opened or closed.
+    ProjectsViewToggled,
     /// A tab changed what it saves in the layout (e.g. a Markdown file's preview).
     TabStateChanged,
     /// The orchestrator of a project or workspace saved its handoff note: a wrap-up is done.
     HandoffSaved(Scope),
 }
 
-/// What the displayed center tab shows. Sidebars highlight only the row whose view this
-/// is, so one highlight per sidebar matches what the user sees in the middle.
+/// What the displayed center tab shows. Lists highlight only the row whose view this
+/// is, so one highlight per list matches what the user sees in the middle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CenterView {
     /// A task's thread.
@@ -166,6 +171,10 @@ pub enum OpenTarget {
     Stats { project: ProjectId },
     /// A workspace's settings page.
     WorkspaceSettings { workspace: WorkspaceId },
+    /// A workspace's one Graph tab, whichever of its repositories it shows.
+    WorkspaceHistory { workspace: WorkspaceId },
+    /// A workspace's token and cost totals.
+    WorkspaceStats { workspace: WorkspaceId },
     /// The board, which always shows the selected project.
     Board,
 }
@@ -176,7 +185,8 @@ struct MergeRequest {
     reply: oneshot::Sender<bool>,
 }
 
-/// Approver that defers to the user through the UI, unless the project allows auto-merge.
+/// Approver that defers to the user through the UI, unless auto-merge is allowed for the task
+/// (by the settings of the workspace it was made in, else of its project).
 struct UiApprover {
     tx: mpsc::UnboundedSender<MergeRequest>,
     rt: Arc<Runtime>,
@@ -185,7 +195,7 @@ struct UiApprover {
 impl MergeApprover for UiApprover {
     fn approve(&self, task: &Task) -> Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
         // Read at request time, so turning the setting on or off applies to the next merge.
-        if self.rt.auto_merge(task.project_id) {
+        if self.rt.auto_merge(self.rt.settings_scope(task)) {
             return Box::pin(async { true });
         }
         let (reply, rx) = oneshot::channel();
@@ -233,6 +243,8 @@ pub struct AppModel {
     /// The Graph tabs' columns (shared, saved in the settings table).
     graph_columns: GraphColumns,
     wrap_lines: bool,
+    /// Whether the Projects view beside the rail is open.
+    projects_view_open: bool,
     /// The project whose branch is being switched.
     switching: Option<ProjectId>,
     /// Why the last switch failed, until dismissed.
@@ -270,6 +282,7 @@ impl AppModel {
         if let Err(e) = rt.recover(&default_db_path().with_file_name("run")) {
             tracing::error!("checking for interrupted tasks failed: {e:#}");
         }
+        rt.take_over_workspace_settings();
 
         if let Err(e) = tokio.block_on(rt.serve_credentials()) {
             tracing::error!("workers can't use credentials: {e:#}");
@@ -313,6 +326,8 @@ impl AppModel {
 
         let selected_project = projects.first().map(|p| p.id);
         let wrap_lines = crate::wrap::parse(rt.setting(crate::wrap::KEY).as_deref());
+        // Open on a first start.
+        let projects_view_open = rt.setting(PROJECTS_VIEW_KEY).as_deref() != Some("false");
         let graph_columns =
             GraphColumns::from_json(rt.setting(crate::graph_columns::KEY).as_deref());
         let model = cx.new(|_| AppModel {
@@ -336,6 +351,7 @@ impl AppModel {
             subagents,
             graph_columns,
             wrap_lines,
+            projects_view_open,
             switching: None,
             switch_error: None,
             resets: HashMap::new(),
@@ -465,7 +481,7 @@ impl AppModel {
         self.tasks.values().filter(running).count()
     }
 
-    /// What goes on in a project or workspace, for the switcher: "1 working · 2 waiting".
+    /// What goes on in a project or workspace, for its card in the Projects view: "1 working · 2 waiting".
     pub fn scope_activity(&self, scope: Scope) -> Option<String> {
         let projects = self.scope_projects(scope);
         let tasks = self.tasks.values();
@@ -473,6 +489,12 @@ impl AppModel {
             .filter(|t| projects.contains(&t.project_id))
             .map(|t| Lane::of(t, self));
         activity(lanes)
+    }
+
+    /// How many of the visible tasks wait for the user, for the badge on the rail's Board.
+    pub fn waiting_tasks(&self) -> usize {
+        let tasks = self.visible_tasks().into_iter();
+        waiting(tasks.map(|t| Lane::of(t, self)))
     }
 
     /// Tasks of a project, oldest first.
@@ -584,6 +606,15 @@ impl AppModel {
             Scope::Project(id) => self.project(id).map(|p| p.name.clone()),
             Scope::Workspace(id) => self.workspace(id).map(|w| w.name.clone()),
         }
+    }
+
+    /// The scope `project` is shown in: the selected workspace if it has the project, else
+    /// the project itself.
+    pub fn shown_scope(&self, project: ProjectId) -> Scope {
+        self.selected_workspace
+            .map(Scope::Workspace)
+            .filter(|w| self.scope_projects(*w).contains(&project))
+            .unwrap_or(Scope::Project(project))
     }
 
     /// The projects of a scope, in the workspace's order.
@@ -773,6 +804,21 @@ impl AppModel {
         self.set_setting(crate::wrap::KEY, (!on).then_some("false"))
     }
 
+    pub fn projects_view_open(&self) -> bool {
+        self.projects_view_open
+    }
+
+    /// Open or close the Projects view; kept across restarts.
+    pub fn toggle_projects_view(&mut self, cx: &mut Context<Self>) {
+        self.projects_view_open = !self.projects_view_open;
+        let value = (!self.projects_view_open).then_some("false");
+        if let Err(e) = self.set_setting(PROJECTS_VIEW_KEY, value) {
+            tracing::warn!("whether the Projects view is open was not saved: {e:#}");
+        }
+        cx.emit(ModelEvent::ProjectsViewToggled);
+        cx.notify();
+    }
+
     pub fn graph_columns(&self) -> &GraphColumns {
         &self.graph_columns
     }
@@ -889,7 +935,7 @@ impl AppModel {
 
     // ----- selection -----
 
-    /// Show a project or a workspace in the window (the sidebar's switcher).
+    /// Show a project or a workspace in the window (a card in the Projects view).
     pub fn select_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
         if self.scope() == Some(scope) {
             return;
@@ -908,6 +954,19 @@ impl AppModel {
         self.selected_commit = None;
         cx.emit(ModelEvent::SelectionChanged);
         cx.notify();
+    }
+
+    /// The workspace's Graph switches to `project`: it becomes the selected project, and no
+    /// commit or comparison of another repository stays selected.
+    pub fn show_repository(&mut self, project: ProjectId, cx: &mut Context<Self>) {
+        if self
+            .selected_commit
+            .as_ref()
+            .is_some_and(|s| s.project != project)
+        {
+            self.select_commit(None, cx);
+        }
+        self.select_project(project, cx);
     }
 
     /// Put a project in focus; a workspace that holds it stays selected.
@@ -1431,35 +1490,35 @@ impl AppModel {
         self.rt.set_difficulty_model(agent, d, model)
     }
 
-    /// The AIs that may take the project's tasks (all unless the user narrowed it).
-    pub fn workers(&self, project: ProjectId) -> Vec<String> {
-        self.rt.workers(project)
+    /// The AIs that may take the scope's tasks (all unless the user narrowed it).
+    pub fn workers(&self, scope: impl Into<Scope>) -> Vec<String> {
+        self.rt.workers(scope)
     }
 
     pub fn set_worker(
         &mut self,
-        project: ProjectId,
+        scope: Scope,
         agent: &str,
         allowed: bool,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        self.rt.set_worker(project, agent, allowed)?;
+        self.rt.set_worker(scope, agent, allowed)?;
         cx.notify();
         Ok(())
     }
 
-    /// The AI the project's tasks go to unless the user names another.
-    pub fn preferred_worker(&self, project: ProjectId) -> Option<String> {
-        self.rt.preferred_worker(project)
+    /// The AI the scope's tasks go to unless the user names another.
+    pub fn preferred_worker(&self, scope: impl Into<Scope>) -> Option<String> {
+        self.rt.preferred_worker(scope)
     }
 
     pub fn set_preferred_worker(
         &mut self,
-        project: ProjectId,
+        scope: Scope,
         agent: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        self.rt.set_preferred_worker(project, agent)?;
+        self.rt.set_preferred_worker(scope, agent)?;
         cx.notify();
         Ok(())
     }
@@ -1509,19 +1568,6 @@ impl AppModel {
         let rt = self.rt.clone();
         let job = self.tokio.spawn_blocking(move || rt.merge_task(id));
         async move { job.await.map_err(|e| anyhow!("merge failed: {e}"))? }
-    }
-
-    /// The project's branches, read on a worker thread.
-    pub fn branches_async(
-        &self,
-        project: ProjectId,
-    ) -> impl std::future::Future<Output = Result<orch_git::Branches>> + 'static {
-        let rt = self.rt.clone();
-        let job = self.tokio.spawn_blocking(move || rt.branches(project));
-        async move {
-            job.await
-                .map_err(|e| anyhow!("reading branches failed: {e}"))?
-        }
     }
 
     /// Check out another branch in the project folder, on a worker thread. One at a time.
@@ -1786,35 +1832,6 @@ impl AppModel {
         cx.emit(ModelEvent::BranchSwitch);
     }
 
-    /// Tasks still to be merged that belong to another branch than `current` (they are merged there),
-    /// and that branch if it is the same for all.
-    pub fn tasks_on_other_branches(
-        &self,
-        project: ProjectId,
-        current: Option<&str>,
-    ) -> (usize, Option<String>) {
-        let mut bases: Vec<&str> = self
-            .tasks_of(project)
-            .into_iter()
-            .filter(|t| {
-                matches!(
-                    t.state,
-                    TaskState::Backlog | TaskState::Running | TaskState::Review
-                )
-            })
-            .filter_map(|t| t.base.as_deref())
-            .filter(|b| Some(*b) != current)
-            .collect();
-        let n = bases.len();
-        bases.sort_unstable();
-        bases.dedup();
-        let one = match bases[..] {
-            [b] => Some(b.to_string()),
-            _ => None,
-        };
-        (n, one)
-    }
-
     /// [`Self::diff`] on a worker thread.
     pub fn diff_async(
         &self,
@@ -1825,43 +1842,37 @@ impl AppModel {
         async move { job.await.map_err(|e| anyhow!("diff failed: {e}"))? }
     }
 
-    /// The project's "Research project" setting.
-    pub fn research(&self, project: ProjectId) -> bool {
-        self.rt.research(project)
+    /// The scope's "Research project" setting.
+    pub fn research(&self, scope: impl Into<Scope>) -> bool {
+        self.rt.research(scope)
     }
 
-    pub fn set_research(
-        &mut self,
-        project: ProjectId,
-        on: bool,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        self.rt.set_research(project, on)?;
-        // The sidebar shows the results of research projects.
+    pub fn set_research(&mut self, scope: Scope, on: bool, cx: &mut Context<Self>) -> Result<()> {
+        self.rt.set_research(scope, on)?;
+        // The Projects view shows the results of research projects.
         cx.emit(ModelEvent::ProjectsChanged);
         cx.notify();
         Ok(())
     }
 
-    /// The project's "Allow auto-merge when no conflicts" setting.
-    pub fn auto_merge(&self, project: ProjectId) -> bool {
-        self.rt.auto_merge(project)
+    /// The scope's "Allow auto-merge when no conflicts" setting.
+    pub fn auto_merge(&self, scope: impl Into<Scope>) -> bool {
+        self.rt.auto_merge(scope)
     }
 
-    /// Turn auto-merge on or off. Turning it on also approves the project's merges that are
-    /// waiting for the user, since they would have merged on their own.
-    pub fn set_auto_merge(
-        &mut self,
-        project: ProjectId,
-        on: bool,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        self.rt.set_auto_merge(project, on)?;
+    /// Turn auto-merge on or off. Turning it on also approves the merges of the scope's tasks
+    /// that are waiting for the user, since they would have merged on their own.
+    pub fn set_auto_merge(&mut self, scope: Scope, on: bool, cx: &mut Context<Self>) -> Result<()> {
+        self.rt.set_auto_merge(scope, on)?;
         if on {
             let waiting: Vec<TaskId> = self
                 .pending_merges
                 .keys()
-                .filter(|t| self.tasks.get(t).is_some_and(|t| t.project_id == project))
+                .filter(|t| {
+                    self.tasks
+                        .get(t)
+                        .is_some_and(|t| self.rt.settings_scope(t) == scope)
+                })
                 .copied()
                 .collect();
             for id in waiting {
@@ -1872,18 +1883,18 @@ impl AppModel {
         Ok(())
     }
 
-    /// The project's "Fast-forward when possible" setting.
-    pub fn fast_forward(&self, project: ProjectId) -> bool {
-        self.rt.fast_forward(project)
+    /// The scope's "Fast-forward when possible" setting.
+    pub fn fast_forward(&self, scope: impl Into<Scope>) -> bool {
+        self.rt.fast_forward(scope)
     }
 
     pub fn set_fast_forward(
         &mut self,
-        project: ProjectId,
+        scope: Scope,
         on: bool,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        self.rt.set_fast_forward(project, on)?;
+        self.rt.set_fast_forward(scope, on)?;
         cx.notify();
         Ok(())
     }
@@ -1907,20 +1918,19 @@ impl AppModel {
 /// How many of the tasks in `lanes` are worked on, and how many wait for someone to review,
 /// merge or help.
 fn activity(lanes: impl Iterator<Item = Lane>) -> Option<String> {
-    let (mut working, mut waiting) = (0, 0);
-    for lane in lanes {
-        match lane {
-            Lane::Working => working += 1,
-            Lane::NeedsYou | Lane::InReview | Lane::ReadyToMerge => waiting += 1,
-            Lane::Queued | Lane::Done => {}
-        }
-    }
-    match (working, waiting) {
+    let lanes: Vec<Lane> = lanes.collect();
+    let working = lanes.iter().filter(|l| **l == Lane::Working).count();
+    match (working, waiting(lanes.into_iter())) {
         (0, 0) => None,
         (w, 0) => Some(format!("{w} working")),
         (0, n) => Some(format!("{n} waiting")),
         (w, n) => Some(format!("{w} working \u{b7} {n} waiting")),
     }
+}
+
+/// How many of the tasks in `lanes` wait for the user.
+fn waiting(lanes: impl Iterator<Item = Lane>) -> usize {
+    lanes.filter(|lane| lane.waits_for_user()).count()
 }
 
 /// Board lane for a task, derived from state (see docs/ui-design.md).
@@ -1963,6 +1973,11 @@ impl Lane {
             TaskState::Review => Lane::InReview,
             TaskState::Done | TaskState::Cancelled => Lane::Done,
         }
+    }
+
+    /// Whether someone has to review, merge or help.
+    pub fn waits_for_user(self) -> bool {
+        matches!(self, Lane::NeedsYou | Lane::InReview | Lane::ReadyToMerge)
     }
 
     pub fn title(self) -> &'static str {
@@ -2010,6 +2025,77 @@ pub fn is_not_a_repo(e: &anyhow::Error) -> bool {
 mod tests {
     use super::*;
 
+    /// Skipping the user's approval: only as the task's own scope allows.
+    #[test]
+    fn a_merge_is_asked_for_unless_the_tasks_scope_allows_auto_merge() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let rt = Runtime::new(store.clone(), EventBus::default(), vec![]);
+        let now = chrono::Utc::now();
+        let project = Project {
+            id: ProjectId::new(),
+            name: "api".into(),
+            root: "/nowhere".into(),
+            orchestrator_agent: "claude".into(),
+            created_at: now,
+        };
+        store.upsert_project(&project).unwrap();
+        let workspace = Workspace {
+            id: WorkspaceId::new(),
+            name: "shop".into(),
+            projects: vec![project.id],
+            orchestrator_agent: "claude".into(),
+            created_at: now,
+        };
+        store.upsert_workspace(&workspace).unwrap();
+        let mut task = Task {
+            id: TaskId::new(),
+            project_id: project.id,
+            number: 1,
+            title: "t".into(),
+            description: String::new(),
+            agent: "a".into(),
+            mode: orch_core::model::AgentMode::Headless,
+            state: TaskState::Review,
+            branch: None,
+            worktree: None,
+            session_id: None,
+            depends_on: vec![],
+            result: None,
+            error: None,
+            cost_usd: None,
+            tokens: None,
+            merged_commit: None,
+            merged_from: None,
+            base: None,
+            model: None,
+            difficulty: None,
+            workspace_id: None,
+            note: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let (tx, mut asked) = mpsc::unbounded_channel();
+        let approver = UiApprover { tx, rt: rt.clone() };
+        for (in_project, in_workspace) in [(true, false), (false, true)] {
+            rt.set_auto_merge(project.id, in_project).unwrap();
+            rt.set_auto_merge(workspace.id, in_workspace).unwrap();
+            for made_in in [Some(workspace.id), None] {
+                task.workspace_id = made_in;
+                let allowed = if made_in.is_some() {
+                    in_workspace
+                } else {
+                    in_project
+                };
+                let _approval = approver.approve(&task);
+                assert_eq!(
+                    asked.try_recv().is_err(),
+                    allowed,
+                    "project {in_project}, workspace {in_workspace}, made in {made_in:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn activity_counts_working_and_waiting_tasks() {
         let text = |lanes: &[Lane]| activity(lanes.iter().copied());
@@ -2024,6 +2110,14 @@ mod tests {
             text(&[Lane::Working, Lane::InReview]).as_deref(),
             Some("1 working \u{b7} 1 waiting")
         );
+    }
+
+    #[test]
+    fn only_tasks_that_need_the_user_are_waiting() {
+        assert_eq!(waiting([].into_iter()), 0);
+        let idle = [Lane::Queued, Lane::Working, Lane::Done];
+        assert_eq!(waiting(idle.into_iter()), 0);
+        assert_eq!(waiting(Lane::ALL.into_iter()), 3);
     }
 
     #[test]

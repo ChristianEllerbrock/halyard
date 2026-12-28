@@ -3,7 +3,7 @@
 //! before "Start Rebase".
 
 use super::history::avatar;
-use super::projects::switch_error_note;
+use super::history::switch_error_note;
 use crate::avatars::Avatars;
 use crate::format::selection_bg;
 use crate::rebase_plan::{Action, Plan};

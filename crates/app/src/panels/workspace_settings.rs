@@ -1,7 +1,8 @@
-//! Center tab: a workspace's settings: its name, its repositories, credentials and the
-//! wrap-up.
+//! Center tab: a workspace's settings, which apply to all its repositories: its name and
+//! repositories, then what a project's settings have too.
 
 use crate::panels::credentials::CredentialsSection;
+use crate::panels::scope_settings::{Part, ScopeSettings};
 use crate::panels::wrap_up::WrapUpSection;
 use crate::state::{AppModel, CenterView, OpenTarget};
 use crate::zoom::zpx;
@@ -28,6 +29,9 @@ pub struct WorkspaceSettingsPanel {
     error: Option<String>,
     /// Saved when the field loses focus or on Return.
     name: Entity<InputState>,
+    work: Entity<ScopeSettings>,
+    workers: Entity<ScopeSettings>,
+    merging: Entity<ScopeSettings>,
     credentials: Entity<CredentialsSection>,
     wrap_up: Entity<WrapUpSection>,
 }
@@ -59,6 +63,9 @@ impl WorkspaceSettingsPanel {
             focus_handle: cx.focus_handle(),
             error: None,
             name,
+            work: cx.new(|cx| ScopeSettings::new(Part::KindOfWork, workspace.into(), cx)),
+            workers: cx.new(|cx| ScopeSettings::new(Part::Workers, workspace.into(), cx)),
+            merging: cx.new(|cx| ScopeSettings::new(Part::Merging, workspace.into(), cx)),
             credentials: cx.new(|cx| CredentialsSection::new(workspace.into(), cx)),
             wrap_up,
         }
@@ -210,6 +217,12 @@ impl Render for WorkspaceSettingsPanel {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("Workspace settings"),
                 )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("These settings apply to all repositories of the workspace."),
+                )
                 .when_some(self.error.clone(), |d, e| {
                     d.child(div().text_sm().text_color(theme.danger).child(e))
                 })
@@ -220,13 +233,15 @@ impl Render for WorkspaceSettingsPanel {
                 .child(div().text_sm().text_color(muted).child(
                     "One orchestrator works on these repositories together. Each task belongs to \
                      one of them and is merged there; its agent can read the others. A task that \
-                     depends on one in another repository starts when that one is merged. Which \
-                     AIs may take tasks, and auto-merge, are set in each project's own settings. \
+                     depends on one in another repository starts when that one is merged. \
                      A running orchestrator is told about a repository you add when it next \
                      starts.",
                 ))
+                .child(self.work.clone())
+                .child(self.workers.clone())
                 .child(self.credentials.clone())
                 .child(self.wrap_up.clone())
+                .child(self.merging.clone())
                 .child(section("DELETE"))
                 .child(
                     div().flex().flex_row().child(

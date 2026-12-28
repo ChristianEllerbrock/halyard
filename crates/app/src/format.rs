@@ -28,7 +28,7 @@ pub fn downloads() -> std::path::PathBuf {
     if downloads.is_dir() { downloads } else { home }
 }
 
-/// Background of a selected or active row in lists and the sidebar: a blue tint that
+/// Background of a selected or active row in lists and the Projects view: a blue tint that
 /// stands out on the dark panels (the theme's list colors are too faint there).
 pub fn selection_bg(theme: &Theme) -> Hsla {
     theme.primary.opacity(0.25)
@@ -44,7 +44,7 @@ pub fn number_pill(
         .flex_none()
         .px(zpx(5.))
         .rounded(zpx(4.))
-        // Tinted with the text color so it shows on every surface (cards, sidebar, header).
+        // Tinted with the text color so it shows on every surface (cards, side columns, header).
         .bg(theme.muted_foreground.opacity(0.18))
         .text_xs()
         .text_color(theme.muted_foreground)

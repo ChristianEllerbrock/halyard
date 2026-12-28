@@ -215,10 +215,7 @@ fn subagents_row(id: TaskId, titles: &[&str], theme: &Theme) -> impl IntoElement
 fn progress_row(id: TaskId, p: &Progress, theme: &Theme) -> impl IntoElement + use<> {
     let share = |steps: usize| relative(steps as f32 / p.total as f32);
     let active = usize::from(p.done < p.total);
-    let mut text = format!("Step {} of {}", p.step, p.total);
-    if !p.title.is_empty() {
-        text.push_str(&format!(" \u{b7} {}", p.title));
-    }
+    let text = p.line();
     let whole = SharedString::from(text.clone());
     div()
         .id(SharedString::from(format!("steps-{id}")))
@@ -479,7 +476,7 @@ impl BoardPanel {
             meta.push(fmt_tokens(t));
         }
 
-        // How long the agent of a working task has worked: the same clock as in the sidebar.
+        // How long the agent of a working task has worked: the same clock as in the Projects view.
         let worked = (lane == Lane::Working)
             .then(|| self.model.read(cx).run_time(id))
             .flatten()

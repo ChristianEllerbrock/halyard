@@ -1,4 +1,5 @@
-//! Center tab: one project's token and cost totals, per agent, per model and per task.
+//! Center tab: a project's or a workspace's token and cost totals, per repository (of a
+//! workspace), per agent, per model and per task.
 
 use crate::format::fmt_tokens;
 use crate::state::{AppModel, CenterView, OpenTarget};
@@ -13,7 +14,7 @@ use gpui_kit::gpui::{
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div,
 };
-use orch_core::model::ProjectId;
+use orch_core::model::{ProjectId, Scope};
 
 /// Width of each number column.
 const NUM_W: f32 = 72.;
@@ -21,30 +22,36 @@ const NUM_W: f32 = 72.;
 const LABEL_MIN_W: f32 = 180.;
 
 pub struct StatsPanel {
-    project: ProjectId,
+    scope: Scope,
     model: Entity<AppModel>,
     focus_handle: FocusHandle,
 }
 
 impl StatsPanel {
-    pub fn project(&self) -> ProjectId {
-        self.project
+    /// Whose totals these are, and whose tab this is.
+    pub fn scope(&self) -> Scope {
+        self.scope
     }
 
-    pub fn new(project: ProjectId, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn target(&self) -> OpenTarget {
+        match self.scope {
+            Scope::Project(project) => OpenTarget::Stats { project },
+            Scope::Workspace(workspace) => OpenTarget::WorkspaceStats { workspace },
+        }
+    }
+
+    pub fn new(scope: Scope, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = AppModel::global(cx);
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         Self {
-            project,
+            scope,
             model,
             focus_handle: cx.focus_handle(),
         }
     }
 
     fn view(&self) -> CenterView {
-        CenterView::Target(OpenTarget::Stats {
-            project: self.project,
-        })
+        CenterView::Target(self.target())
     }
 }
 
@@ -54,12 +61,17 @@ impl gpui_kit::base::dock::Panel for StatsPanel {
     }
 
     fn dump(&self, _: &App) -> gpui_kit::base::dock::PanelState {
-        crate::layout::panel_state(
-            self.panel_name(),
-            &crate::layout::ProjectInfo {
-                project: self.project,
+        let info = match self.scope {
+            Scope::Project(project) => crate::layout::StatsInfo {
+                project: Some(project),
+                workspace: None,
             },
-        )
+            Scope::Workspace(workspace) => crate::layout::StatsInfo {
+                project: None,
+                workspace: Some(workspace),
+            },
+        };
+        crate::layout::panel_state(self.panel_name(), &info)
     }
 
     fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
@@ -74,11 +86,7 @@ impl gpui_kit::base::dock::Panel for StatsPanel {
 impl Panel for StatsPanel {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let closable = gpui_kit::base::dock::Panel::closable(self, cx);
-        crate::tab_menu::tab_title(
-            SharedString::from(self.model.read(cx).repo_tab(self.project, "Stats")),
-            cx.entity_id(),
-            closable,
-        )
+        crate::tab_menu::tab_title(SharedString::from("Stats"), cx.entity_id(), closable)
     }
 }
 
@@ -217,17 +225,37 @@ impl Render for StatsPanel {
             .overflow_scroll()
             .track_focus(&self.focus_handle);
         let m = self.model.read(cx);
-        let Some(p) = m.project(self.project) else {
+        let (name, gone) = match self.scope {
+            Scope::Project(p) => (
+                m.project(p).map(|p| p.name.clone()),
+                "This project was removed.",
+            ),
+            Scope::Workspace(w) => (
+                m.workspace(w).map(|w| w.name.clone()),
+                "This workspace was removed.",
+            ),
+        };
+        let Some(name) = name else {
             return root.child(
                 div()
                     .p_6()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child("This project was removed."),
+                    .child(gone),
             );
         };
-        let name = p.name.clone();
-        let s = stats::compute(m.tasks_of(self.project), |t| m.task_model(t));
+        let projects = m.scope_projects(self.scope);
+        // All of their tasks, as on the Board.
+        let tasks: Vec<_> = projects.iter().flat_map(|p| m.tasks_of(*p)).collect();
+        let s = stats::compute(tasks.iter().copied(), |t| m.task_model(t));
+        let in_workspace = matches!(self.scope, Scope::Workspace(_));
+        let by_repository = in_workspace.then(|| {
+            let repositories: Vec<(ProjectId, String)> = projects
+                .iter()
+                .filter_map(|p| Some((*p, m.project(*p)?.name.clone())))
+                .collect();
+            stats::by_repository(&repositories, tasks.iter().copied())
+        });
 
         let mut body = div()
             .max_w(zpx(820.))
@@ -256,12 +284,18 @@ impl Render for StatsPanel {
                     ),
             );
 
+        let repository_table = |body: gpui_kit::gpui::Div| match &by_repository {
+            Some(rows) => body
+                .child(heading(&theme, "BY REPOSITORY"))
+                .child(group_table(&theme, "Repository", rows)),
+            None => body,
+        };
         if s.total.tasks == 0 {
-            return root.child(body.child(
+            return root.child(repository_table(body.child(
                 div().text_sm().text_color(theme.muted_foreground).child(
                     "No tasks yet. Totals show up here once the orchestrator creates tasks.",
                 ),
-            ));
+            )));
         }
 
         body = body
@@ -282,7 +316,8 @@ impl Render for StatsPanel {
                  tasks whose CLI reports it (Claude Code does; grok and agy report tokens only, \
                  Copilot only the tokens it writes). \
                  Finished means in review or done.",
-            ))
+            ));
+        body = repository_table(body)
             .child(heading(&theme, "BY AGENT"))
             .child(group_table(&theme, "Agent", &s.by_agent))
             .child(heading(&theme, "BY MODEL"))
@@ -304,6 +339,10 @@ impl Render for StatsPanel {
             ));
             for (i, t) in s.top.iter().enumerate() {
                 let id = t.id;
+                // Which repository it is of, where there are several.
+                let repository = in_workspace
+                    .then(|| m.task(id).map(|t| m.task_label(t)))
+                    .flatten();
                 let model = self.model.clone();
                 list = list.child(
                     div()
@@ -316,9 +355,16 @@ impl Render for StatsPanel {
                         .child(table_row(
                             &theme,
                             div()
+                                .flex()
+                                .gap_2()
                                 .text_color(theme.foreground)
-                                .truncate()
-                                .child(t.title.clone())
+                                .children(repository.map(|r| {
+                                    div()
+                                        .flex_none()
+                                        .text_color(theme.muted_foreground)
+                                        .child(r)
+                                }))
+                                .child(div().min_w_0().truncate().child(t.title.clone()))
                                 .into_any_element(),
                             vec![
                                 (t.agent.clone(), true),

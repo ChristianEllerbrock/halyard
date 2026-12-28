@@ -8,7 +8,7 @@
 
 use crate::panels::{
     BoardPanel, CodePanel, DiffPanel, HistoryPanel, InspectorPanel, ProjectSettingsPanel,
-    ProjectsPanel, RebasePanel, StatsPanel, TerminalPanel, ThreadPanel, WorkspaceSettingsPanel,
+    RebasePanel, StatsPanel, TerminalPanel, ThreadPanel, WorkspaceSettingsPanel,
 };
 use crate::state::{AppModel, OpenTarget};
 use gpui_kit::base::dock::{
@@ -16,7 +16,7 @@ use gpui_kit::base::dock::{
 };
 use gpui_kit::component::dock::panel_handle;
 use gpui_kit::gpui::{App, AppContext as _};
-use orch_core::model::{ProjectId, TaskId, WorkspaceId};
+use orch_core::model::{ProjectId, Scope, TaskId, WorkspaceId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -55,6 +55,31 @@ pub struct ThreadInfo {
 #[derive(Serialize, Deserialize)]
 pub struct ProjectInfo {
     pub project: ProjectId,
+}
+
+/// A Graph: the repository shown and, for a workspace's one Graph, the workspace.
+#[derive(Serialize, Deserialize)]
+pub struct GraphInfo {
+    pub project: ProjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceId>,
+}
+
+/// A Stats tab: of one project, or of a workspace (the other is `None`).
+#[derive(Serialize, Deserialize)]
+pub struct StatsInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceId>,
+}
+
+impl StatsInfo {
+    fn scope(&self) -> Option<Scope> {
+        self.workspace
+            .map(Scope::Workspace)
+            .or(self.project.map(Scope::Project))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -111,7 +136,14 @@ fn info<T: DeserializeOwned>(state: &PanelState) -> Option<T> {
 }
 
 /// Panels that are always there, exactly once; a layout missing one is not used.
-const FIXED: [&str; 3] = ["projects", "inspector", "board"];
+const FIXED: [&str; 2] = ["inspector", "board"];
+
+/// Tabs that older builds saved and that are gone: the Files and Git tabs, and the Project
+/// panel (now the Projects view, which is not in the dock). A layout with them is still
+/// used, without them.
+fn dropped(name: &str) -> bool {
+    matches!(name, "files" | "git" | "projects")
+}
 
 fn is_leaf(state: &PanelState) -> bool {
     matches!(state.info, PanelInfo::Panel(_))
@@ -122,18 +154,26 @@ pub fn restorable(state: &PanelState, model: &AppModel) -> bool {
     let has_project = |p: ProjectId| model.project(p).is_some();
     let has_task = |t: TaskId| model.task(t).is_some();
     match state.panel_name.as_str() {
-        "projects" | "inspector" | "board" => true,
-        // The Files and Git tabs were dropped; older layouts lose them.
-        "files" | "git" => false,
+        "inspector" | "board" => true,
+        name if dropped(name) => false,
         "terminal" => info::<TerminalInfo>(state).is_some_and(|i| i.shell),
         "thread" => info::<ThreadInfo>(state).is_some_and(|i| has_task(i.task)),
-        "history" => info::<ProjectInfo>(state).is_some_and(|i| has_project(i.project)),
+        // A workspace's Graph survives the repository it showed: it shows another then.
+        "history" => info::<GraphInfo>(state).is_some_and(|i| match i.workspace {
+            Some(w) => model.workspace(w).is_some(),
+            None => has_project(i.project),
+        }),
         "project_settings" => info::<ProjectInfo>(state).is_some_and(|i| has_project(i.project)),
         "workspace_settings" => {
             info::<WorkspaceInfo>(state).is_some_and(|i| model.workspace(i.workspace).is_some())
         }
         "rebase" => info::<RebaseInfo>(state).is_some_and(|i| has_project(i.project)),
-        "stats" => info::<ProjectInfo>(state).is_some_and(|i| has_project(i.project)),
+        "stats" => info::<StatsInfo>(state)
+            .and_then(|i| i.scope())
+            .is_some_and(|s| match s {
+                Scope::Project(p) => has_project(p),
+                Scope::Workspace(w) => model.workspace(w).is_some(),
+            }),
         "code" => info::<FileInfo>(state).is_some_and(|i| has_project(i.project)),
         "diff" => info::<DiffInfo>(state).is_some_and(|i| match i.target {
             OpenTarget::File { project, .. }
@@ -144,7 +184,9 @@ pub fn restorable(state: &PanelState, model: &AppModel) -> bool {
             | OpenTarget::ProjectSettings { project }
             | OpenTarget::Stats { project } => has_project(project),
             OpenTarget::TaskDiff { task } => has_task(task),
-            OpenTarget::WorkspaceSettings { workspace } => model.workspace(workspace).is_some(),
+            OpenTarget::WorkspaceSettings { workspace }
+            | OpenTarget::WorkspaceHistory { workspace }
+            | OpenTarget::WorkspaceStats { workspace } => model.workspace(workspace).is_some(),
             OpenTarget::Board => true,
         }),
         _ => false,
@@ -256,6 +298,116 @@ pub fn prune_dock(
     (FIXED.iter().all(|n| count(n) == 1) && shells == 1).then_some(pruned)
 }
 
+/// Before a workspace had one Graph and one Stats tab, each of its repositories had its own,
+/// and those on screen belonged to the workspace shown. Of those in the dock of `workspace`
+/// (with `projects`), one Graph and one Stats become the workspace's, the rest go: the tab
+/// on display, else one of `shown_project`, else one in the center. Tabs of the current
+/// layout, and stashed ones (which stay their project's own), are left as they are.
+pub fn merge_workspace_tabs(
+    dock: DockAreaState,
+    workspace: WorkspaceId,
+    projects: &[ProjectId],
+    shown_project: Option<ProjectId>,
+) -> DockAreaState {
+    // The repository an old tab is of.
+    let old = |s: &PanelState| -> Option<ProjectId> {
+        let project = match s.panel_name.as_str() {
+            "history" => info::<GraphInfo>(s).and_then(|i| match i.workspace {
+                None => Some(i.project),
+                Some(_) => None,
+            }),
+            "stats" => info::<StatsInfo>(s).and_then(|i| match i.workspace {
+                None => i.project,
+                Some(_) => None,
+            }),
+            _ => None,
+        };
+        project.filter(|p| projects.contains(p))
+    };
+    // Each old tab in the order visited: its name, repository and rank (lowest is kept).
+    let mut found: Vec<(String, ProjectId, (bool, bool, bool))> = Vec::new();
+    map_dock(&dock, &mut |s, center, active| {
+        if let Some(p) = old(s) {
+            let rank = (!(center && active), shown_project != Some(p), !center);
+            found.push((s.panel_name.clone(), p, rank));
+        }
+        s.clone()
+    });
+    let kept: Vec<usize> = ["history", "stats"]
+        .into_iter()
+        .filter_map(|name| {
+            (0..found.len())
+                .filter(|i| found[*i].0 == name)
+                .min_by_key(|i| found[*i].2)
+        })
+        .collect();
+    let mut ix = 0;
+    let merged = map_dock(&dock, &mut |s, _, _| {
+        let Some(project) = old(s) else {
+            return s.clone();
+        };
+        ix += 1;
+        if !kept.contains(&(ix - 1)) {
+            return s.clone();
+        }
+        let workspace = Some(workspace);
+        if s.panel_name == "history" {
+            panel_state("history", &GraphInfo { project, workspace })
+        } else {
+            let project = None;
+            panel_state("stats", &StatsInfo { project, workspace })
+        }
+    });
+    // Those not kept still look old. The dock had its fixed panels and keeps them.
+    prune_dock(&merged, &|s| old(s).is_none()).unwrap_or(merged)
+}
+
+/// `dock` with every panel replaced by what `f` makes of it, given whether it is in the
+/// center and whether it is its group's active tab.
+fn map_dock(
+    dock: &DockAreaState,
+    f: &mut dyn FnMut(&PanelState, bool, bool) -> PanelState,
+) -> DockAreaState {
+    fn map(
+        state: &PanelState,
+        center: bool,
+        active: bool,
+        f: &mut dyn FnMut(&PanelState, bool, bool) -> PanelState,
+    ) -> PanelState {
+        if is_leaf(state) {
+            return f(state, center, active);
+        }
+        let children = state
+            .children
+            .iter()
+            .enumerate()
+            .map(|(ix, child)| {
+                let active = state.info.active_index() == Some(ix);
+                map(child, center, active, f)
+            })
+            .collect();
+        PanelState {
+            panel_name: state.panel_name.clone(),
+            children,
+            info: state.info.clone(),
+        }
+    }
+    let center = map(&dock.center, true, true, f);
+    let mut side = |d: &Option<DockState>| {
+        d.as_ref().map(|d| {
+            let panel = map(d.panel(), false, true, f);
+            DockState::new(panel, d.placement(), d.size(), d.open())
+        })
+    };
+    DockAreaState {
+        version: dock.version,
+        center,
+        left_dock: side(&dock.left_dock),
+        right_dock: side(&dock.right_dock),
+        bottom_dock: side(&dock.bottom_dock),
+    }
+}
+
 fn path() -> PathBuf {
     orch_runtime::default_db_path().with_file_name("layout.json")
 }
@@ -300,9 +452,6 @@ pub fn new_layout(
 /// Register a builder for every panel, so [`DockArea::load`] can rebuild them.
 /// Callers check [`restorable`] first; a builder given bad data makes an empty panel.
 pub fn register(cx: &mut App) {
-    register_panel(cx, "projects", |_, _, cx| {
-        panel_handle(cx.new(ProjectsPanel::new))
-    });
     register_panel(cx, "inspector", |_, _, cx| {
         panel_handle(cx.new(InspectorPanel::new))
     });
@@ -319,10 +468,10 @@ pub fn register(cx: &mut App) {
         panel_handle(cx.new(|cx| ThreadPanel::new(task, window, cx)))
     });
     register_panel(cx, "history", |ctx, window, cx| {
-        let project = info::<ProjectInfo>(ctx.state())
-            .map(|i| i.project)
+        let (project, workspace) = info::<GraphInfo>(ctx.state())
+            .map(|i| (i.project, i.workspace))
             .unwrap_or_default();
-        panel_handle(cx.new(|cx| HistoryPanel::new(project, window, cx)))
+        panel_handle(cx.new(|cx| HistoryPanel::new(project, workspace, window, cx)))
     });
     register_panel(cx, "project_settings", |ctx, window, cx| {
         let project = info::<ProjectInfo>(ctx.state())
@@ -337,10 +486,10 @@ pub fn register(cx: &mut App) {
         panel_handle(cx.new(|cx| WorkspaceSettingsPanel::new(workspace, window, cx)))
     });
     register_panel(cx, "stats", |ctx, window, cx| {
-        let project = info::<ProjectInfo>(ctx.state())
-            .map(|i| i.project)
-            .unwrap_or_default();
-        panel_handle(cx.new(|cx| StatsPanel::new(project, window, cx)))
+        let scope = info::<StatsInfo>(ctx.state())
+            .and_then(|i| i.scope())
+            .unwrap_or_else(|| Scope::Project(ProjectId::default()));
+        panel_handle(cx.new(|cx| StatsPanel::new(scope, window, cx)))
     });
     register_panel(cx, "rebase", |ctx, _, cx| {
         let (project, commit) = info::<RebaseInfo>(ctx.state())
@@ -420,6 +569,96 @@ mod tests {
         }
     }
 
+    fn graph(project: ProjectId) -> PanelState {
+        panel_state("history", &ProjectInfo { project })
+    }
+
+    fn stats(project: ProjectId) -> PanelState {
+        panel_state("stats", &ProjectInfo { project })
+    }
+
+    fn dock(center: PanelState, right: PanelState) -> DockAreaState {
+        DockAreaState {
+            version: Some(1),
+            center,
+            left_dock: None,
+            right_dock: Some(DockState::new(right, DockPlacement::Right, px(300.), true)),
+            bottom_dock: Some(DockState::new(
+                tabs(
+                    0,
+                    vec![panel_state("terminal", &TerminalInfo { shell: true })],
+                ),
+                DockPlacement::Bottom,
+                px(200.),
+                true,
+            )),
+        }
+    }
+
+    /// The panels of a dock, with their info.
+    fn all(dock: &DockAreaState) -> Vec<(String, serde_json::Value)> {
+        let mut out = Vec::new();
+        leaves(&dock.center, &mut out);
+        for d in [&dock.right_dock, &dock.bottom_dock].into_iter().flatten() {
+            leaves(d.panel(), &mut out);
+        }
+        out.into_iter()
+            .map(|s| {
+                let value = info::<serde_json::Value>(s).unwrap_or_default();
+                (s.panel_name.clone(), value)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_old_workspace_layout_gets_one_graph_and_one_stats() {
+        let [app, back, outside] = [ProjectId::new(), ProjectId::new(), ProjectId::new()];
+        let workspace = WorkspaceId::new();
+        // Two groups side by side, one with nothing but a Graph.
+        let center = PanelState {
+            panel_name: "StackPanel".into(),
+            children: vec![
+                tabs(2, vec![leaf("board"), graph(app), graph(back), stats(app)]),
+                tabs(0, vec![graph(app)]),
+            ],
+            info: PanelInfo::Stack {
+                sizes: vec![px(100.), px(200.)],
+                axis: 0,
+            },
+        };
+        let right = tabs(1, vec![leaf("inspector"), stats(back), stats(outside)]);
+        let merged = merge_workspace_tabs(dock(center, right), workspace, &[app, back], Some(back));
+        let panels = all(&merged);
+        let names: Vec<&str> = panels.iter().map(|p| p.0.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "board",
+                "history",
+                "inspector",
+                "stats",
+                "stats",
+                "terminal"
+            ]
+        );
+        let info = |i: usize| panels[i].1.clone();
+        let w = serde_json::to_value(workspace).unwrap();
+        // The Graph on display stays, and shows what it showed.
+        assert_eq!(info(1)["workspace"], w);
+        assert_eq!(info(1)["project"], serde_json::to_value(back).unwrap());
+        // Of the Stats, the one of the project that was shown.
+        assert_eq!(info(3), serde_json::json!({ "workspace": w }));
+        // Another project's stays its own.
+        assert_eq!(info(4)["project"], serde_json::to_value(outside).unwrap());
+        // The emptied group is gone, and the kept Graph is still the active tab.
+        assert_eq!(merged.center.children.len(), 1);
+        assert_eq!(merged.center.children[0].info.active_index(), Some(1));
+
+        // What is in the current form stays as it is.
+        let again = merge_workspace_tabs(merged.clone(), workspace, &[app, back], Some(app));
+        assert_eq!(all(&again), panels);
+    }
+
     fn names(s: &PanelState) -> Vec<String> {
         s.children.iter().map(|c| c.panel_name.clone()).collect()
     }
@@ -493,16 +732,44 @@ mod tests {
             )),
         };
         let kept = prune_dock(&full, &|s| s.panel_name != "thread").unwrap();
-        // A layout saved with the dropped Files and Git tabs is still used, without them.
-        let dropped = prune_dock(&full, &|s| {
-            !["files", "git"].contains(&s.panel_name.as_str())
-        })
-        .unwrap();
-        let left = dropped.left_dock.as_ref().unwrap().panel();
-        assert_eq!(names(left), ["projects"]);
         assert_eq!(names(&kept.center), ["board"]);
         assert!(prune_dock(&full, &|s| s.panel_name != "inspector").is_none());
         assert!(prune_dock(&full, &|s| s.panel_name != "terminal").is_none());
+    }
+
+    /// A layout as build 20 wrote it, with `left` in the left dock.
+    fn build_20(left: Vec<PanelState>) -> DockAreaState {
+        let shell = panel_state("terminal", &TerminalInfo { shell: true });
+        let dock = |children, placement| {
+            Some(DockState::new(tabs(0, children), placement, px(260.), true))
+        };
+        DockAreaState {
+            version: Some(1),
+            center: tabs(0, vec![leaf("board")]),
+            left_dock: dock(left, DockPlacement::Left),
+            right_dock: dock(vec![leaf("inspector")], DockPlacement::Right),
+            bottom_dock: dock(vec![shell], DockPlacement::Bottom),
+        }
+    }
+
+    #[test]
+    fn the_old_project_panel_is_dropped_from_a_saved_layout() {
+        let keep = |s: &PanelState| !dropped(&s.panel_name);
+        let pruned = prune_dock(&build_20(vec![leaf("projects")]), &keep).unwrap();
+        assert!(pruned.left_dock.is_none());
+        assert_eq!(names(&pruned.center), ["board"]);
+        assert!(pruned.right_dock.is_some() && pruned.bottom_dock.is_some());
+    }
+
+    #[test]
+    fn tabs_dragged_into_the_left_dock_stay() {
+        let keep = |s: &PanelState| !dropped(&s.panel_name);
+        let left = vec![leaf("projects"), leaf("history"), leaf("files")];
+        let pruned = prune_dock(&build_20(left), &keep).unwrap();
+        let left = pruned.left_dock.unwrap();
+        assert_eq!(names(left.panel()), ["history"]);
+        assert_eq!(left.size(), px(260.));
+        assert!(left.open());
     }
 
     #[test]
