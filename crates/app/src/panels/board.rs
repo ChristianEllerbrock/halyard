@@ -16,8 +16,8 @@ use gpui_kit::component::dock::Panel;
 use gpui_kit::component::{ActiveTheme as _, Icon, Theme};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    AnyElement, AnyView, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, font, px, relative,
 };
 use orch_core::model::{AgentEventKind, NoteKind, Task, TaskId, TaskState};
@@ -26,6 +26,8 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 const DONE_LIMIT: usize = 10;
+/// Characters of a title or error that a card lays out; its line limit does the visible cut.
+const CARD_TEXT_LIMIT: usize = 500;
 
 pub struct BoardPanel {
     model: Entity<AppModel>,
@@ -72,6 +74,56 @@ fn truncate(s: &str, n: usize) -> String {
         s.to_string()
     } else {
         s.chars().take(n).collect()
+    }
+}
+
+/// `s` as a card shows it: cut far beyond what its lines can hold.
+fn card_text(s: &str) -> String {
+    if s.chars().count() > CARD_TEXT_LIMIT {
+        format!("{}\u{2026}", truncate(s, CARD_TEXT_LIMIT))
+    } else {
+        s.to_string()
+    }
+}
+
+/// A failed task's error as one paragraph: the card wraps it itself.
+fn error_text(error: Option<&str>) -> String {
+    let lines: Vec<&str> = error
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        "Failed".into()
+    } else {
+        card_text(&lines.join(" "))
+    }
+}
+
+/// The width at 100 % of a lane narrowed to its header, or `None` for a lane that shares the
+/// Board's width: one with cards, and every lane while none has any.
+fn narrow_width(lane: Lane, cards: usize, any_cards: bool) -> Option<f32> {
+    if cards > 0 || !any_cards {
+        return None;
+    }
+    // Dot, title and count; Queued has its "+" button too.
+    Some(match lane {
+        Lane::Queued => 134.,
+        Lane::Working => 112.,
+        Lane::NeedsYou => 125.,
+        Lane::InReview => 115.,
+        Lane::ReadyToMerge => 155.,
+        Lane::Done => 95.,
+    })
+}
+
+/// A tooltip with all of a text that a card may cut.
+fn full_text(text: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |window, cx| {
+        gpui_kit::component::tooltip::Tooltip::new(text.clone())
+            .max_w(zpx(420.))
+            .build(window, cx)
     }
 }
 
@@ -347,11 +399,13 @@ impl BoardPanel {
             )
             .child(
                 div()
+                    .id(SharedString::from(format!("title-{id}")))
+                    .tooltip(full_text(task.title.clone().into()))
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .line_clamp(2)
+                    .line_clamp(3)
                     .text_ellipsis()
-                    .child(truncate(&task.title, 80)),
+                    .child(card_text(&task.title)),
             )
             .child(
                 div().flex().flex_row().child(
@@ -417,12 +471,7 @@ impl BoardPanel {
             Lane::Working => live
                 .map(|(l, _)| l.clone())
                 .unwrap_or_else(|| "Starting\u{2026}".into()),
-            Lane::NeedsYou => task
-                .error
-                .as_deref()
-                .and_then(|e| e.lines().map(str::trim).find(|l| !l.is_empty()))
-                .unwrap_or("Failed")
-                .to_string(),
+            Lane::NeedsYou => error_text(task.error.as_deref()),
             // Without a word on the orchestrator, credentials are wanted (above).
             Lane::InReview => review.map_or("Awaiting review", Review::text).into(),
             Lane::ReadyToMerge => "Merge requested".into(),
@@ -472,17 +521,22 @@ impl BoardPanel {
         let repo = self.model.read(cx).repo_name(task.project_id);
         let label = self.model.read(cx).task_label(task);
         let title = div()
+            .id(SharedString::from(format!("title-{id}")))
+            .tooltip(full_text(task.title.clone().into()))
             .flex_1()
             .min_w_0()
             .overflow_hidden()
             .text_sm()
             .font_weight(FontWeight::SEMIBOLD)
-            .line_clamp(2)
+            .line_clamp(3)
             .text_ellipsis()
-            .child(truncate(&task.title, 80));
+            .child(card_text(&task.title));
         let (title, title_below) = match repo {
-            Some(_) => (div().flex_1(), Some(title.flex_none().pl(zpx(28.)))),
-            None => (title, None),
+            Some(_) => (
+                div().flex_1().into_any_element(),
+                Some(title.flex_none().pl(zpx(28.))),
+            ),
+            None => (title.into_any_element(), None),
         };
 
         let mut meta: Vec<String> = Vec::new();
@@ -667,16 +721,24 @@ impl BoardPanel {
                 el.child(row)
             });
 
-        // A review's status says what the user has to do, so it wraps rather than being cut
-        // off, and shows in full as a tooltip.
-        let status_text = div().min_w_0().overflow_hidden();
-        let status_text = match review {
-            Some(review) => status_text
-                .id(SharedString::from(format!("review-{id}")))
-                .tooltip(move |window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(review.text()).build(window, cx)
-                })
-                .line_clamp(2)
+        // What the user has to act on (why a task failed, how its review stands) wraps rather
+        // than being cut off, and shows in full as a tooltip.
+        let failed = lane == Lane::NeedsYou;
+        let explained: Option<(SharedString, usize)> = if failed {
+            let whole = match (&wants, task.error.as_deref()) {
+                (None, Some(error)) if !error.trim().is_empty() => error.trim().to_string(),
+                _ => status.clone(),
+            };
+            Some((whole.into(), 3))
+        } else {
+            review.map(|review| (review.text().into(), 2))
+        };
+        let status_text = div().flex_1().min_w_0().overflow_hidden();
+        let status_text = match explained {
+            Some((whole, lines)) => status_text
+                .id(SharedString::from(format!("status-{id}")))
+                .tooltip(full_text(whole))
+                .line_clamp(lines)
                 .text_ellipsis()
                 .child(status)
                 .into_any_element(),
@@ -686,36 +748,42 @@ impl BoardPanel {
                 .child(status)
                 .into_any_element(),
         };
+        let icon = if lane == Lane::Working {
+            crate::format::spinner(status_color).into_any_element()
+        } else {
+            Icon::new(icon)
+                .xsmall()
+                .flex_none()
+                .text_color(status_color)
+                .into_any_element()
+        };
+        let status_row = div()
+            .flex()
+            .flex_row()
+            .min_w_0()
+            .gap_1()
+            .text_color(status_color)
+            // By the first line of an error, not the middle of three.
+            .map(|el| match failed {
+                true => el
+                    .items_start()
+                    .child(div().flex_none().pt(zpx(2.)).child(icon)),
+                false => el.flex_1().items_center().child(icon),
+            })
+            .child(status_text);
+        // An error has a row of its own: beside the time and the buttons it would get a few
+        // characters per line in a narrow lane.
+        let (above, first) = if failed {
+            (Some(status_row), div().flex_1())
+        } else {
+            (None, status_row)
+        };
         let mut footer = div()
             .flex()
             .flex_row()
             .items_center()
             .gap_2()
-            .px_3()
-            .py_2()
-            .border_t_1()
-            .border_color(theme.border)
-            .text_xs()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap_1()
-                    .text_color(status_color)
-                    .child(if lane == Lane::Working {
-                        crate::format::spinner(status_color).into_any_element()
-                    } else {
-                        Icon::new(icon)
-                            .xsmall()
-                            .flex_none()
-                            .text_color(status_color)
-                            .into_any_element()
-                    })
-                    .child(status_text),
-            )
+            .child(first)
             .child(div().flex_none().text_color(muted).child(ago(time, now)))
             .child(
                 Button::new(SharedString::from(format!("beside-{id}")))
@@ -765,6 +833,18 @@ impl BoardPanel {
                         }),
                 );
         }
+
+        let footer = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .border_t_1()
+            .border_color(theme.border)
+            .text_xs()
+            .children(above)
+            .child(footer);
 
         div()
             .id(SharedString::from(format!("card-{id}")))
@@ -837,6 +917,7 @@ impl Render for BoardPanel {
         let hover_bg = cx.theme().list_hover;
         let done_count = tasks.iter().filter(|(_, l)| *l == Lane::Done).count();
         let show_done = self.show_done;
+        let any_cards = tasks.iter().any(|(_, l)| show_done || *l != Lane::Done);
         let mut lanes = div()
             .id("board-lanes")
             .flex()
@@ -880,8 +961,11 @@ impl Render for BoardPanel {
                 div()
                     .flex()
                     .flex_col()
-                    .flex_1()
-                    .min_w(zpx(180.))
+                    .map(|el| match narrow_width(lane, count, any_cards) {
+                        // A minimum, so a wider font widens the lane instead of wrapping.
+                        Some(width) => el.flex_none().min_w(zpx(width)),
+                        None => el.flex_1().min_w(zpx(180.)),
+                    })
                     .h_full()
                     .border_r_1()
                     .border_color(border)
@@ -896,7 +980,13 @@ impl Render for BoardPanel {
                             .border_b_1()
                             .border_color(border)
                             .child(div().size(zpx(8.)).rounded_full().bg(dot))
-                            .child(div().text_sm().text_color(foreground).child(lane.title()))
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_sm()
+                                    .text_color(foreground)
+                                    .child(lane.title()),
+                            )
                             .child(div().flex_1())
                             .when(!watch.is_empty(), |d| {
                                 d.child(self.open_all(&watch, false))
@@ -1069,6 +1159,41 @@ mod tests {
         assert_eq!(
             waiting_text(&[&long, "b"]),
             format!("Waiting on {} +1", "x".repeat(24))
+        );
+    }
+
+    #[test]
+    fn only_empty_lanes_beside_full_ones_are_narrow() {
+        for lane in Lane::ALL {
+            assert_eq!(narrow_width(lane, 1, true), None);
+            // An empty Board: all lanes equally wide.
+            assert_eq!(narrow_width(lane, 0, false), None);
+            // Narrower than a lane with cards can get.
+            assert!(narrow_width(lane, 0, true).is_some_and(|w| w < 180.));
+        }
+        assert!(
+            narrow_width(Lane::ReadyToMerge, 0, true) > narrow_width(Lane::Done, 0, true),
+            "a lane is as wide as its header needs"
+        );
+    }
+
+    #[test]
+    fn errors_read_as_one_paragraph() {
+        assert_eq!(error_text(None), "Failed");
+        assert_eq!(error_text(Some(" \n ")), "Failed");
+        assert_eq!(
+            error_text(Some("could not start:\n\n  no such branch\n")),
+            "could not start: no such branch"
+        );
+    }
+
+    #[test]
+    fn card_text_is_cut_far_beyond_three_lines() {
+        let title = "t".repeat(CARD_TEXT_LIMIT);
+        assert_eq!(card_text(&title), title);
+        assert_eq!(
+            card_text(&format!("{title}more")),
+            format!("{title}\u{2026}")
         );
     }
 
