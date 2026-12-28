@@ -3,6 +3,10 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
+## Next build
+
+- **Links are checked everywhere:** in file previews, task descriptions and notes, handoff notes and commit explanations, a click on a link now opens only web and mail addresses and files of the project, which open in a tab. Links between Markdown files now work in the preview.
+
 ## Build 22 (2026-12-28)
 
 - **New project:** "+" in Projects now opens "New project", for one repository or several, in place of the two menu entries.

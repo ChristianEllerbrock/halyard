@@ -47,6 +47,28 @@ pub fn is_web(url: &str) -> bool {
 }
 
 impl Places {
+    /// For a text about a project that is no task's: its relative links start at `root`.
+    pub fn of_project(project: ProjectId, root: PathBuf) -> Self {
+        Self {
+            root: Some(root),
+            project: Some(project),
+            ..Self::default()
+        }
+    }
+
+    /// For the text of the file `path` (relative to `root`, or absolute inside it): its
+    /// relative links start at that file's folder.
+    pub fn beside(project: ProjectId, root: PathBuf, path: &str) -> Self {
+        let folder = root
+            .join(path)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned());
+        Self {
+            worktree: folder,
+            ..Self::of_project(project, root)
+        }
+    }
+
     /// The file a tool touched as a file to open (worktrees lie inside the project, under
     /// `.halyard/`).
     pub fn open_target(&self, path: &str) -> Option<OpenTarget> {
@@ -176,7 +198,9 @@ impl Places {
             return self.file(path.to_str()?);
         }
         let path = url.strip_prefix("file://").unwrap_or(url);
-        self.file(path).or_else(|| self.file(&decode(path)))
+        let named = |path: &str| self.file(path).or_else(|| self.file(&decode(path)));
+        // A name may hold "#" itself; else what follows it names a section of the file.
+        named(path).or_else(|| named(path.split_once('#')?.0))
     }
 
     /// What hovering a link shows.

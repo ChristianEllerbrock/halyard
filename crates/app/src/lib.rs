@@ -247,4 +247,41 @@ mod tests {
             "these icons would render blank; add them to `ExtraIcons`: {used:#?}"
         );
     }
+
+    fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// The kit's view opens any link through the system. Only Halyard's own texts may use it.
+    #[test]
+    fn agents_markdown_is_shown_with_checked_links() {
+        // In two parts, so that this file does not find itself.
+        let unchecked = concat!("TextView::", "markdown");
+        let allowed = ["panels/linked.rs", "panels/about.rs", "panels/changelog.rs"];
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        sources(&src, &mut files);
+        let mut found: Vec<_> = files
+            .iter()
+            .filter(|f| std::fs::read_to_string(f).unwrap().contains(unchecked))
+            .map(|f| f.strip_prefix(&src).unwrap().to_str().unwrap())
+            .collect();
+        found.sort();
+        assert!(
+            found.contains(&"panels/linked.rs"),
+            "the search for Markdown views is broken"
+        );
+        found.retain(|f| !allowed.contains(f));
+        assert!(
+            found.is_empty(),
+            "these use `{unchecked}`, which opens any link; use `linked::markdown`: {found:#?}"
+        );
+    }
 }

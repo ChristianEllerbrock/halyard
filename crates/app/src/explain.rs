@@ -1,11 +1,12 @@
 //! "Explain" on a commit in the Graph: a dialog with an explanation by the AI chosen as
 //! orchestrator. It is a run of its own (`Runtime::explain_commit`); closing the dialog stops it.
 
+use crate::file_links::Places;
+use crate::panels::linked;
 use crate::state::AppModel;
 use crate::zoom::zpx;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
@@ -146,6 +147,11 @@ impl Render for ExplainView {
             State::Failed(e) => ("".into(), false, Some(e.clone())),
         };
         let done = matches!(self.state, State::Done(..));
+        let places = AppModel::global(cx)
+            .read(cx)
+            .project_root(self.project)
+            .map(|root| Places::of_project(self.project, root))
+            .unwrap_or_default();
         let status = match &self.state {
             State::Running(_) => format!("{} is looking at the commit\u{2026}", self.agent),
             State::Done(by, _) => match &by.model {
@@ -199,7 +205,7 @@ impl Render for ExplainView {
                     .overflow_y_scroll()
                     .p_4()
                     .when(!text.is_empty(), |d| {
-                        d.child(TextView::markdown("explanation-text", text.clone()))
+                        d.child(linked::markdown("explanation-text", text.clone(), &places))
                     })
                     .children(error.map(|e| div().text_color(theme.danger).child(e))),
             )
