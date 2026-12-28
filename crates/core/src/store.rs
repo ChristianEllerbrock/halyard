@@ -117,12 +117,14 @@ CREATE TABLE events (
     "ALTER TABLE tasks ADD COLUMN base TEXT;",
     // The project branch's commit before the merge (a fast-forward has no merge commit).
     "ALTER TABLE tasks ADD COLUMN merged_from TEXT;",
+    // A task held back: nothing starts it by itself.
+    "ALTER TABLE tasks ADD COLUMN held INTEGER NOT NULL DEFAULT 0;",
 ];
 
 const TASK_COLUMNS: &str = "id, project_id, title, description, agent, mode, state, branch, \
     worktree, session_id, depends_on, result, error, cost_usd, created_at, updated_at, \
     merged_commit, tokens, model, number, difficulty, workspace_id, note, base, \
-    merged_from";
+    merged_from, held";
 
 fn conv_err<E>(idx: usize, e: E) -> rusqlite::Error
 where
@@ -295,6 +297,7 @@ fn task_from_row(r: &Row<'_>) -> rusqlite::Result<Task> {
             .transpose()?,
         base: r.get(23)?,
         merged_from: r.get(24)?,
+        held: r.get(25)?,
     })
 }
 
@@ -519,7 +522,7 @@ impl Store {
             "INSERT INTO tasks ({TASK_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, \
              ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, \
              (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks WHERE project_id = ?2), ?20, ?21, ?22, ?23, \
-             ?24)"
+             ?24, ?25)"
         );
         let mode = enum_to_string(&task.mode)?;
         let state = enum_to_string(&task.state)?;
@@ -553,6 +556,7 @@ impl Store {
                 note,
                 task.base,
                 task.merged_from,
+                task.held,
             ],
         )?;
         let number: i64 = conn.query_row(
@@ -575,7 +579,7 @@ impl Store {
                 depends_on = ?11, result = ?12, error = ?13, cost_usd = ?14,
                 created_at = ?15, updated_at = ?16, merged_commit = ?17, tokens = ?18, model = ?19,
                 difficulty = ?20, workspace_id = ?21, note = ?22, base = ?23,
-                merged_from = ?24
+                merged_from = ?24, held = ?25
              WHERE id = ?1",
             params![
                 task.id.to_string(),
@@ -602,6 +606,7 @@ impl Store {
                 note,
                 task.base,
                 task.merged_from,
+                task.held,
             ],
         )?;
         if n == 0 {
@@ -726,5 +731,35 @@ impl Store {
             |r| r.get(0),
         )?;
         Ok(max.and_then(|n| u64::try_from(n).ok()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A database from before tasks could be held: nothing in it is.
+    #[test]
+    fn tasks_from_before_holding_are_not_held() {
+        const BEFORE: usize = 12;
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..BEFORE] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", BEFORE).unwrap();
+        let (project, task) = (ProjectId::new(), TaskId::new());
+        conn.execute_batch(&format!(
+            "INSERT INTO projects VALUES ('{project}', 'demo', '/tmp/demo', 'claude',
+                '2026-01-01T00:00:00Z');
+             INSERT INTO tasks (id, project_id, title, description, agent, mode, state,
+                depends_on, created_at, updated_at, number)
+             VALUES ('{task}', '{project}', 't', 'd', 'a', 'headless', 'backlog', '[]',
+                '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1);"
+        ))
+        .unwrap();
+        let store = Store::init(conn).unwrap();
+        let tasks = store.list_tasks(project).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert!(!tasks[0].held);
     }
 }

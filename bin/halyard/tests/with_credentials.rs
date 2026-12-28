@@ -112,6 +112,7 @@ fn start_in(rt: &Arc<Runtime>, p: ProjectId, workspace: Option<WorkspaceId>) -> 
                 difficulty: None,
                 workspace,
                 note: None,
+                held: false,
             },
         )
         .unwrap();

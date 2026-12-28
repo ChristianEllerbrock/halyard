@@ -75,6 +75,7 @@ mod tests {
             tokens: None,
             merged_commit: None,
             merged_from: None,
+            held: false,
             base: None,
             model: None,
             difficulty: None,

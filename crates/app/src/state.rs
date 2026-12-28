@@ -1664,6 +1664,12 @@ impl AppModel {
         self.enter(|| self.rt.cancel_task(id)).map(|_| ())
     }
 
+    /// Start a held task, see `Runtime::release_task`.
+    pub fn release_task(&mut self, id: TaskId) -> Result<Task> {
+        let rt = self.rt.clone();
+        self.enter(|| rt.release_task(id))
+    }
+
     pub fn retry_task(&mut self, id: TaskId) -> Result<()> {
         let rt = self.rt.clone();
         self.enter(|| rt.retry_task(id)).map(|_| ())
@@ -2482,6 +2488,7 @@ mod tests {
             tokens: None,
             merged_commit: None,
             merged_from: None,
+            held: false,
             base: None,
             model: None,
             difficulty: None,

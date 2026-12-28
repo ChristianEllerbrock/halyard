@@ -70,7 +70,9 @@ pub fn next_state(from: TaskState, action: &TaskAction) -> Result<TaskState, Tra
 }
 
 /// Apply `action` to `task`: sets state and updated_at = now. Complete sets result/cost_usd
-/// and clears error; Fail sets error; Start and Retry clear error; others leave fields.
+/// and clears error; Fail sets error; Start and Retry clear error; Start, Cancel and Retry
+/// end a hold (only a Backlog task is held, and a retry is a request to run it); others leave
+/// fields.
 /// On error, `task` is unchanged.
 pub fn apply(
     task: &mut Task,
@@ -92,8 +94,12 @@ pub fn apply(
             task.error = None;
         }
         TaskAction::Fail { error } => task.error = Some(error),
-        TaskAction::Start | TaskAction::Retry => task.error = None,
-        TaskAction::Plan | TaskAction::Cancel | TaskAction::Merge => {}
+        TaskAction::Start | TaskAction::Retry => {
+            task.error = None;
+            task.held = false;
+        }
+        TaskAction::Cancel => task.held = false,
+        TaskAction::Plan | TaskAction::Merge => {}
     }
     Ok(())
 }

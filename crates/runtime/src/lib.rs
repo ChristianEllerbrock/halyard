@@ -60,6 +60,8 @@ pub struct NewTask {
     pub workspace: Option<WorkspaceId>,
     /// The user's note that becomes this task; it keeps its number.
     pub note: Option<TaskId>,
+    /// Hold the task back: nothing starts it until [`Runtime::release_task`].
+    pub held: bool,
 }
 
 struct Running {
@@ -502,6 +504,7 @@ impl Runtime {
             })
             .map(|t| {
                 let state = match t.state {
+                    TaskState::Backlog if t.held => "held back",
                     TaskState::Backlog => "not started",
                     TaskState::Running => "running",
                     TaskState::Review => "in review, not merged",
@@ -763,6 +766,7 @@ impl Runtime {
             difficulty: new.difficulty,
             workspace_id: new.workspace,
             note: None,
+            held: new.held,
             created_at: now,
             updated_at: now,
         };
@@ -834,6 +838,7 @@ impl Runtime {
             difficulty: None,
             workspace_id: None,
             note: Some(note),
+            held: false,
             created_at: now,
             updated_at: now,
         };
@@ -878,13 +883,16 @@ impl Runtime {
         notes
     }
 
-    /// Start every Backlog task of the project whose dependencies are all met (see
-    /// [`task_engine::dependency_met`]).
+    /// Start every Backlog task of the project that is not held and whose dependencies are all
+    /// met (see [`task_engine::dependency_met`]).
     /// Returns the started tasks.
     pub fn start_ready(self: &Arc<Self>, project_id: ProjectId) -> Result<Vec<Task>> {
         let tasks = self.store.list_tasks(project_id)?;
         let mut started = Vec::new();
-        for t in tasks.iter().filter(|t| t.state == TaskState::Backlog) {
+        for t in tasks
+            .iter()
+            .filter(|t| t.state == TaskState::Backlog && !t.held)
+        {
             let ready = t.depends_on.iter().all(|d| {
                 self.task(*d)
                     .is_ok_and(|d| task_engine::dependency_met(t, &d))
@@ -905,6 +913,36 @@ impl Runtime {
             }
         }
         Ok(started)
+    }
+
+    /// Ask for a Backlog task to run: ends its hold and starts it if its dependencies are
+    /// met. Otherwise it waits in Backlog like any other task and starts when they are.
+    pub fn release_task(self: &Arc<Self>, id: TaskId) -> Result<Task> {
+        let project = {
+            let _g = self.state_lock.lock().expect("state lock");
+            let mut task = self.task(id)?;
+            match task.state {
+                TaskState::Backlog => {}
+                TaskState::Note => bail!(
+                    "#{} is a note, not a task: create a task from it first",
+                    task.number
+                ),
+                state => bail!(
+                    "#{} is {}; only a task in Backlog can be started",
+                    task.number,
+                    format!("{state:?}").to_lowercase()
+                ),
+            }
+            if task.held {
+                task.held = false;
+                task.updated_at = Utc::now();
+                self.store.update_task(&task)?;
+                self.bus.publish(BusEvent::TaskChanged(task.clone()));
+            }
+            task.project_id
+        };
+        self.start_ready(project)?;
+        self.task(id)
     }
 
     /// Create the worktree (first run) and launch the agent with the task description.

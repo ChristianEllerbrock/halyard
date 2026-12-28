@@ -118,10 +118,22 @@ fn new_task(agent: &str, desc: &str, deps: Vec<TaskId>) -> NewTask {
         difficulty: None,
         workspace: None,
         note: None,
+        held: false,
     }
 }
 
 const WAIT: Duration = Duration::from_secs(20);
+
+/// Wait until the task's run has ended altogether: its state settles a little earlier.
+async fn wait_until_idle(rt: &Runtime, id: TaskId) {
+    for _ in 0..200 {
+        if !rt.is_running(id) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the run did not end");
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn task_runs_commits_and_merges() {
@@ -778,10 +790,16 @@ async fn a_task_waits_for_the_merge_of_one_in_another_repository() {
     let ws = |desc: &str, deps| NewTask {
         workspace: Some(w.id),
         note: None,
+        held: false,
         ..new_task("a", desc, deps)
     };
     let back = rt.create_task(api.id, ws("endpoint", vec![])).unwrap();
     let front = rt.create_task(web.id, ws("form", vec![back.id])).unwrap();
+    let held = NewTask {
+        held: true,
+        ..ws("later", vec![back.id])
+    };
+    let held = rt.create_task(web.id, held).unwrap();
     assert_eq!((back.number, front.number), (1, 1), "numbers stay per repo");
     rt.start_ready(api.id).unwrap();
     rt.start_ready(web.id).unwrap();
@@ -797,6 +815,7 @@ async fn a_task_waits_for_the_merge_of_one_in_another_repository() {
     rt.merge_task(back.id).unwrap();
     let front = rt.wait_for(&[front.id], WAIT).await.unwrap().remove(0);
     assert_eq!(front.state, TaskState::Review, "{:?}", front.error);
+    assert_eq!(rt.task(held.id).unwrap().state, TaskState::Backlog);
     // Its agent was told where the other repository is, not to change it.
     let prompt = fs::read_to_string(front.worktree.unwrap().join("out.txt")).unwrap();
     assert!(
@@ -1452,6 +1471,7 @@ async fn a_note_waits_until_the_orchestrator_makes_it_a_task() {
         .unwrap();
     let new = NewTask {
         note: Some(n.id),
+        held: false,
         ..new_task("a", "Brief for the worker", vec![])
     };
     let t = rt.create_task(p.id, new.clone()).unwrap();
@@ -1741,6 +1761,7 @@ fn a_note_becomes_a_task_of_the_workspace() {
     let new = NewTask {
         workspace: Some(w.id),
         note: Some(n.id),
+        held: false,
         ..new_task("a", "Brief", vec![])
     };
     let t = rt.create_task(api.id, new).unwrap();
@@ -2208,4 +2229,120 @@ async fn kept_pictures_stay_after_a_cancel_and_go_with_their_task() {
     next.recover(&db.with_file_name("run")).unwrap();
     assert!(kept.join("Logs/Seaplane/compare-old.png").exists());
     assert!(!orphan.exists());
+}
+
+/// A task as `create_task` with `start: false` makes it.
+fn held_task(agent: &str, desc: &str, deps: Vec<TaskId>) -> NewTask {
+    NewTask {
+        held: true,
+        ..new_task(agent, desc, deps)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_task_starts_only_when_released() {
+    let (rt, p) = setup(vec![
+        fake_agent("a", "echo x > out.txt", true),
+        fake_agent("fail", "", false),
+    ]);
+    let held = rt
+        .create_task(p.id, held_task("a", "held", vec![]))
+        .unwrap();
+    let dependent = rt
+        .create_task(p.id, new_task("a", "after", vec![held.id]))
+        .unwrap();
+    let still_held = |rt: &Runtime| {
+        let t = rt.task(held.id).unwrap();
+        assert!(t.held && t.state == TaskState::Backlog, "{t:?}");
+        assert_eq!(rt.task(dependent.id).unwrap().state, TaskState::Backlog);
+    };
+
+    // Another is created and started, and finishes.
+    let other = rt
+        .create_task(p.id, new_task("fail", "other", vec![]))
+        .unwrap();
+    let started = rt.start_ready(p.id).unwrap();
+    assert_eq!(started.iter().map(|t| t.id).collect::<Vec<_>>(), [other.id]);
+    still_held(&rt);
+    rt.wait_for(&[other.id], WAIT).await.unwrap();
+    wait_until_idle(&rt, other.id).await;
+    still_held(&rt);
+    // And is retried.
+    rt.retry_task(other.id).unwrap();
+    rt.wait_for(&[other.id], WAIT).await.unwrap();
+    wait_until_idle(&rt, other.id).await;
+    still_held(&rt);
+    let context = rt.session_context(p.id).unwrap();
+    assert!(context.contains("#1 task held: held back"), "{context}");
+    assert!(context.contains("#2 task after: not started"), "{context}");
+
+    let released = rt.release_task(held.id).unwrap();
+    assert!(!released.held);
+    assert_eq!(released.state, TaskState::Running);
+    let err = rt.release_task(held.id).unwrap_err().to_string();
+    assert!(err.contains("only a task in Backlog"), "{err}");
+    let done = rt.wait_for(&[held.id], WAIT).await.unwrap().remove(0);
+    assert_eq!(done.state, TaskState::Review, "{:?}", done.error);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_released_task_still_waits_for_its_dependencies() {
+    let (rt, p) = setup(vec![fake_agent("a", "echo x > out.txt", true)]);
+    let first = rt
+        .create_task(p.id, held_task("a", "first", vec![]))
+        .unwrap();
+    let second = rt
+        .create_task(p.id, held_task("a", "second", vec![first.id]))
+        .unwrap();
+    let released = rt.release_task(second.id).unwrap();
+    assert!(!released.held);
+    assert_eq!(released.state, TaskState::Backlog);
+    assert_eq!(rt.task(first.id).unwrap().state, TaskState::Backlog);
+
+    rt.release_task(first.id).unwrap();
+    rt.wait_for(&[first.id], WAIT).await.unwrap();
+    let second = rt.wait_for(&[second.id], WAIT).await.unwrap().remove(0);
+    assert_eq!(second.state, TaskState::Review, "{:?}", second.error);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retrying_a_cancelled_held_task_releases_it() {
+    let (rt, p) = setup(vec![fake_agent("a", "echo x > out.txt", true)]);
+    let t = rt.create_task(p.id, held_task("a", "x", vec![])).unwrap();
+    rt.cancel_task(t.id).unwrap();
+    let t = rt.retry_task(t.id).unwrap();
+    assert!(!t.held);
+    assert_eq!(t.state, TaskState::Running);
+    rt.wait_for(&[t.id], WAIT).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_is_kept_in_the_database() {
+    let db = tmpdir("db").join("halyard.db");
+    let open = || {
+        Runtime::new(
+            Arc::new(Store::open(&db).unwrap()),
+            EventBus::default(),
+            vec![fake_agent("a", "", true)],
+        )
+    };
+    let id = {
+        let rt = open();
+        let p = rt
+            .add_project(Project {
+                id: ProjectId::new(),
+                name: "demo".into(),
+                root: repo(),
+                orchestrator_agent: "claude".into(),
+                created_at: chrono::Utc::now(),
+            })
+            .unwrap();
+        rt.create_task(p.id, held_task("a", "x", vec![]))
+            .unwrap()
+            .id
+    };
+    let rt = open();
+    let t = rt.task(id).unwrap();
+    assert!(t.held);
+    assert!(rt.start_ready(t.project_id).unwrap().is_empty());
 }
