@@ -1,6 +1,9 @@
 //! What the user calls a project has one repository or several. With several it is a
 //! [`Workspace`] inside, and the settings of its repositories' own projects have no effect.
 //! Here: whose settings count, and how a project gains and loses repositories.
+//!
+//! A workspace that lost all but one repository is to the user a project like any other. It
+//! can therefore join others: it is dissolved in the write that moves its repository.
 
 use crate::credentials::SETS;
 use crate::{
@@ -98,6 +101,23 @@ impl Runtime {
             .any(|name| self.setting(&scope.key(name)).is_some())
     }
 
+    /// Where the settings of a repository are while it is in no project with several: the
+    /// workspaces that hold it alone (what is left of one that had more), else the project.
+    /// More than one only in old data.
+    pub fn own_scopes(&self, project: ProjectId) -> Vec<Scope> {
+        let alone: Vec<Scope> = self
+            .workspaces_holding(project)
+            .into_iter()
+            .filter(|w| w.projects == [project])
+            .map(|w| w.id.into())
+            .collect();
+        if alone.is_empty() {
+            vec![project.into()]
+        } else {
+            alone
+        }
+    }
+
     /// Change the name of a project with one repository.
     pub fn rename_project(&self, id: ProjectId, name: &str) -> Result<Project> {
         let name = name.trim();
@@ -118,7 +138,7 @@ impl Runtime {
         if let Some(other) = self
             .workspaces_holding(project.id)
             .iter()
-            .find(|w| w.id != joining)
+            .find(|w| w.id != joining && w.projects != [project.id])
         {
             bail!(
                 "{} already belongs to the project {}",
@@ -127,6 +147,48 @@ impl Runtime {
             );
         }
         Ok(())
+    }
+
+    /// What goes away when `joining` move into the workspace `target`: the workspaces that
+    /// held one of them alone, and their settings. Their credential sets go to the
+    /// repository, as the values entered for them do after the write
+    /// ([`Runtime::keep_values`]): a repository that joins keeps both, without effect.
+    fn dissolving(&self, joining: &[ProjectId], target: WorkspaceId) -> Result<Dissolved> {
+        let mut gone = Dissolved::default();
+        for &project in joining {
+            let alone: Vec<WorkspaceId> = self
+                .workspaces_holding(project)
+                .into_iter()
+                .filter(|w| w.id != target && w.projects == [project])
+                .map(|w| w.id)
+                .collect();
+            if alone.is_empty() {
+                continue;
+            }
+            if let Some(sets) = self.sets_left_to(project, &alone)? {
+                gone.settings
+                    .push((Scope::from(project).key(SETS), Some(sets)));
+            }
+            for id in alone {
+                gone.settings.extend(removed_settings(id.into()));
+                gone.workspaces.push(id);
+                gone.repositories.push(project);
+            }
+        }
+        Ok(gone)
+    }
+
+    /// After the write of [`Runtime::dissolving`].
+    fn keep_values(&self, gone: &Dissolved) {
+        for (&id, &project) in gone.workspaces.iter().zip(&gone.repositories) {
+            self.move_values(id.into(), project.into());
+        }
+    }
+
+    fn publish_dissolved(&self, gone: Dissolved) {
+        for id in gone.workspaces {
+            self.bus.publish(BusEvent::WorkspaceRemoved(id));
+        }
     }
 
     /// In a project with several repositories each is called by its folder's name; a name
@@ -181,12 +243,18 @@ impl Runtime {
     }
 
     /// Create a workspace or change its name, repositories or orchestrator agent. A
-    /// repository that leaves it gets a copy of its settings with auto-merge off.
+    /// repository that leaves it gets a copy of its settings with auto-merge off; a
+    /// workspace that held one that joins, and nothing else, is deleted. A new workspace
+    /// takes its settings over from what applied to its repositories (`takeover.rs`).
+    /// Written all at once or not at all.
     pub fn save_workspace(&self, w: Workspace) -> Result<Workspace> {
         let old = self.workspace(w.id);
         let before: &[ProjectId] = old.as_ref().map_or(&[], |o| &o.projects);
         let mut ids = Vec::new();
         let mut changed = Vec::new();
+        let mut joining = Vec::new();
+        // The repositories as they will be, each with where its settings are now.
+        let mut sources = Vec::new();
         for p in &w.projects {
             let project = self.project(*p)?;
             if ids.contains(p) {
@@ -195,7 +263,15 @@ impl Runtime {
             ids.push(*p);
             if !before.contains(p) {
                 self.check_free(&project, w.id)?;
-                changed.extend(self.renamed_to_folder(project));
+                joining.push(*p);
+                let renamed = self.renamed_to_folder(project.clone());
+                changed.extend(renamed.clone());
+                let project = renamed.unwrap_or(project);
+                sources.extend(
+                    self.own_scopes(*p)
+                        .into_iter()
+                        .map(|scope| (project.clone(), scope)),
+                );
             }
         }
         let name = w.name.trim().to_string();
@@ -226,20 +302,25 @@ impl Runtime {
             None => Default::default(),
         };
         changed.extend(leaving);
+        let mut settings = settings;
+        if old.is_none() {
+            settings.extend(self.takeover_writes(&w, &sources)?);
+        }
+        let gone = self.dissolving(&joining, w.id)?;
+        settings.extend(gone.settings.iter().cloned());
         self.store.apply(&Change {
             projects: &changed,
             workspace: Some(&w),
+            deleted: &gone.workspaces,
             settings: &settings,
-            ..Change::default()
         })?;
         for p in left {
             self.drop_values(p.into(), None);
         }
-        if old.is_none() {
-            self.take_over_settings_of(&w);
-        }
+        self.keep_values(&gone);
         self.publish_projects(changed);
         self.bus.publish(BusEvent::WorkspaceChanged(w.clone()));
+        self.publish_dissolved(gone);
         // Its credentials are for the projects it has now.
         self.credentials_changed();
         Ok(w)
@@ -253,7 +334,7 @@ impl Runtime {
 
     /// A project with one repository gains others: it becomes a workspace with the same name,
     /// orchestrator and exactly its settings; the added repositories' settings have no say.
-    /// Written all at once or not at all.
+    /// A workspace that held one of them alone is deleted. Written all at once or not at all.
     pub fn grow_project(&self, base: ProjectId, added: &[ProjectId]) -> Result<Workspace> {
         let first = self.project(base)?;
         let id = WorkspaceId::new();
@@ -265,6 +346,14 @@ impl Runtime {
         }
         if ids.len() < 2 {
             bail!("pick at least one repository to add");
+        }
+        // `base` is a project of its own, not even alone in a workspace.
+        if let Some(other) = self.workspaces_holding(base).first() {
+            bail!(
+                "{} already belongs to the project {}",
+                folder_name(&first.root),
+                other.name
+            );
         }
         let mut changed = Vec::new();
         for p in &ids {
@@ -286,17 +375,21 @@ impl Runtime {
             .collect();
         // The takeover at start must not merge the repositories' settings into these.
         settings.push((to.key(TAKEN_OVER), Some("true".into())));
+        let gone = self.dissolving(&w.projects[1..], w.id)?;
+        settings.extend(gone.settings.iter().cloned());
         self.store
             .apply(&Change {
                 projects: &changed,
                 workspace: Some(&w),
+                deleted: &gone.workspaces,
                 settings: &settings,
-                ..Change::default()
             })
             .map_err(|e| anyhow!("the repositories were not added: {e}"))?;
         self.move_values(from, to);
+        self.keep_values(&gone);
         self.publish_projects(changed);
         self.bus.publish(BusEvent::WorkspaceChanged(w.clone()));
+        self.publish_dissolved(gone);
         self.credentials_changed();
         Ok(w)
     }
@@ -309,12 +402,10 @@ impl Runtime {
             None => Default::default(),
         };
         let scope = Scope::from(id);
-        for name in COPIED.iter().chain([&TAKEN_OVER]) {
-            settings.push((scope.key(name), None));
-        }
+        settings.extend(removed_settings(scope));
         self.store.apply(&Change {
             projects: &projects,
-            deleted: Some(id),
+            deleted: &[id],
             settings: &settings,
             ..Change::default()
         })?;
@@ -330,4 +421,21 @@ impl Runtime {
 }
 
 /// Settings to write, see [`Change::settings`].
-type SettingsWrites = Vec<(String, Option<String>)>;
+pub(crate) type SettingsWrites = Vec<(String, Option<String>)>;
+
+/// The writes that delete a workspace's settings.
+fn removed_settings(scope: Scope) -> impl Iterator<Item = (String, Option<String>)> {
+    COPIED
+        .iter()
+        .chain([&TAKEN_OVER])
+        .map(move |name| (scope.key(name), None))
+}
+
+/// The workspaces a move deletes, see [`Runtime::dissolving`].
+#[derive(Default)]
+struct Dissolved {
+    workspaces: Vec<WorkspaceId>,
+    /// The repository each of them held, in the same order.
+    repositories: Vec<ProjectId>,
+    settings: SettingsWrites,
+}

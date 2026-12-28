@@ -1672,3 +1672,180 @@ fn a_workspace_takes_over_the_names_of_credential_sets() {
     );
     assert_eq!(rt.credential_sets(web.id).len(), 3);
 }
+
+/// The project "shop" after "web" was removed from it again: a workspace holding "api" alone,
+/// with its own settings, while "api" has old hidden ones that say something else.
+fn shrunk(rt: &Runtime, auto_merge: bool) -> (Project, Workspace) {
+    let (api, web) = (add(rt, "api"), add(rt, "web"));
+    let mut w = rt.grow_project(api.id, &[web.id]).unwrap();
+    w.name = "shop".into();
+    w.projects = vec![api.id];
+    let w = rt.save_workspace(w).unwrap();
+    set_everything(rt, api.id.into(), !auto_merge, "hidden");
+    set_everything(rt, w.id.into(), auto_merge, "shop");
+    rt.save_credential_set(w.id, None, "of-shop", fields(&["SHOP_KEY"]))
+        .unwrap();
+    (rt.project(api.id).unwrap(), w)
+}
+
+fn new_workspace(projects: &[&Project]) -> Workspace {
+    Workspace {
+        id: WorkspaceId::new(),
+        name: "both".into(),
+        projects: projects.iter().map(|p| p.id).collect(),
+        orchestrator_agent: "claude".into(),
+        created_at: chrono::Utc::now(),
+    }
+}
+
+/// How a shrunk project joins others.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Join {
+    /// "New project".
+    New,
+    /// "Add repository…" on a project with one repository.
+    Grow,
+    /// "Add repository…" on a project with several.
+    Add,
+}
+
+/// The other side of a join: "blog", for [`Join::Add`] already a project with "docs".
+fn target(rt: &Runtime, how: Join, auto_merge: bool) -> (Project, Option<Workspace>) {
+    let blog = add(rt, "blog");
+    rt.set_auto_merge(blog.id, auto_merge).unwrap();
+    let w = (how == Join::Add).then(|| {
+        let docs = add(rt, "docs");
+        rt.grow_project(blog.id, &[docs.id]).unwrap()
+    });
+    (blog, w)
+}
+
+fn join(
+    rt: &Runtime,
+    how: Join,
+    blog: &Project,
+    w: Option<&Workspace>,
+    api: &Project,
+) -> anyhow::Result<Workspace> {
+    match how {
+        Join::New => rt.save_workspace(new_workspace(&[api, blog])),
+        Join::Grow => rt.grow_project(blog.id, &[api.id]),
+        Join::Add => {
+            let mut w = w.unwrap().clone();
+            w.projects.push(api.id);
+            rt.save_workspace(w)
+        }
+    }
+}
+
+#[test]
+fn a_project_left_with_one_repository_joins_others_and_is_dissolved() {
+    for how in [Join::New, Join::Grow, Join::Add] {
+        for (solo_on, blog_on) in [(true, true), (true, false), (false, true)] {
+            let case = format!("{how:?}, {solo_on} {blog_on}");
+            let (rt, _) = setup(three_agents());
+            let (api, solo) = shrunk(&rt, solo_on);
+            assert_eq!(rt.own_scopes(api.id), [Scope::from(solo.id)], "{case}");
+            let t = in_workspace(&rt, api.id, solo.id, "a");
+            let (blog, w) = target(&rt, how, blog_on);
+            let before = w.as_ref().map(|w| stored(&rt, w.id));
+
+            let joined = join(&rt, how, &blog, w.as_ref(), &api).unwrap();
+            assert!(joined.projects.contains(&api.id), "{case}");
+            assert!(rt.workspace(solo.id).is_none(), "{case}");
+            assert!(stored(&rt, solo.id).iter().all(Option::is_none), "{case}");
+            let marker = Scope::from(solo.id).key("settings_taken_over");
+            assert_eq!(rt.setting(&marker), None, "{case}");
+            assert!(rt.credential_sets(solo.id).is_empty(), "{case}");
+            // The task stays and follows the new project, though it names the old one.
+            let t = rt.task(t.id).unwrap();
+            assert_eq!(t.workspace_id, Some(solo.id), "{case}");
+            assert_eq!(rt.settings_scope(&t), joined.id.into(), "{case}");
+            // The values entered for the old project stay, with the repository.
+            let sets = rt.credential_sets(api.id);
+            let of_shop = sets.iter().find(|s| s.name == "of-shop").expect(&case);
+            assert!(of_shop.entered(), "{case}");
+            assert!(sets.iter().any(|s| s.name == "staging"), "{case}");
+
+            let on = match how {
+                Join::New => solo_on && blog_on,
+                // The settings of the project that gains a repository stay.
+                Join::Grow | Join::Add => blog_on,
+            };
+            assert_eq!(rt.auto_merge(joined.id), on, "{case}");
+            assert_eq!(rt.merges_unasked(&t), on, "{case}");
+            if how == Join::New {
+                // Taken over from what applied: the old project's, not the hidden ones.
+                let names: Vec<String> = rt
+                    .credential_sets(joined.id)
+                    .into_iter()
+                    .map(|s| s.name)
+                    .collect();
+                assert_eq!(names, ["of-shop", "staging"], "{case}");
+                assert!(!rt.research(joined.id), "blog is not for research");
+                assert_eq!(rt.workers(joined.id), ["a", "b"], "{case}");
+            } else if let Some(before) = before {
+                assert_eq!(stored(&rt, joined.id), before, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_new_project_takes_over_from_the_one_repository_project_not_its_repository() {
+    let (rt, _) = setup(three_agents());
+    let (api, solo) = shrunk(&rt, true);
+    let blog = add(&rt, "blog");
+    set_everything(&rt, blog.id.into(), true, "blog");
+    // The repository's own hidden ones say no to both.
+    rt.set_research(api.id, false).unwrap();
+    rt.set_fast_forward(api.id, true).unwrap();
+    rt.set_worker(solo.id, "c", true).unwrap();
+    rt.set_worker(solo.id, "a", false).unwrap();
+    let w = rt.save_workspace(new_workspace(&[&api, &blog])).unwrap();
+    assert!(rt.auto_merge(w.id));
+    assert!(rt.research(w.id));
+    assert!(!rt.fast_forward(w.id));
+    assert_eq!(rt.workers(w.id), ["b"]);
+}
+
+#[test]
+fn a_failing_join_leaves_everything_as_it_was() {
+    for how in [Join::New, Join::Grow, Join::Add] {
+        let db = tmpdir("db").join("halyard.db");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let rt = Runtime::new(store, EventBus::default(), three_agents());
+        let (api, solo) = shrunk(&rt, true);
+        let (blog, w) = target(&rt, how, true);
+        let workspaces = rt.workspaces();
+        let (old, hidden) = (stored(&rt, solo.id), stored(&rt, api.id));
+        // Deleting the old project is one of the last writes.
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail BEFORE DELETE ON workspaces
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .unwrap();
+        join(&rt, how, &blog, w.as_ref(), &api).unwrap_err();
+        assert_eq!(rt.workspaces(), workspaces, "{how:?}");
+        assert_eq!(stored(&rt, solo.id), old, "{how:?}");
+        assert_eq!(stored(&rt, api.id), hidden, "{how:?}");
+        assert_eq!(rt.project(blog.id).unwrap().name, "blog", "{how:?}");
+        let sets = rt.credential_sets(solo.id);
+        assert!(
+            sets.iter().any(|s| s.name == "of-shop" && s.entered()),
+            "{how:?}"
+        );
+    }
+}
+
+#[test]
+fn a_project_with_one_repository_in_a_workspace_is_not_grown_as_a_bare_repository() {
+    let (rt, _) = setup(three_agents());
+    let (api, solo) = shrunk(&rt, true);
+    let blog = add(&rt, "blog");
+    let err = rt.grow_project(api.id, &[blog.id]).unwrap_err();
+    assert!(err.to_string().contains("the project shop"), "{err}");
+    assert_eq!(rt.workspaces(), [solo]);
+}
