@@ -171,6 +171,10 @@ pub enum OpenTarget {
     Stats { project: ProjectId },
     /// A workspace's settings page.
     WorkspaceSettings { workspace: WorkspaceId },
+    /// A workspace's one Graph tab, whichever of its repositories it shows.
+    WorkspaceHistory { workspace: WorkspaceId },
+    /// A workspace's token and cost totals.
+    WorkspaceStats { workspace: WorkspaceId },
     /// The board, which always shows the selected project.
     Board,
 }
@@ -950,6 +954,19 @@ impl AppModel {
         self.selected_commit = None;
         cx.emit(ModelEvent::SelectionChanged);
         cx.notify();
+    }
+
+    /// The workspace's Graph switches to `project`: it becomes the selected project, and no
+    /// commit or comparison of another repository stays selected.
+    pub fn show_repository(&mut self, project: ProjectId, cx: &mut Context<Self>) {
+        if self
+            .selected_commit
+            .as_ref()
+            .is_some_and(|s| s.project != project)
+        {
+            self.select_commit(None, cx);
+        }
+        self.select_project(project, cx);
     }
 
     /// Put a project in focus; a workspace that holds it stays selected.

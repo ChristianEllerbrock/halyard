@@ -63,25 +63,36 @@ pub fn rail(cx: &App) -> impl IntoElement + use<> {
         action: Action::Open(target),
         waiting: 0,
     };
-    // A workspace's repositories have their Graph, Stats and Settings in the Projects view.
-    if let Some(workspace) = workspace {
-        bottom = Some(settings(OpenTarget::WorkspaceSettings { workspace }));
-    } else if let Some(project) = project {
+    // The Graph, Stats and Settings of what is selected: the workspace, or the project.
+    let targets = match (workspace, project) {
+        (Some(workspace), _) => Some((
+            OpenTarget::WorkspaceHistory { workspace },
+            OpenTarget::WorkspaceStats { workspace },
+            OpenTarget::WorkspaceSettings { workspace },
+        )),
+        (None, Some(project)) => Some((
+            OpenTarget::History { project },
+            OpenTarget::Stats { project },
+            OpenTarget::ProjectSettings { project },
+        )),
+        (None, None) => None,
+    };
+    if let Some((graph, stats, page)) = targets {
         top.push(Entry {
             id: "rail-graph",
             icon: IconName::GitGraph,
             label: "Graph",
-            action: Action::Open(OpenTarget::History { project }),
+            action: Action::Open(graph),
             waiting: 0,
         });
         top.push(Entry {
             id: "rail-stats",
             icon: IconName::ChartColumn,
             label: "Stats",
-            action: Action::Open(OpenTarget::Stats { project }),
+            action: Action::Open(stats),
             waiting: 0,
         });
-        bottom = Some(settings(OpenTarget::ProjectSettings { project }));
+        bottom = Some(settings(page));
     }
 
     div()

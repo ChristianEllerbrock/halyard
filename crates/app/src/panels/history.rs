@@ -26,11 +26,12 @@ use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     Anchor, App, AppContext as _, ClickEvent, Context, Div, DragMoveEvent, ElementId, Entity,
     EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, PathBuilder, Pixels, Render, ScrollStrategy, SharedString,
-    Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _,
-    Task, UniformListScrollHandle, Window, canvas, div, img, point, px, uniform_list,
+    KeyDownEvent, ParentElement as _, PathBuilder, Pixels, Render, Role, ScrollStrategy,
+    SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled as _,
+    StyledImage as _, Task, UniformListScrollHandle, Window, canvas, div, img, point, px,
+    uniform_list,
 };
-use orch_core::model::{ProjectId, TaskId};
+use orch_core::model::{ProjectId, Scope, TaskId, WorkspaceId};
 use orch_git::{FetchInfo, FileChange, GraphCommit, RefKind, RefLabel, Repo, SwitchTo};
 use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
@@ -295,7 +296,10 @@ struct NewBranch {
 
 pub struct HistoryPanel {
     model: Entity<AppModel>,
+    /// The repository shown.
     project: ProjectId,
+    /// Set for a workspace's one Graph tab, which switches between its repositories.
+    workspace: Option<WorkspaceId>,
     focus_handle: FocusHandle,
     scroll: UniformListScrollHandle,
     load: Load,
@@ -319,8 +323,27 @@ pub struct HistoryPanel {
 }
 
 impl HistoryPanel {
-    pub fn project(&self) -> ProjectId {
-        self.project
+    /// Whose tab this is: the workspace's, or the project's.
+    pub fn scope(&self) -> Scope {
+        match self.workspace {
+            Some(w) => w.into(),
+            None => self.project.into(),
+        }
+    }
+
+    /// The target whose tab this is. A workspace's stays the same when it switches
+    /// repositories, so what highlights it does not depend on the one shown.
+    pub fn target(&self) -> OpenTarget {
+        match self.workspace {
+            Some(workspace) => OpenTarget::WorkspaceHistory { workspace },
+            None => OpenTarget::History {
+                project: self.project,
+            },
+        }
+    }
+
+    fn view(&self) -> CenterView {
+        CenterView::Target(self.target())
     }
 
     /// Whether the panel sits in the center; leaving it withdraws its view. True when it
@@ -331,30 +354,39 @@ impl HistoryPanel {
         }
         self.in_center = in_center;
         if !in_center {
-            AppModel::report_view(
-                CenterView::Target(OpenTarget::History {
-                    project: self.project,
-                }),
-                false,
-                cx,
-            );
+            AppModel::report_view(self.view(), false, cx);
         }
         in_center
     }
 
-    /// Show another project's history (a Graph docked at a side follows the selection).
+    /// Show another repository's history.
     pub fn set_project(&mut self, project: ProjectId, cx: &mut Context<Self>) {
-        if self.project == project {
+        self.show(self.workspace, project, cx);
+    }
+
+    /// Show `project` as the tab of `workspace`, or of the project itself: a Graph docked at
+    /// a side follows the selection from one scope to another.
+    pub fn show(
+        &mut self,
+        workspace: Option<WorkspaceId>,
+        project: ProjectId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace == workspace && self.project == project {
             return;
         }
-        AppModel::report_view(
-            CenterView::Target(OpenTarget::History {
-                project: self.project,
-            }),
-            false,
-            cx,
-        );
+        let (view, repository) = (self.view(), self.project);
+        self.workspace = workspace;
         self.project = project;
+        // A workspace's tab stays the same view when only the repository changes.
+        if self.in_center && view != self.view() {
+            AppModel::report_view(view, false, cx);
+        }
+        if repository == project {
+            cx.notify();
+            return;
+        }
+        self.first = None;
         self.new_branch = None;
         self.load = Load::Loading;
         self.commits.clear();
@@ -368,8 +400,18 @@ impl HistoryPanel {
         cx.notify();
     }
 
-    pub fn new(project: ProjectId, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// With `workspace`, the workspace's Graph, showing `project` or, when it is not (or no
+    /// longer) one of them, the workspace's first.
+    pub fn new(
+        project: ProjectId,
+        workspace: Option<WorkspaceId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let model = AppModel::global(cx);
+        let project = workspace
+            .and_then(|w| repository_shown(project, &model.read(cx).scope_projects(w.into())))
+            .unwrap_or(project);
         cx.observe(&Avatars::global(cx), |_, _, cx| cx.notify())
             .detach();
         cx.observe(&Fetcher::global(cx), |_, _, cx| cx.notify())
@@ -390,6 +432,9 @@ impl HistoryPanel {
                     cx.notify();
                 }
                 ModelEvent::RepoChanged(p) if *p == this.project => this.reload(cx),
+                ModelEvent::ProjectsChanged | ModelEvent::ProjectRemoved(_) => {
+                    this.follow_workspace(cx)
+                }
                 ModelEvent::BranchSwitch => {
                     this.branch_created(window, cx);
                     cx.notify();
@@ -413,6 +458,7 @@ impl HistoryPanel {
             new_branch: None,
             model,
             project,
+            workspace,
             focus_handle: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             load: Load::Loading,
@@ -428,6 +474,34 @@ impl HistoryPanel {
         };
         this.reload(cx);
         this
+    }
+
+    /// The shown repository may have left the workspace.
+    fn follow_workspace(&mut self, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace else {
+            return;
+        };
+        let projects = self.model.read(cx).scope_projects(workspace.into());
+        if let Some(project) = repository_shown(self.project, &projects) {
+            self.set_project(project, cx);
+            // Nor does the Inspector keep a commit of one that left.
+            self.model.update(cx, |m, cx| {
+                if m.selected_commit()
+                    .is_some_and(|s| !projects.contains(&s.project))
+                {
+                    m.select_commit(None, cx);
+                }
+            });
+        }
+        // The switcher lists them.
+        cx.notify();
+    }
+
+    /// The switcher's click: show `project` here and make it the selected one.
+    fn choose(&mut self, project: ProjectId, cx: &mut Context<Self>) {
+        self.set_project(project, cx);
+        self.model
+            .update(cx, |m, cx| m.show_repository(project, cx));
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -638,8 +712,9 @@ impl gpui_kit::base::dock::Panel for HistoryPanel {
     fn dump(&self, _: &gpui_kit::gpui::App) -> gpui_kit::base::dock::PanelState {
         crate::layout::panel_state(
             self.panel_name(),
-            &crate::layout::ProjectInfo {
+            &crate::layout::GraphInfo {
                 project: self.project,
+                workspace: self.workspace,
             },
         )
     }
@@ -648,23 +723,11 @@ impl gpui_kit::base::dock::Panel for HistoryPanel {
         if active && !self.in_center {
             return;
         }
-        AppModel::report_view(
-            CenterView::Target(OpenTarget::History {
-                project: self.project,
-            }),
-            active,
-            cx,
-        );
+        AppModel::report_view(self.view(), active, cx);
     }
 
     fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        AppModel::report_view(
-            CenterView::Target(OpenTarget::History {
-                project: self.project,
-            }),
-            false,
-            cx,
-        );
+        AppModel::report_view(self.view(), false, cx);
     }
 }
 
@@ -943,7 +1006,9 @@ impl Render for HistoryPanel {
             .flex()
             .flex_col()
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)));
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
+            // Before anything that may be all there is to show, so one can always switch away.
+            .children(self.switcher(&theme, cx));
 
         let status = match &self.load {
             Load::Loading => Some(("Loading graph\u{2026}", theme.muted_foreground)),
@@ -1505,15 +1570,84 @@ impl Render for DragGhost {
 }
 
 impl HistoryPanel {
-    fn tab_label(&self, cx: &App) -> Option<SharedString> {
-        let label = self.model.read(cx).repo_tab(self.project, "Graph");
-        Some(label.into())
+    fn tab_label(&self, _: &App) -> Option<SharedString> {
+        Some("Graph".into())
     }
+
+    /// A workspace's repositories, in its order, the shown one selected; they wrap to as
+    /// many lines as they need.
+    fn switcher(&self, theme: &Theme, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let workspace = self.workspace?;
+        let model = self.model.read(cx);
+        let repositories: Vec<(ProjectId, SharedString)> = model
+            .scope_projects(workspace.into())
+            .into_iter()
+            .filter_map(|p| Some((p, model.project(p)?.name.clone().into())))
+            .collect();
+        let chips = repositories.into_iter().map(|(project, name)| {
+            let active = project == self.project;
+            let hover = theme.list_active.opacity(0.5);
+            div()
+                .id(SharedString::from(format!("graph-repo-{project}")))
+                .role(Role::Button)
+                .aria_label(name.clone())
+                .aria_selected(active)
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .max_w_full()
+                .h(zpx(24.))
+                .px(zpx(8.))
+                .rounded_md()
+                .text_sm()
+                .cursor_pointer()
+                .map(|d| match active {
+                    true => d.bg(selection_bg(theme)).text_color(theme.foreground),
+                    false => d
+                        .text_color(theme.muted_foreground)
+                        .hover(move |d| d.bg(hover)),
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.choose(project, cx);
+                }))
+                .child(crate::projects_view::avatar(&name, 16., true, cx))
+                .child(div().min_w_0().truncate().child(name))
+        });
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .flex_wrap()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(theme.border)
+                .children(chips),
+        )
+    }
+}
+
+/// The repository a workspace's Graph shows: `shown` while it is one of `projects`, else
+/// the first of them.
+fn repository_shown(shown: ProjectId, projects: &[ProjectId]) -> Option<ProjectId> {
+    projects
+        .contains(&shown)
+        .then_some(shown)
+        .or_else(|| projects.first().copied())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_workspace_graph_keeps_its_repository_until_that_one_leaves() {
+        let [a, b, c] = [ProjectId::new(), ProjectId::new(), ProjectId::new()];
+        assert_eq!(repository_shown(b, &[a, b, c]), Some(b));
+        assert_eq!(repository_shown(b, &[c, a]), Some(c));
+        assert_eq!(repository_shown(b, &[]), None);
+    }
 
     #[test]
     fn a_second_commit_is_compared_with_the_first() {

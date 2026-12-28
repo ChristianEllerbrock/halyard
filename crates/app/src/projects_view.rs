@@ -120,7 +120,7 @@ fn repo_line(name: &str, label: impl IntoElement, cx: &App) -> Div {
 
 /// The rounded square with a project's or workspace's first letter, or the small round one
 /// of a repository in a workspace.
-fn avatar(name: &str, size: f32, round: bool, cx: &App) -> impl IntoElement + use<> {
+pub(crate) fn avatar(name: &str, size: f32, round: bool, cx: &App) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let letter: String = name.chars().take(1).flat_map(char::to_uppercase).collect();
     div()
@@ -466,31 +466,14 @@ fn state_color(state: TaskState, cx: &App) -> Hsla {
 }
 
 impl ProjectsView {
-    /// A repository in the selected card; its name opens the Graph. With `views`, as in a
-    /// workspace, buttons for its Graph, Stats and Settings, the one whose view is displayed
-    /// highlighted. A single project has those on the rail.
+    /// A repository in the selected card; its name opens the Graph, in a workspace switched
+    /// to it.
     fn repo_row(
         &self,
         project: ProjectId,
         name: String,
-        views: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let theme = cx.theme().clone();
-        let buttons = [
-            (
-                "graph",
-                IconName::GitGraph,
-                "Graph",
-                OpenTarget::History { project },
-            ),
-            (
-                "stats",
-                IconName::ChartColumn,
-                "Stats",
-                OpenTarget::Stats { project },
-            ),
-        ];
         let label = div()
             .id(SharedString::from(format!("repo-{project}")))
             .truncate()
@@ -501,27 +484,7 @@ impl ProjectsView {
                 });
             }))
             .child(name.clone());
-        let mut icons = div().flex_none().flex().flex_row().gap_1();
-        for (id, icon, tip, target) in buttons.into_iter().filter(|_| views) {
-            let active = self.model.read(cx).shows(&target);
-            icons = icons.child(
-                div()
-                    .rounded(zpx(4.))
-                    .when(active, |d| d.bg(selection_bg(&theme)))
-                    .child(
-                        Button::new(SharedString::from(format!("repo-{id}-{project}")))
-                            .ghost()
-                            .xsmall()
-                            .icon(icon)
-                            .tooltip(tip)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                let t = target.clone();
-                                this.model.update(cx, |m, cx| m.open(t, cx));
-                            })),
-                    ),
-            );
-        }
-        repo_line(&name, label, cx).when(views, |d| d.child(icons))
+        repo_line(&name, label, cx)
     }
 
     /// "…" on a card: what removes its project or workspace.
@@ -689,10 +652,9 @@ impl ProjectsView {
         }
 
         // The selected card: its repositories, results and tasks.
-        let views = matches!(scope, Scope::Workspace(_));
         let rows: Vec<_> = repos
             .iter()
-            .map(|(p, name)| self.repo_row(*p, name.clone(), views, cx))
+            .map(|(p, name)| self.repo_row(*p, name.clone(), cx))
             .collect();
         let repositories = (!rows.is_empty()).then(|| divided().children(rows));
         let researched: Vec<(ProjectId, Option<String>)> = {
