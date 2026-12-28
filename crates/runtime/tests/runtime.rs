@@ -549,23 +549,61 @@ async fn removing_a_project_without_cleanup_leaves_git_alone() {
 }
 
 #[test]
-fn auto_merge_is_per_project_off_by_default_and_goes_with_the_project() {
+fn auto_merge_is_per_project_on_for_a_new_one_and_goes_with_the_project() {
     let (rt, p) = setup(vec![]);
-    assert!(!rt.auto_merge(p.id), "off until the user turns it on");
-    rt.set_auto_merge(p.id, true).unwrap();
-    assert!(rt.auto_merge(p.id));
+    assert!(rt.auto_merge(p.id), "on for a new project");
+    assert!(!rt.has_settings(p.id), "nothing the user set");
     assert!(
         !rt.auto_merge(ProjectId::new()),
         "other projects are not affected"
     );
     rt.set_auto_merge(p.id, false).unwrap();
     assert!(!rt.auto_merge(p.id));
+    let p = rt.add_project(p).unwrap();
+    assert!(!rt.auto_merge(p.id), "registered again, it stays off");
     rt.set_auto_merge(p.id, true).unwrap();
     rt.remove_project(p.id, false).unwrap();
     assert!(
         !rt.auto_merge(p.id),
         "the setting is removed with the project"
     );
+}
+
+#[test]
+fn a_project_from_before_keeps_asking_before_a_merge() {
+    let (rt, _) = setup(vec![]);
+    let old = Project {
+        id: ProjectId::new(),
+        name: "old".into(),
+        root: repo(),
+        orchestrator_agent: "claude".into(),
+        created_at: chrono::Utc::now(),
+    };
+    rt.store().upsert_project(&old).unwrap();
+    assert!(!rt.auto_merge(old.id));
+    let old = rt.add_project(old).unwrap();
+    assert!(!rt.auto_merge(old.id));
+}
+
+#[test]
+fn a_new_project_with_several_merges_unasked_only_if_all_its_repositories_do() {
+    for off in [false, true] {
+        let (rt, api) = setup(vec![]);
+        let web = add(&rt, "web");
+        if off {
+            rt.set_auto_merge(api.id, false).unwrap();
+        }
+        let w = rt
+            .save_workspace(Workspace {
+                id: WorkspaceId::new(),
+                name: "shop".into(),
+                projects: vec![api.id, web.id],
+                orchestrator_agent: "claude".into(),
+                created_at: chrono::Utc::now(),
+            })
+            .unwrap();
+        assert_eq!(rt.auto_merge(w.id), !off);
+    }
 }
 
 #[test]

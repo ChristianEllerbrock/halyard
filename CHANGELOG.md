@@ -6,6 +6,7 @@ What changed for the people who use Halyard, newest build first. New entries go 
 ## Next build
 
 - **New project:** "+" in Projects now opens "New project", for one repository or several, in place of the two menu entries.
+- **Auto-merge is on for new projects:** the orchestrator merges their finished tasks without asking, unless there is a conflict. Existing projects keep their setting, and you can turn it off in Project settings.
 - **One Project settings page:** a project has one or more repositories, and all have the same settings page, "Project settings". You can change the project's name there.
 - **Add and remove repositories** in Project settings. A repository you add becomes part of the project: its tasks move onto the project's board and the project's settings apply to it. One you remove becomes a project of its own, with a copy of the settings and auto-merge off.
 - **One card per project:** a repository that is part of a project with several has no card any more and can't be opened on its own.
