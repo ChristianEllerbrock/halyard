@@ -8,8 +8,8 @@ gets merged.
 - **Uses the AI tools you already have:** Claude Code, Grok, Antigravity (`agy`) and GitHub
   Copilot CLI, with your own accounts. Any of them can be the orchestrator or a worker.
 - **Board, threads and diffs:** see what every agent does, send follow-ups, read the changes.
-- **Merges need your approval** unless you allow automatic ones for a project.
-- **Workspaces:** one orchestrator for several repositories that belong together.
+- **Auto-merge** is on for new projects; existing ones keep their setting, which you switch in Project settings. A merge with conflicts is never made.
+- **Projects with several repositories:** one orchestrator for repositories that belong together, with one board and one settings page.
 - **Notes:** write down bugs and ideas; the orchestrator picks them up when they fit.
 
 I build Halyard mainly for my own work and add features as I need them.
