@@ -3,6 +3,12 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
+## Next build
+
+- **The Inspector follows the tab:** switching to a task's thread or diff tab now selects that task, so the Inspector's buttons act on the task you see.
+- **Read what will run:** the tab of a task that has not run yet shows its description.
+- **Numbers on diff tabs:** a task's diff tab now shows the task's number.
+
 ## Build 24 (2026-12-28)
 
 - **Held tasks stay held:** a task the orchestrator creates without starting it no longer starts by itself when other work finishes; start it with "Start" in the Inspector, or ask the orchestrator to.

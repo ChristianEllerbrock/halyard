@@ -1372,6 +1372,8 @@ impl AppModel {
 
     /// A center tab reports that it is (`shown`) or stopped being the displayed tab.
     /// Stopping clears only that view, so the order of the two reports does not matter.
+    /// A tab of a task that becomes the displayed one selects that task (see
+    /// [`task_to_select`]); no tab is opened or moved.
     pub fn set_center_view(&mut self, view: CenterView, shown: bool, cx: &mut Context<Self>) {
         let next = if shown {
             Some(view)
@@ -1384,6 +1386,32 @@ impl AppModel {
             self.center_view = next;
             cx.emit(ModelEvent::CenterViewChanged);
             cx.notify();
+            self.follow_center_view(cx);
+        }
+    }
+
+    /// Select the task of the displayed tab, so the Inspector acts on what is on screen.
+    fn follow_center_view(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = &self.center_view else {
+            return;
+        };
+        let shown = self
+            .scope()
+            .map(|s| self.scope_projects(s))
+            .unwrap_or_default();
+        let found = task_to_select(
+            view,
+            |id| self.tasks.get(&id).map(|t| t.project_id),
+            &shown,
+            self.selected_task,
+            self.selected_commit.is_some(),
+        );
+        if let Some((task, project)) = found {
+            // Within what is selected: the project in the window stays.
+            self.selected_project = Some(project);
+            self.selected_task = Some(task);
+            self.selected_commit = None;
+            cx.emit(ModelEvent::SelectionChanged);
         }
     }
 
@@ -2258,6 +2286,25 @@ impl AppModel {
     }
 }
 
+/// The task to select, with its project, now that `view` is the displayed center tab:
+/// that of a thread or of a task's diff. `None` to leave the selection as it is: the tab
+/// belongs to no task, the task is unknown (deleted, or not loaded) or of a project that
+/// is not among those `shown`, or it is selected already with no commit selected.
+fn task_to_select(
+    view: &CenterView,
+    project_of: impl Fn(TaskId) -> Option<ProjectId>,
+    shown: &[ProjectId],
+    selected: Option<TaskId>,
+    commit_selected: bool,
+) -> Option<(TaskId, ProjectId)> {
+    let task = match view {
+        CenterView::Thread(task) | CenterView::Target(OpenTarget::TaskDiff { task }) => *task,
+        CenterView::Target(_) => return None,
+    };
+    let project = project_of(task).filter(|p| shown.contains(p))?;
+    (selected != Some(task) || commit_selected).then_some((task, project))
+}
+
 /// The name of `repo` while `selected` has several repositories, so that each has to be
 /// named; `None` for a project with one, whatever it is inside.
 fn repo_beside(selected: Option<&Workspace>, repo: &Project) -> Option<String> {
@@ -2586,6 +2633,57 @@ mod tests {
     }
 
     /// Tasks without an orchestrator's word on them.
+    #[test]
+    fn a_displayed_task_tab_selects_its_task() {
+        let (project, elsewhere) = (ProjectId::new(), ProjectId::new());
+        let [task, other, foreign, unknown] = [(); 4].map(|_| TaskId::new());
+        let project_of = |id| {
+            if id == foreign {
+                Some(elsewhere)
+            } else {
+                (id != unknown).then_some(project)
+            }
+        };
+        let pick = |view: CenterView, selected, commit| {
+            task_to_select(&view, project_of, &[project], selected, commit)
+        };
+        let thread = CenterView::Thread;
+        let diff = |task| CenterView::Target(OpenTarget::TaskDiff { task });
+        let found = Some((task, project));
+
+        for view in [thread(task), diff(task)] {
+            assert_eq!(pick(view.clone(), None, false), found);
+            assert_eq!(pick(view.clone(), Some(other), false), found);
+            assert_eq!(pick(view.clone(), Some(task), false), None);
+            // A selected commit gives way, also to the task that was selected before it.
+            assert_eq!(pick(view.clone(), None, true), found);
+            assert_eq!(pick(view, Some(task), true), found);
+        }
+        for target in [
+            OpenTarget::Board,
+            OpenTarget::History { project },
+            OpenTarget::Stats { project },
+            OpenTarget::ProjectSettings { project },
+            OpenTarget::WorkingDiff {
+                project,
+                path: None,
+            },
+            OpenTarget::Kept {
+                task,
+                path: "shot.png".into(),
+            },
+        ] {
+            let view = CenterView::Target(target);
+            assert_eq!(pick(view.clone(), Some(other), false), None, "{view:?}");
+            assert_eq!(pick(view, None, true), None);
+        }
+        // Deleted or not loaded yet, or of a project that is not shown.
+        for gone in [unknown, foreign] {
+            assert_eq!(pick(thread(gone), Some(other), false), None);
+            assert_eq!(pick(diff(gone), None, true), None);
+        }
+    }
+
     fn plain(lanes: &[Lane]) -> impl Iterator<Item = (Lane, Option<Review>)> {
         lanes.iter().map(|l| (*l, None))
     }
