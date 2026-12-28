@@ -3,7 +3,7 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
-## Next build
+## Build 25 (2026-12-28)
 
 - **A clearer Board:** empty lanes are narrow, so the others have more room; card titles take up to three lines, and a failed card shows why. Hover a title or an error to read all of it.
 - **The Inspector follows the tab:** switching to a task's thread or diff tab now selects that task, so the Inspector's buttons act on the task you see.
