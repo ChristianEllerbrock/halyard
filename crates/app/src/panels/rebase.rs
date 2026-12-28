@@ -3,9 +3,9 @@
 //! before "Start Rebase".
 
 use super::history::avatar;
+use super::history::switch_error_note;
 use crate::avatars::Avatars;
 use crate::format::selection_bg;
-use crate::projects_view::switch_error_note;
 use crate::rebase_plan::{Action, Plan};
 use crate::state::{AppModel, CenterView, ModelEvent, OpenTarget};
 use crate::zoom::zpx;

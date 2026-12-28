@@ -1542,19 +1542,6 @@ impl AppModel {
         async move { job.await.map_err(|e| anyhow!("merge failed: {e}"))? }
     }
 
-    /// The project's branches, read on a worker thread.
-    pub fn branches_async(
-        &self,
-        project: ProjectId,
-    ) -> impl std::future::Future<Output = Result<orch_git::Branches>> + 'static {
-        let rt = self.rt.clone();
-        let job = self.tokio.spawn_blocking(move || rt.branches(project));
-        async move {
-            job.await
-                .map_err(|e| anyhow!("reading branches failed: {e}"))?
-        }
-    }
-
     /// Check out another branch in the project folder, on a worker thread. One at a time.
     pub fn switch_branch(
         &mut self,
@@ -1815,35 +1802,6 @@ impl AppModel {
     pub fn dismiss_switch_error(&mut self, cx: &mut Context<Self>) {
         self.switch_error = None;
         cx.emit(ModelEvent::BranchSwitch);
-    }
-
-    /// Tasks still to be merged that belong to another branch than `current` (they are merged there),
-    /// and that branch if it is the same for all.
-    pub fn tasks_on_other_branches(
-        &self,
-        project: ProjectId,
-        current: Option<&str>,
-    ) -> (usize, Option<String>) {
-        let mut bases: Vec<&str> = self
-            .tasks_of(project)
-            .into_iter()
-            .filter(|t| {
-                matches!(
-                    t.state,
-                    TaskState::Backlog | TaskState::Running | TaskState::Review
-                )
-            })
-            .filter_map(|t| t.base.as_deref())
-            .filter(|b| Some(*b) != current)
-            .collect();
-        let n = bases.len();
-        bases.sort_unstable();
-        bases.dedup();
-        let one = match bases[..] {
-            [b] => Some(b.to_string()),
-            _ => None,
-        };
-        (n, one)
     }
 
     /// [`Self::diff`] on a worker thread.

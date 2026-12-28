@@ -8,7 +8,6 @@ use crate::format::{
 };
 use crate::graph::{self, Row};
 use crate::graph_columns::Column;
-use crate::projects_view::{is_task_branch, switch_error_note};
 use crate::state::{AppModel, CenterView, CommitSelection, HistoryRev, ModelEvent, OpenTarget};
 use crate::zoom::zpx;
 use gpui_kit::assets::IconName;
@@ -17,6 +16,7 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::Theme;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
 use gpui_kit::component::hover_card::HoverCard;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -93,6 +93,39 @@ fn contained(commits: &[GraphCommit]) -> HashSet<String> {
         }
     }
     out
+}
+
+/// Why the last branch switch or reset of `project` failed, with a button to dismiss it.
+pub(super) fn switch_error_note(
+    project: ProjectId,
+    place: &'static str,
+    cx: &App,
+) -> Option<impl IntoElement + use<>> {
+    let error = AppModel::global(cx).read(cx).switch_error(project)?;
+    Some(
+        div()
+            .text_xs()
+            .text_color(cx.theme().red)
+            .child(error)
+            .child(
+                div().flex().child(
+                    Button::new(SharedString::from(format!(
+                        "switch-error-{place}-{project}"
+                    )))
+                    .ghost()
+                    .xsmall()
+                    .label("Dismiss")
+                    .on_click(|_, _, cx| {
+                        AppModel::global(cx).update(cx, |m, cx| m.dismiss_switch_error(cx))
+                    }),
+                ),
+            ),
+    )
+}
+
+/// Task branches are Halyard's own; nobody works on one directly.
+fn is_task_branch(name: &str) -> bool {
+    name.starts_with("halyard/")
 }
 
 /// The branches of a commit that can be checked out. A remote branch counts only without a

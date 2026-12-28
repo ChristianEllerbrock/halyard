@@ -1545,7 +1545,7 @@ impl Runtime {
             };
             bail!(
                 "can't merge #{} yet: it belongs to the branch \"{base}\", but {} is on \
-                 {current}. The user has to switch back to \"{base}\" in the Projects view first",
+                 {current}. The user has to switch back to \"{base}\" in the Graph first",
                 task.number,
                 project.name
             );
