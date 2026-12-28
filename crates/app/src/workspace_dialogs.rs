@@ -50,6 +50,8 @@ struct Draft {
 
 impl Draft {
     fn tick(&mut self, choice: Choice, on: bool) {
+        // What was refused may be allowed now.
+        self.error = None;
         self.ticked.retain(|c| *c != choice);
         if on {
             self.ticked.push(choice);
@@ -120,32 +122,57 @@ pub fn first_commit_note(path: &Path) -> &'static str {
     }
 }
 
+/// What a repository that can be picked is called: the name of its project, which is that
+/// of the workspace holding it alone if there is one.
+fn project_name(projects: &[Project], workspaces: &[Workspace], project: ProjectId) -> String {
+    let alone = workspaces.iter().find(|w| w.projects == [project]);
+    let own = || projects.iter().find(|p| p.id == project).map(|p| &p.name);
+    alone
+        .map(|w| &w.name)
+        .or_else(own)
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// Why `project` can't be picked for `adding_to` (`None`: for a new project), if it can't.
-fn taken(m: &AppModel, adding_to: Option<Scope>, project: ProjectId) -> Option<String> {
-    let name = orch_runtime::folder_name(&m.project(project)?.root);
-    match m.home_of(project) {
-        Some(home) if adding_to == Some(Scope::Workspace(home)) => {
-            Some(format!("{name} already belongs to this project."))
+fn taken(
+    projects: &[Project],
+    workspaces: &[Workspace],
+    adding_to: Option<Scope>,
+    project: ProjectId,
+) -> Option<String> {
+    let repository = projects.iter().find(|p| p.id == project)?;
+    let name = orch_runtime::folder_name(&repository.root);
+    match adding_to {
+        Some(Scope::Project(p)) if p == project => {
+            return Some(format!("{name} is this project's repository already."));
         }
-        Some(home) => Some(format!(
-            "{name} already belongs to the project {}.",
-            m.scope_name(home.into()).unwrap_or_default()
-        )),
-        None if adding_to == Some(Scope::Project(project)) => {
-            Some(format!("{name} is this project's repository already."))
+        Some(Scope::Workspace(w))
+            if workspaces
+                .iter()
+                .any(|x| x.id == w && x.projects.contains(&project)) =>
+        {
+            return Some(format!("{name} already belongs to this project."));
         }
-        None => None,
+        _ => {}
     }
+    let other = workspaces
+        .iter()
+        .find(|w| w.projects.len() > 1 && w.projects.contains(&project))?;
+    Some(format!(
+        "{name} already belongs to the project {}.",
+        other.name
+    ))
 }
 
 /// The repositories offered: Halyard's projects with one repository, without `adding_to`'s.
-fn offered(m: &AppModel, adding_to: Option<Scope>) -> Vec<Row> {
-    m.projects()
+fn offered(projects: &[Project], workspaces: &[Workspace], adding_to: Option<Scope>) -> Vec<Row> {
+    projects
         .iter()
-        .filter(|p| taken(m, adding_to, p.id).is_none())
+        .filter(|p| taken(projects, workspaces, adding_to, p.id).is_none())
         .map(|p| Row {
             choice: Choice::Project(p.id),
-            label: p.name.clone(),
+            label: project_name(projects, workspaces, p.id),
         })
         .collect()
 }
@@ -269,7 +296,7 @@ pub fn ask_new(window: &mut Window, cx: &mut App) {
     let (draft, agent) = {
         let m = model.read(cx);
         let draft = Draft {
-            rows: offered(m, None),
+            rows: offered(m.projects(), m.workspaces(), None),
             ..Draft::default()
         };
         let agent = m
@@ -287,7 +314,7 @@ pub fn ask_new(window: &mut Window, cx: &mut App) {
         let moving: Vec<String> = known(&ticked)
             .into_iter()
             .filter(|_| ticked.len() > 1)
-            .filter_map(|p| m.project(p).map(|p| p.name.clone()))
+            .map(|p| project_name(m.projects(), m.workspaces(), p))
             .collect();
         let body = div()
             .flex()
@@ -329,7 +356,7 @@ pub fn ask_new(window: &mut Window, cx: &mut App) {
             .on_ok(move |_, window, cx| {
                 let ticked = draft.borrow().ticked.clone();
                 let m = model.read(cx);
-                let project_name = |p| m.project(p).map(|p| p.name.clone()).unwrap_or_default();
+                let project_name = |p| project_name(m.projects(), m.workspaces(), p);
                 // Checked before any folder is touched.
                 let res = plan(&ticked, &name.read(cx).value(), project_name).and_then(|plan| {
                     create(&model, plan, &ticked, agent.clone(), cx).map_err(|e| format!("{e:#}"))
@@ -349,7 +376,7 @@ pub fn ask_add(scope: Scope, window: &mut Window, cx: &mut App) {
     let draft = {
         let m = model.read(cx);
         Rc::new(RefCell::new(Draft {
-            rows: offered(m, Some(scope)),
+            rows: offered(m.projects(), m.workspaces(), Some(scope)),
             ..Draft::default()
         }))
     };
@@ -365,16 +392,26 @@ pub fn ask_add(scope: Scope, window: &mut Window, cx: &mut App) {
                 Choice::Project(p) => Some(*p),
                 Choice::Folder { .. } => None,
             })
-            .filter(|p| !m.tasks_of(*p).is_empty() || m.runtime().has_settings(*p))
-            .filter_map(|p| m.project(p).map(|p| p.name.clone()))
+            .filter(|p| {
+                let own = m.runtime().own_scopes(*p);
+                !m.tasks_of(*p).is_empty() || own.into_iter().any(|s| m.runtime().has_settings(s))
+            })
+            .map(|p| project_name(m.projects(), m.workspaces(), p))
             .collect();
         // Folders new to Halyard are left out: nothing about them asked before.
         let added: Vec<(String, bool)> = known(&draft.borrow().ticked)
             .into_iter()
-            .filter_map(|p| Some((m.project(p)?.name.clone(), m.auto_merge(p))))
+            .map(|p| {
+                let on = m
+                    .runtime()
+                    .own_scopes(p)
+                    .into_iter()
+                    .all(|s| m.auto_merge(s));
+                (project_name(m.projects(), m.workspaces(), p), on)
+            })
             .collect();
         let unasked = auto_merge_note(m.auto_merge(scope), &added);
-        let running = matches!(scope, Scope::Project(_)) && m.orchestrator_alive(scope, cx);
+        let running = m.scope_projects(scope).len() == 1 && m.orchestrator_alive(scope, cx);
         let body = div()
             .flex()
             .flex_col()
@@ -488,7 +525,7 @@ fn pick_folders(
             draft.error = None;
             let m = model.read(cx);
             for path in paths {
-                let refuse = |p| taken(m, adding_to, p);
+                let refuse = |p| taken(m.projects(), m.workspaces(), adding_to, p);
                 if let Err(e) = draft.add_folder(&path, m.projects(), &refuse) {
                     draft.error = Some(format!("{}: {e:#}", path.display()));
                 }
@@ -735,6 +772,83 @@ mod tests {
             let two = [existing.clone(), second];
             assert_eq!(plan(&two, "Shop"), Ok(Plan::Several("Shop".into())));
             assert_eq!(plan(&two, " "), Err("Give the project a name.".into()));
+        }
+    }
+
+    #[test]
+    fn a_project_left_with_one_repository_is_offered_by_its_name() {
+        let project = |name: &str| Project {
+            id: ProjectId::new(),
+            name: name.into(),
+            root: PathBuf::from("/code").join(name),
+            orchestrator_agent: "claude".into(),
+            created_at: chrono::Utc::now(),
+        };
+        let workspace = |name: &str, repos: &[&Project]| Workspace {
+            id: WorkspaceId::new(),
+            name: name.into(),
+            projects: repos.iter().map(|p| p.id).collect(),
+            orchestrator_agent: "claude".into(),
+            created_at: chrono::Utc::now(),
+        };
+        let projects = [
+            project("api"),
+            project("web"),
+            project("docs"),
+            project("blog"),
+        ];
+        let [api, web, docs, blog] = &projects;
+        let demo = workspace("demo", &[api]);
+        let shop = workspace("shop", &[web, docs]);
+        let all = [demo.clone(), shop.clone()];
+        let labels = |adding_to| -> Vec<String> {
+            offered(&projects, &all, adding_to)
+                .into_iter()
+                .map(|r| r.label)
+                .collect()
+        };
+        let why = |adding_to, p: &Project| taken(&projects, &all, adding_to, p.id);
+        // "New project" and "Add repository…" elsewhere offer it by its project's name.
+        assert_eq!(labels(None), ["demo", "blog"]);
+        assert_eq!(labels(Some(Scope::Project(blog.id))), ["demo"]);
+        assert_eq!(labels(Some(shop.id.into())), ["demo", "blog"]);
+        assert_eq!(why(None, api), None);
+        // On itself it does not offer its own repository.
+        assert_eq!(labels(Some(demo.id.into())), ["blog"]);
+        assert_eq!(
+            why(Some(demo.id.into()), api).unwrap(),
+            "api already belongs to this project."
+        );
+        assert_eq!(
+            why(None, web).unwrap(),
+            "web already belongs to the project shop."
+        );
+        assert_eq!(
+            why(Some(shop.id.into()), web).unwrap(),
+            "web already belongs to this project."
+        );
+        assert_eq!(
+            why(Some(Scope::Project(blog.id)), blog).unwrap(),
+            "blog is this project's repository already."
+        );
+        // Ticked alone it is a project already, by that name.
+        let e = plan(&[Choice::Project(api.id)], "x", |p| {
+            project_name(&projects, &all, p)
+        })
+        .unwrap_err();
+        assert!(e.starts_with("demo is a project already."), "{e}");
+    }
+
+    #[test]
+    fn a_tick_clears_what_was_refused() {
+        let choice = Choice::Project(ProjectId::new());
+        for on in [true, false] {
+            let mut d = Draft {
+                error: Some("Pick at least one repository.".into()),
+                ..Draft::default()
+            };
+            d.tick(choice.clone(), on);
+            assert_eq!(d.error, None);
         }
     }
 

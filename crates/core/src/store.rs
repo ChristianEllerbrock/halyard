@@ -165,7 +165,7 @@ pub struct Change<'a> {
     /// Created or replaced, with its projects in the given order.
     pub workspace: Option<&'a Workspace>,
     /// Removed; its projects stay.
-    pub deleted: Option<WorkspaceId>,
+    pub deleted: &'a [WorkspaceId],
     /// Settings to set, or with `None` to remove.
     pub settings: &'a [(String, Option<String>)],
 }
@@ -395,7 +395,7 @@ impl Store {
         if let Some(w) = change.workspace {
             write_workspace(&tx, w)?;
         }
-        if let Some(id) = change.deleted {
+        for id in change.deleted {
             tx.execute(
                 "DELETE FROM workspaces WHERE id = ?1",
                 params![id.to_string()],

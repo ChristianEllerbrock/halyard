@@ -38,9 +38,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
-/// Settings key; "false" when the Projects view is closed, else unset.
 /// How often the reviews are looked at again while nothing else happens.
 const REVIEW_LOOK: Duration = Duration::from_secs(2);
+/// Settings key; "false" when the Projects view is closed, else unset.
 const PROJECTS_VIEW_KEY: &str = "view.projects";
 
 /// Something changed that panels may need to redraw for.
@@ -803,6 +803,7 @@ impl AppModel {
         let id = w.id;
         self.joined(&joining);
         self.put_workspace(w, cx);
+        self.forget_dissolved(cx);
         self.reload_projects(cx);
         Ok(id)
     }
@@ -816,6 +817,7 @@ impl AppModel {
         added: &[ProjectId],
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        self.check_may_add(scope, added, cx)?;
         match scope {
             Scope::Workspace(id) => {
                 let mut w = self
@@ -826,13 +828,13 @@ impl AppModel {
                 self.save_workspace(w, cx)?;
             }
             Scope::Project(base) => {
-                self.check_may_add(scope, added, cx)?;
                 let w = self.rt.grow_project(base, added)?;
                 let mut joined = added.to_vec();
                 joined.push(base);
                 self.joined(&joined);
                 self.grown = Some((base, w.id));
                 self.put_workspace(w, cx);
+                self.forget_dissolved(cx);
                 self.reload_projects(cx);
                 cx.emit(ModelEvent::SelectionChanged);
             }
@@ -842,7 +844,7 @@ impl AppModel {
 
     /// Whether `added` can join what `scope` shows now, as far as running orchestrators go.
     pub fn check_may_add(&self, scope: Scope, added: &[ProjectId], cx: &App) -> Result<()> {
-        if matches!(scope, Scope::Project(_)) && self.orchestrator_alive(scope, cx) {
+        if self.scope_projects(scope).len() == 1 && self.orchestrator_alive(scope, cx) {
             return Err(anyhow!(
                 "the orchestrator of this project is still running, for this one repository; \
                  wrap up and quit it first"
@@ -854,14 +856,29 @@ impl AppModel {
     /// Refuses while one of `projects` has an orchestrator running of its own.
     pub fn check_quiet(&self, projects: &[ProjectId], cx: &App) -> Result<()> {
         for p in projects {
-            if self.orchestrator_alive((*p).into(), cx) {
-                let name = self.project(*p).map(|p| p.name.clone()).unwrap_or_default();
+            let mut own = self.rt.own_scopes(*p);
+            own.push((*p).into());
+            if own.iter().any(|s| self.orchestrator_alive(*s, cx)) {
+                let name = self.scope_name(self.shown_scope(*p)).unwrap_or_default();
                 return Err(anyhow!(
                     "the orchestrator of {name} is still running; wrap up and quit it first"
                 ));
             }
         }
         Ok(())
+    }
+
+    /// Forget the projects that are gone because their only repository joined another.
+    fn forget_dissolved(&mut self, cx: &mut Context<Self>) {
+        let gone: Vec<WorkspaceId> = self
+            .workspaces
+            .iter()
+            .map(|w| w.id)
+            .filter(|w| self.rt.workspace(*w).is_none())
+            .collect();
+        for id in gone {
+            self.forget_workspace(id, cx);
+        }
     }
 
     /// Repositories that joined a project have no orchestrator of their own any more.
