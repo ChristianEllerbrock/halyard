@@ -48,7 +48,7 @@ fn is_active(selected: bool, orchestrator: bool, lanes: &[Lane]) -> bool {
         || orchestrator
         || lanes
             .iter()
-            .any(|l| *l == Lane::Working || l.waits_for_user())
+            .any(|l| *l == Lane::Working || l.wants_someone())
 }
 
 /// The groups "Active" and "Other", each in the order given.
@@ -493,7 +493,7 @@ impl ProjectsView {
         let m = self.model.read(cx);
         let name = m.scope_name(scope)?;
         let selected = m.scope() == Some(scope);
-        let activity = m.scope_activity(scope);
+        let activity = m.scope_activity(scope, cx);
         let orchestrator = m.orchestrator_alive(scope, cx);
         let repos = m.repositories(scope);
         let id = SharedString::from(match scope {

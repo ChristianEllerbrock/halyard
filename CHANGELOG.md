@@ -14,6 +14,8 @@ What changed for the people who use Halyard, newest build first. New entries go 
 - **One card per project:** a repository that is part of a project with several has no card any more and can't be opened on its own.
 - **Old settings of such a repository have no effect,** auto-merge included. Only the project's settings count.
 - **Thinking is shown:** in a task's tab every "Thinking" now shows its text, also earlier ones and those of finished tasks. Click the line to close one.
+- **In review says who has to move:** a card now shows whether the orchestrator is reviewing it, has not got to it, sits idle or is not running. The number on Board and "waiting" count a review only in the last two cases.
+- **Auto-merge without questions:** with auto-merge on, the orchestrator merges work that passed its review instead of asking you in the chat first.
 
 ## Build 21 (2026-12-28)
 

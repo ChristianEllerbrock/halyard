@@ -17,6 +17,8 @@ pub enum BusEvent {
     TaskChanged(Task),
     /// The user deleted a note.
     NoteDeleted(TaskId),
+    /// The orchestrator read a task that is in review (its state, output or diff).
+    TaskLookedAt(TaskId),
     Agent(AgentEvent),
     /// The orchestrator asked to merge a task; the UI must call `approve_merge`/`reject_merge`.
     MergeRequested {
