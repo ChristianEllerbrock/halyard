@@ -268,6 +268,7 @@ impl Workspace {
                     this.schedule_save(cx)
                 }
                 ModelEvent::CloseTabs(panel, which) => this.close_tabs(*panel, *which, window, cx),
+                ModelEvent::WrapUp(s) => this.wrap_up(*s, window, cx),
                 ModelEvent::HandoffSaved(p) => this.wrap_up_done(*p, cx),
                 ModelEvent::Agent(_) => return,
                 _ => {}
@@ -1703,8 +1704,10 @@ impl Workspace {
         self.error = None;
         if let Some(term) = self.orchestrator_terms.get(&scope).cloned() {
             if self.model.read(cx).orchestrator_alive(scope, cx) {
-                // Running, maybe with its tab closed: show it again.
-                self.add_tab(term.clone(), Some(scope), DockPlacement::Bottom, window, cx);
+                // Running: show its tab where it is, or again at the bottom if it was closed.
+                if !self.select_tab(PanelId::from(term.entity_id()), window, cx) {
+                    self.add_tab(term.clone(), Some(scope), DockPlacement::Bottom, window, cx);
+                }
                 term.read(cx).focus_handle_clone().focus(window, cx);
                 if let Some(goal) = goal {
                     type_line(&term, &goal, cx);
@@ -1748,7 +1751,7 @@ impl Workspace {
                 } else {
                     "Orchestrator".to_string()
                 };
-                let term = cx.new(|cx| TerminalPanel::new(title, spawn, cx));
+                let term = cx.new(|cx| TerminalPanel::orchestrator(scope, title, spawn, cx));
                 self.orchestrator_terms.insert(scope, term.clone());
                 self.model.update(cx, |m, _| m.set_terminal(scope, &term));
                 self.add_tab(term.clone(), Some(scope), DockPlacement::Bottom, window, cx);
@@ -2169,21 +2172,6 @@ impl Workspace {
                             this.quit_after = None;
                             cx.notify();
                         })),
-                )
-            })
-            .when_some(scope.clone().filter(|_| started), |el, (id, ..)| {
-                el.child(
-                    Button::new("wrap-up")
-                        .small()
-                        .outline()
-                        .label("Wrap up")
-                        .tooltip(
-                            "Ask the orchestrator to update the docs and save a handoff note \
-                             for the next session",
-                        )
-                        .on_click(
-                            cx.listener(move |this, _, window, cx| this.wrap_up(id, window, cx)),
-                        ),
                 )
             })
             .when(started && !shown, |el| {

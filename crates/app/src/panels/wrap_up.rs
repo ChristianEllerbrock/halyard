@@ -116,10 +116,11 @@ impl Render for WrapUpSection {
                             ),
                     )
                     .child(div().text_sm().text_color(muted).child(
-                        "Use Wrap up in the title bar while the orchestrator runs. When you quit \
-                         after the orchestrator has worked, Halyard offers to wrap up first. The \
-                         orchestrator ends with a handoff note, which the next new session gets \
-                         with its instructions, together with the open work Halyard knows of.",
+                        "Use Wrap up at the Orchestrator tab while the orchestrator runs. When \
+                         you quit after the orchestrator has worked, Halyard offers to wrap up \
+                         first. The orchestrator ends with a handoff note, which the next new \
+                         session gets with its instructions, together with the open work Halyard \
+                         knows of.",
                     ))
                     .when_some(self.error.clone(), |d, e| {
                         d.child(div().text_sm().text_color(theme.danger).child(e))

@@ -104,6 +104,8 @@ pub enum ModelEvent {
     ProjectsViewToggled,
     /// A tab changed what it saves in the layout (e.g. a Markdown file's preview).
     TabStateChanged,
+    /// "Wrap up" was clicked at the Orchestrator tab: the workspace sends the request.
+    WrapUp(Scope),
     /// The orchestrator of a project or workspace saved its handoff note: a wrap-up is done.
     HandoffSaved(Scope),
 }

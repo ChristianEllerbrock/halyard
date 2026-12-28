@@ -7,6 +7,7 @@ What changed for the people who use Halyard, newest build first. New entries go 
 
 - **Links are checked everywhere:** in file previews, task descriptions and notes, handoff notes and commit explanations, a click on a link now opens only web and mail addresses and files of the project, which open in a tab. Links between Markdown files now work in the preview.
 - **Remove a project with several repositories:** its "…" menu now has "Remove project…", which removes it with all of them; folders and git history stay. "Split into single projects…" is in Project settings.
+- **Wrap up is at the Orchestrator tab:** the button moved from the title bar to the right end of the bottom tab bar, and shows while that tab is open and its CLI runs.
 
 ## Build 22 (2026-12-28)
 
