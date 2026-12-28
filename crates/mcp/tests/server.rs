@@ -1,6 +1,6 @@
 //! Talks to the real HTTP MCP server with the rmcp client.
 
-use orch_core::bus::EventBus;
+use orch_core::bus::{BusEvent, EventBus};
 use orch_core::model::*;
 use orch_core::store::Store;
 use orch_mcp::{AutoApprove, McpServer, serve};
@@ -1049,5 +1049,73 @@ async fn a_hard_task_needs_a_reason() {
         ("d", Some("medium"))
     );
     c.cancel().await.ok();
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_a_task_in_review_is_published_and_auto_merge_reported() {
+    let (rt, p, server) = start().await;
+    let c = connect(&server).await;
+    // Also held back, so there is a task that is not in review to read.
+    let create = |start: bool| {
+        call(
+            &c,
+            "create_task",
+            serde_json::json!({"title": "t", "description": "x", "agent": "fake", "start": start}),
+        )
+    };
+    let id_of = |r: &CallToolResult| {
+        let v: serde_json::Value = serde_json::from_str(&text(r)).unwrap();
+        v["id"].as_str().unwrap().to_string()
+    };
+    let id = id_of(&create(true).await);
+    let backlog = id_of(&create(false).await);
+
+    let mut events = rt.bus().subscribe();
+    let mut looks = move || {
+        let mut seen = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let BusEvent::TaskLookedAt(id) = event {
+                seen.push(id.to_string());
+            }
+        }
+        seen
+    };
+    let parsed = |r: CallToolResult| serde_json::from_str::<serde_json::Value>(&text(&r)).unwrap();
+
+    let waited = loop {
+        let v = parsed(
+            call(
+                &c,
+                "wait_for_tasks",
+                serde_json::json!({"ids": [id], "timeout_seconds": 20}),
+            )
+            .await,
+        );
+        if v["all_settled"] == true {
+            break v;
+        }
+    };
+    call(&c, "list_tasks", serde_json::json!({})).await;
+    assert_eq!(looks(), Vec::<String>::new(), "waiting and listing");
+
+    // A new project merges unasked; turning it off shows.
+    assert_eq!(waited["tasks"][0]["auto_merge"], true, "{waited}");
+    rt.set_auto_merge(p.id, false).unwrap();
+    for tool in ["get_task", "read_task_output", "get_diff"] {
+        let answer = call(&c, tool, serde_json::json!({"id": id})).await;
+        assert_ne!(answer.is_error, Some(true), "{}", text(&answer));
+        assert_eq!(looks(), std::slice::from_ref(&id), "{tool}");
+        if tool == "get_task" {
+            assert_eq!(parsed(answer)["auto_merge"], false);
+        }
+    }
+
+    // Only tasks that wait for a review.
+    let v = parsed(call(&c, "get_task", serde_json::json!({"id": backlog})).await);
+    assert!(v.get("auto_merge").is_none(), "{v}");
+    call(&c, "read_task_output", serde_json::json!({"id": backlog})).await;
+    assert_eq!(looks(), Vec::<String>::new());
+    assert!(server.idle_for().is_some(), "the calls count as activity");
     server.shutdown();
 }

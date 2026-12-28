@@ -53,7 +53,7 @@ pub fn rail(cx: &App) -> impl IntoElement + use<> {
             icon: IconName::SquareKanban,
             label: "Board",
             action: Action::Open(OpenTarget::Board),
-            waiting: model.waiting_tasks(),
+            waiting: model.waiting_tasks(cx),
         });
     }
     let settings = |target| Entry {

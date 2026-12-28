@@ -3,13 +3,18 @@
 //! Every tool returns `Result<String, String>`: Ok is JSON or text for the model, Err becomes an
 //! MCP tool error (is_error = true) with a message the model can act on.
 
+use crate::activity::CallActivity;
 use crate::status::{self, SharedClock, UPDATE_INTERVAL, shared_clock};
+use orch_core::bus::BusEvent;
 use orch_core::model::{
     AgentEventKind, AgentMode, Difficulty, Note, Project, Scope, Task, TaskId, TaskState,
 };
 use orch_runtime::{NewTask, Runtime};
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
+use rmcp::model::{CallToolRequestParams, CallToolResponse};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData, RoleServer, ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -55,6 +60,8 @@ pub struct OrchestratorTools {
     pub(crate) call_limit: Duration,
     /// When the next status update is due, shared by all sessions of a server.
     pub(crate) clock: SharedClock,
+    /// The tool calls in progress, shared by all sessions of a server.
+    pub(crate) calls: Arc<CallActivity>,
 }
 
 /// The outcome of a merge request once the user answered and git ran; `None` while waiting.
@@ -78,6 +85,7 @@ impl OrchestratorTools {
             merges: PendingMerges::default(),
             call_limit: Duration::from_secs(MAX_CALL_SECS),
             clock: shared_clock(UPDATE_INTERVAL),
+            calls: Arc::default(),
         }
     }
 
@@ -96,6 +104,27 @@ impl OrchestratorTools {
     pub(crate) fn with_clock(mut self, clock: SharedClock) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Share the record of tool calls with the other sessions of the same server.
+    pub(crate) fn with_calls(mut self, calls: Arc<CallActivity>) -> Self {
+        self.calls = calls;
+        self
+    }
+
+    /// Tell the app that the orchestrator read a task that waits for its review.
+    fn looked_at(&self, task: &Task) {
+        if task.state == TaskState::Review {
+            self.rt.bus().publish(BusEvent::TaskLookedAt(task.id));
+        }
+    }
+
+    /// A task as `get_task` and `wait_for_tasks` return it: one in review says whether it
+    /// merges without asking the user.
+    fn detail(&self, t: &Task) -> TaskView {
+        let mut view = self.view(t);
+        view.auto_merge = (t.state == TaskState::Review).then(|| self.rt.merges_unasked(t));
+        view
     }
 
     /// A working task as a status update names it.
@@ -256,6 +285,10 @@ pub(crate) struct TaskView {
     /// What the user wrote, for a note (state "note") and in get_task for a task made from one.
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<Note>,
+    /// For a task in review, from get_task and wait_for_tasks: whether the user lets it merge
+    /// without being asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_merge: Option<bool>,
 }
 
 impl From<&Task> for TaskView {
@@ -280,6 +313,7 @@ impl From<&Task> for TaskView {
             error: t.error.clone(),
             cost_usd: t.cost_usd,
             tokens: t.tokens,
+            auto_merge: None,
         }
     }
 }
@@ -560,7 +594,8 @@ impl OrchestratorTools {
         description = "Block until all given tasks have stopped working (state review, done, \
         failed or cancelled) and none of them has a merge waiting for the user's approval, or \
         at most 45 seconds. Returns their current state and the outcome of merges the user \
-        answered since, and the user's notes not planned yet (`open_notes`); if all_settled is false, call it again to keep waiting. About every 15 minutes while tasks are working it returns \
+        answered since, and the user's notes not planned yet (`open_notes`). A task in review \
+        has `auto_merge`: true if the user lets it merge without being asked; if all_settled is false, call it again to keep waiting. About every 15 minutes while tasks are working it returns \
         at once with `status_update_due: true` and `running`, every working task of the project \
         (also ones you did not ask for) with `running_seconds` and `idle_seconds` (since its \
         agent's last activity): then tell the user how things stand. Prefer this over polling \
@@ -600,7 +635,7 @@ impl OrchestratorTools {
                 let mut answer = serde_json::json!({
                     "open_notes": notes.iter().map(|t| self.view(t)).collect::<Vec<_>>(),
                     "all_settled": all_settled,
-                    "tasks": tasks.iter().map(|t| self.view(t)).collect::<Vec<_>>(),
+                    "tasks": tasks.iter().map(|t| self.detail(t)).collect::<Vec<_>>(),
                     "merges": merges,
                     "merges_awaiting_approval": waiting,
                 });
@@ -634,10 +669,14 @@ impl OrchestratorTools {
         to_json(&views)
     }
 
-    #[tool(description = "Get the current state, result and error of one task.")]
+    #[tool(
+        description = "Get the current state, result and error of one task. A task in review \
+        has `auto_merge`: true if the user lets it merge without being asked."
+    )]
     async fn get_task(&self, Parameters(p): Parameters<TaskIdParams>) -> Result<String, String> {
         let task = self.own_task(&p.id)?;
-        let mut view = self.view(&task);
+        let mut view = self.detail(&task);
+        self.looked_at(&task);
         view.note = task.note;
         to_json(&view)
     }
@@ -707,6 +746,7 @@ impl OrchestratorTools {
             None => p.after_seq.map_or(0, |s| s + 1),
         };
         out.push_str(&format!("\nnext_seq: {next_seq}"));
+        self.looked_at(&task);
         Ok(out)
     }
 
@@ -717,6 +757,7 @@ impl OrchestratorTools {
     async fn get_diff(&self, Parameters(p): Parameters<DiffParams>) -> Result<String, String> {
         let task = self.own_task(&p.id)?;
         let diff = self.rt.diff(task.id).map_err(err)?;
+        self.looked_at(&task);
         if diff.is_empty() {
             return Ok("(no changes)".to_string());
         }
@@ -910,6 +951,18 @@ fn tail_chars(s: &str, max: usize) -> String {
     name = "halyard",
     instructions = "Tools to delegate coding work to worker AI agents and track it. Plan the work, \
         create tasks with complete instructions, wait_for_tasks, review results and diffs, send \
-        follow-ups, and merge finished tasks (merges need the user's approval)."
+        follow-ups, and merge finished tasks (merges need the user's approval unless they \
+        allowed auto-merge)."
 )]
-impl ServerHandler for OrchestratorTools {}
+impl ServerHandler for OrchestratorTools {
+    /// As `tool_handler` writes it, but the call counts as activity while it runs.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let _call = self.calls.begin();
+        let call = ToolCallContext::new(self, request, context);
+        Self::tool_router().call(call).await
+    }
+}

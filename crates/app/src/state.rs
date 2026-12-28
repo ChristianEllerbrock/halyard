@@ -7,6 +7,7 @@
 
 use crate::graph_columns::GraphColumns;
 use crate::panels::TerminalPanel;
+use crate::review::Review;
 use crate::run_clock::RunClock;
 use crate::steps::{Progress, Steps};
 use crate::subagents::Subagents;
@@ -34,8 +35,11 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
+/// How often the reviews are looked at again while nothing else happens.
+const REVIEW_LOOK: Duration = Duration::from_secs(2);
 /// Settings key; "false" when the Projects view is closed, else unset.
 const PROJECTS_VIEW_KEY: &str = "view.projects";
 
@@ -78,6 +82,8 @@ pub enum ModelEvent {
     RepoChanged(ProjectId),
     /// Credential sets, or who waits for them, changed.
     CredentialsChanged,
+    /// What a task in review shows about its orchestrator changed.
+    ReviewChanged,
     /// A branch switch started or ended, or its error was dismissed.
     BranchSwitch,
     /// The center tab on display changed between the Board, a Graph and anything else.
@@ -235,6 +241,8 @@ pub struct AppModel {
     pending_merges: HashMap<TaskId, oneshot::Sender<bool>>,
     /// Notes handed to the orchestrator in this run of Halyard.
     handed: HashSet<TaskId>,
+    /// The tasks in review that their orchestrator has read since they got there.
+    looked: HashSet<TaskId>,
     approvals: mpsc::UnboundedSender<MergeRequest>,
     orchestrators: HashMap<Scope, OrchestratorSession>,
     /// The orchestrators' terminals (owned by the main window).
@@ -349,6 +357,7 @@ impl AppModel {
             center_view: None,
             pending_merges: HashMap::new(),
             handed: HashSet::new(),
+            looked: HashSet::new(),
             approvals,
             orchestrators: HashMap::new(),
             terminals: HashMap::new(),
@@ -384,6 +393,27 @@ impl AppModel {
                     cx.notify();
                 });
                 if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // An orchestrator falls idle or exits without saying so.
+        let weak = model.downgrade();
+        cx.spawn(async move |cx| {
+            let mut shown = HashMap::new();
+            loop {
+                cx.background_executor().timer(REVIEW_LOOK).await;
+                let looked = weak.update(cx, |m, cx| {
+                    let now = m.reviews(cx);
+                    if now != shown {
+                        shown = now;
+                        cx.emit(ModelEvent::ReviewChanged);
+                        cx.notify();
+                    }
+                });
+                if looked.is_err() {
                     break;
                 }
             }
@@ -437,6 +467,10 @@ impl AppModel {
             BusEvent::WorkspaceRemoved(id) => self.forget_workspace(id, cx),
             BusEvent::TaskChanged(t) => {
                 let id = t.id;
+                // A next review starts anew.
+                if t.state != TaskState::Review {
+                    self.looked.remove(&id);
+                }
                 self.tasks.insert(id, t);
                 cx.emit(ModelEvent::TaskChanged(id));
             }
@@ -448,6 +482,11 @@ impl AppModel {
                     cx.emit(ModelEvent::SelectionChanged);
                 }
                 cx.emit(ModelEvent::TaskChanged(id));
+            }
+            BusEvent::TaskLookedAt(id) => {
+                if self.looked.insert(id) {
+                    cx.emit(ModelEvent::ReviewChanged);
+                }
             }
             BusEvent::Agent(e) => {
                 self.clocks.entry(e.task_id).or_default().push(&e);
@@ -490,19 +529,46 @@ impl AppModel {
     }
 
     /// What goes on in a project or workspace, for its card in the Projects view: "1 working · 2 waiting".
-    pub fn scope_activity(&self, scope: Scope) -> Option<String> {
+    pub fn scope_activity(&self, scope: Scope, cx: &App) -> Option<String> {
         let projects = self.scope_projects(scope);
         let tasks = self.tasks.values();
-        let lanes = tasks
+        let standing = tasks
             .filter(|t| projects.contains(&t.project_id))
-            .map(|t| Lane::of(t, self));
-        activity(lanes)
+            .map(|t| (Lane::of(t, self), self.review(t, cx)));
+        activity(standing)
     }
 
     /// How many of the visible tasks wait for the user, for the badge on the rail's Board.
-    pub fn waiting_tasks(&self) -> usize {
+    pub fn waiting_tasks(&self, cx: &App) -> usize {
         let tasks = self.visible_tasks().into_iter();
-        waiting(tasks.map(|t| Lane::of(t, self)))
+        waiting(tasks.map(|t| (Lane::of(t, self), self.review(t, cx))))
+    }
+
+    /// How a task in review stands with its orchestrator; `None` for any other task, and for
+    /// one that needs the user anyway, for credentials.
+    pub fn review(&self, task: &Task, cx: &App) -> Option<Review> {
+        if task.state != TaskState::Review || self.credential_request(task.id).is_some() {
+            return None;
+        }
+        let scope = self.task_scope(task);
+        Some(Review::of(
+            self.orchestrator_quiet(scope, cx),
+            self.looked.contains(&task.id),
+        ))
+    }
+
+    fn reviews(&self, cx: &App) -> HashMap<TaskId, Review> {
+        self.tasks
+            .values()
+            .filter_map(|t| Some((t.id, self.review(t, cx)?)))
+            .collect()
+    }
+
+    /// The scope whose orchestrator a task is up to (as `Runtime::settings_scope`, without
+    /// reading the database).
+    fn task_scope(&self, task: &Task) -> Scope {
+        home_of(task.project_id, &self.workspaces, task.workspace_id)
+            .map_or(Scope::Project(task.project_id), Scope::Workspace)
     }
 
     /// Tasks of a project, oldest first.
@@ -963,6 +1029,14 @@ impl AppModel {
 
     pub fn set_terminal(&mut self, scope: Scope, terminal: &Entity<TerminalPanel>) {
         self.terminals.insert(scope, terminal.downgrade());
+        // A new session has not read what the last one did.
+        let projects = self.scope_projects(scope);
+        let tasks = &self.tasks;
+        self.looked.retain(|id| {
+            tasks
+                .get(id)
+                .is_some_and(|t| !projects.contains(&t.project_id))
+        });
     }
 
     /// Whether the scope's orchestrator CLI is still running.
@@ -972,6 +1046,20 @@ impl AppModel {
             .and_then(|t| t.upgrade())
             .and_then(|t| t.read(cx).session().cloned())
             .is_some_and(|s| s.exit_status().is_none())
+    }
+
+    /// How long the scope's orchestrator has printed nothing and been in no tool call; `None`
+    /// if none runs.
+    fn orchestrator_quiet(&self, scope: Scope, cx: &App) -> Option<Duration> {
+        let terminal = self.terminals.get(&scope)?.upgrade()?;
+        let session = terminal.read(cx).session()?;
+        if session.exit_status().is_some() {
+            return None;
+        }
+        let silent = session.idle_for();
+        let server = self.orchestrators.get(&scope).map(|o| &o.server);
+        let calls = server.and_then(|s| s.idle_for());
+        Some(calls.map_or(silent, |c| c.min(silent)))
     }
 
     /// The name of another scope whose running orchestrator works on one of `projects`. Two
@@ -1112,6 +1200,7 @@ impl AppModel {
             .collect();
         for t in &gone {
             self.tasks.remove(t);
+            self.looked.remove(t);
             self.clocks.remove(t);
             self.steps.remove(t);
             self.subagents.remove(t);
@@ -2176,22 +2265,36 @@ fn subject(name: String, mut repos: Vec<Project>) -> Option<Subject> {
     }
 }
 
-/// How many of the tasks in `lanes` are worked on, and how many wait for someone to review,
-/// merge or help.
-fn activity(lanes: impl Iterator<Item = Lane>) -> Option<String> {
-    let lanes: Vec<Lane> = lanes.collect();
-    let working = lanes.iter().filter(|l| **l == Lane::Working).count();
-    match (working, waiting(lanes.into_iter())) {
-        (0, 0) => None,
-        (w, 0) => Some(format!("{w} working")),
-        (0, n) => Some(format!("{n} waiting")),
-        (w, n) => Some(format!("{w} working \u{b7} {n} waiting")),
-    }
+/// How many of the tasks are worked on, are reviewed by the orchestrator, and wait for the
+/// user. Each comes with its lane and, in review, how that stands.
+fn activity(tasks: impl Iterator<Item = (Lane, Option<Review>)>) -> Option<String> {
+    let tasks: Vec<_> = tasks.collect();
+    let working = tasks.iter().filter(|(l, _)| *l == Lane::Working).count();
+    let in_review = tasks
+        .iter()
+        .filter(|(l, r)| *l == Lane::InReview && !waits(*l, *r))
+        .count();
+    let parts: Vec<String> = [
+        (working, "working"),
+        (in_review, "in review"),
+        (waiting(tasks.into_iter()), "waiting"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}"))
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(" \u{b7} "))
 }
 
-/// How many of the tasks in `lanes` wait for the user.
-fn waiting(lanes: impl Iterator<Item = Lane>) -> usize {
-    lanes.filter(|lane| lane.waits_for_user()).count()
+/// How many of the tasks wait for the user.
+fn waiting(tasks: impl Iterator<Item = (Lane, Option<Review>)>) -> usize {
+    tasks.filter(|(l, r)| waits(*l, *r)).count()
+}
+
+/// Whether the task waits for the user. One in review does not while its orchestrator sees to
+/// it.
+fn waits(lane: Lane, review: Option<Review>) -> bool {
+    lane.wants_someone() && (lane != Lane::InReview || review.is_none_or(Review::waits_for_user))
 }
 
 /// Board lane for a task, derived from state (see docs/ui-design.md).
@@ -2236,8 +2339,9 @@ impl Lane {
         }
     }
 
-    /// Whether someone has to review, merge or help.
-    pub fn waits_for_user(self) -> bool {
+    /// Whether someone has to review, merge or help: the user, or for a review maybe the
+    /// orchestrator (see [`Review::waits_for_user`]).
+    pub fn wants_someone(self) -> bool {
         matches!(self, Lane::NeedsYou | Lane::InReview | Lane::ReadyToMerge)
     }
 
@@ -2431,9 +2535,14 @@ mod tests {
         assert!(matches!(two, Some(Subject::Workspace { .. })));
     }
 
+    /// Tasks without an orchestrator's word on them.
+    fn plain(lanes: &[Lane]) -> impl Iterator<Item = (Lane, Option<Review>)> {
+        lanes.iter().map(|l| (*l, None))
+    }
+
     #[test]
     fn activity_counts_working_and_waiting_tasks() {
-        let text = |lanes: &[Lane]| activity(lanes.iter().copied());
+        let text = |lanes: &[Lane]| activity(plain(lanes));
         assert_eq!(text(&[]), None);
         assert_eq!(text(&[Lane::Queued, Lane::Done]), None);
         assert_eq!(text(&[Lane::Working]).as_deref(), Some("1 working"));
@@ -2448,11 +2557,30 @@ mod tests {
     }
 
     #[test]
+    fn a_review_the_orchestrator_sees_to_does_not_wait_for_the_user() {
+        let review = |r| (Lane::InReview, Some(r));
+        let calm = [review(Review::Reviewing), review(Review::Queued)];
+        assert_eq!(waiting(calm.into_iter()), 0);
+        assert_eq!(activity(calm.into_iter()).as_deref(), Some("2 in review"));
+        let all = [
+            (Lane::Working, None),
+            review(Review::Reviewing),
+            review(Review::Idle),
+            review(Review::NoOrchestrator),
+        ];
+        assert_eq!(waiting(all.into_iter()), 2);
+        assert_eq!(
+            activity(all.into_iter()).as_deref(),
+            Some("1 working \u{b7} 1 in review \u{b7} 2 waiting")
+        );
+    }
+
+    #[test]
     fn only_tasks_that_need_the_user_are_waiting() {
-        assert_eq!(waiting([].into_iter()), 0);
+        assert_eq!(waiting(plain(&[])), 0);
         let idle = [Lane::Queued, Lane::Working, Lane::Done];
-        assert_eq!(waiting(idle.into_iter()), 0);
-        assert_eq!(waiting(Lane::ALL.into_iter()), 3);
+        assert_eq!(waiting(plain(&idle)), 0);
+        assert_eq!(waiting(plain(&Lane::ALL)), 3);
     }
 
     #[test]

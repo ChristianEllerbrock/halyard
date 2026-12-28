@@ -3,6 +3,7 @@
 
 use crate::format::fmt_tokens;
 use crate::panels::tool_view::{self, ToolKind};
+use crate::review::Review;
 use crate::state::{AppModel, CenterView, Lane, ModelEvent, OpenTarget};
 use crate::steps::Progress;
 use crate::zoom::zpx;
@@ -177,6 +178,17 @@ fn lane_icon(lane: Lane) -> IconName {
         Lane::InReview | Lane::Queued => IconName::Clock,
         Lane::ReadyToMerge => IconName::GitMerge,
         Lane::Done => IconName::CircleCheck,
+    }
+}
+
+/// The footer's icon and color of a task in review: calm while the orchestrator sees to it,
+/// a warning when the user has to.
+fn review_look(review: Review, theme: &Theme) -> (IconName, Hsla) {
+    match review {
+        Review::Reviewing => (IconName::Eye, theme.info),
+        Review::Queued => (IconName::Hourglass, theme.muted_foreground),
+        Review::Idle => (IconName::CirclePause, theme.warning),
+        Review::NoOrchestrator => (IconName::PowerOff, theme.warning),
     }
 }
 
@@ -387,6 +399,14 @@ impl BoardPanel {
             .filter_map(|d| info.get(d))
             .map(|(d, l)| (d.id, d.title.as_str(), dependency_met(task, d), *l))
             .collect();
+        let review = {
+            let m = self.model.read(cx);
+            m.review(task, cx).filter(|_| lane == Lane::InReview)
+        };
+        let (icon, status_color) = match review {
+            Some(review) => review_look(review, theme),
+            None => (lane_icon(lane), color),
+        };
         let status = match lane {
             Lane::NeedsYou | Lane::InReview if wants.is_some() => {
                 format!(
@@ -403,7 +423,8 @@ impl BoardPanel {
                 .and_then(|e| e.lines().map(str::trim).find(|l| !l.is_empty()))
                 .unwrap_or("Failed")
                 .to_string(),
-            Lane::InReview => "Awaiting review".into(),
+            // Without a word on the orchestrator, credentials are wanted (above).
+            Lane::InReview => review.map_or("Awaiting review", Review::text).into(),
             Lane::ReadyToMerge => "Merge requested".into(),
             Lane::Done => if task.merged_commit.is_some() {
                 "Merged"
@@ -645,6 +666,25 @@ impl BoardPanel {
                 el.child(row)
             });
 
+        // A review's status says what the user has to do, so it wraps rather than being cut
+        // off, and shows in full as a tooltip.
+        let status_text = div().min_w_0().overflow_hidden();
+        let status_text = match review {
+            Some(review) => status_text
+                .id(SharedString::from(format!("review-{id}")))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(review.text()).build(window, cx)
+                })
+                .line_clamp(2)
+                .text_ellipsis()
+                .child(status)
+                .into_any_element(),
+            None => status_text
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(status)
+                .into_any_element(),
+        };
         let mut footer = div()
             .flex()
             .flex_row()
@@ -663,23 +703,17 @@ impl BoardPanel {
                     .min_w_0()
                     .items_center()
                     .gap_1()
-                    .text_color(color)
+                    .text_color(status_color)
                     .child(if lane == Lane::Working {
-                        crate::format::spinner(color).into_any_element()
+                        crate::format::spinner(status_color).into_any_element()
                     } else {
-                        Icon::new(lane_icon(lane))
+                        Icon::new(icon)
                             .xsmall()
-                            .text_color(color)
+                            .flex_none()
+                            .text_color(status_color)
                             .into_any_element()
                     })
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(status),
-                    ),
+                    .child(status_text),
             )
             .child(div().flex_none().text_color(muted).child(ago(time, now)))
             .child(

@@ -21,6 +21,7 @@ mod rebase;
 mod rebase_plan;
 mod reset;
 mod results;
+mod review;
 mod run_clock;
 mod settings_dialog;
 pub mod state;
@@ -129,10 +130,12 @@ gpui_kit::assets::icon_assets!(
         ChevronsUpDown,
         CircleAlert,
         CircleCheck,
+        CirclePause,
         Clock,
         Cloud,
         Code,
         Columns2,
+        Eye,
         FileDiff,
         FilePen,
         FilePlus,
@@ -145,6 +148,8 @@ gpui_kit::assets::icon_assets!(
         GitGraph,
         GitMerge,
         GitPullRequestArrow,
+        Hourglass,
+        PowerOff,
         ListOrdered,
         Laptop,
         Layers,

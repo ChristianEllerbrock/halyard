@@ -238,7 +238,15 @@ impl Render for PictureView {
                     .flex_none(),
             )
         } else {
-            area.child(image.size_full().object_fit(ObjectFit::ScaleDown))
+            // `img` gives its box the picture's shape, and the layout never makes such a
+            // box lower than its width over that ratio, whatever its height says. This
+            // ratio takes that floor away; `object_fit` keeps the shape when painting.
+            area.child(
+                image
+                    .size_full()
+                    .aspect_ratio(f32::MAX)
+                    .object_fit(ObjectFit::ScaleDown),
+            )
         }
     }
 }

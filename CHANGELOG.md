@@ -16,6 +16,8 @@ What changed for the people who use Halyard, newest build first. New entries go 
 - **File names are links:** in an agent's answers a click on a file name opens it in a tab, and pictures (PNG, JPEG, GIF, WebP) are shown as pictures.
 - **Screenshots stay:** pictures that an agent's report names and git doesn't have, such as screenshots in an ignored folder, are kept, so their links still open after the task is merged.
 - **Thinking is shown:** in a task's tab every "Thinking" now shows its text, also earlier ones and those of finished tasks. Click the line to close one.
+- **In review says who has to move:** a card now shows whether the orchestrator is reviewing it, has not got to it, sits idle or is not running. The number on Board and "waiting" count a review only in the last two cases.
+- **Auto-merge without questions:** with auto-merge on, the orchestrator merges work that passed its review instead of asking you in the chat first.
 
 ## Build 21 (2026-12-28)
 
