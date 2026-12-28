@@ -20,7 +20,7 @@ use orch_core::model::{
     AgentEvent, AgentEventKind, AgentMode, AgentSpec, Difficulty, Note, NoteKind, Project,
     ProjectId, Scope, Task, TaskId, TaskState, Workspace, WorkspaceId,
 };
-use orch_core::store::{Run, Store};
+use orch_core::store::{Change, Run, Store};
 use orch_core::task_engine::{self, TaskAction};
 use orch_git::{
     BranchLoss, Branches, MergeOutcome, NewCommit, RebaseRange, Repo, ResetMode, ResetUndo,
@@ -668,7 +668,8 @@ impl Runtime {
             .ok_or_else(|| anyhow!("unknown task {id}"))
     }
 
-    /// Register (or update) a project. Validates it is a git repo.
+    /// Register (or update) a project. Validates it is a git repo. A project Halyard does not
+    /// have yet starts with auto-merge on.
     pub fn add_project(&self, project: Project) -> Result<Project> {
         let repo = Repo::open(&project.root)?;
         repo.ensure_excluded(&format!("{WORK_DIR}/"))?;
@@ -676,7 +677,19 @@ impl Runtime {
             root: repo.root().to_path_buf(),
             ..project
         };
-        self.store.upsert_project(&project)?;
+        // Written here, not read as the default: turning it off leaves it unset, too.
+        let settings = match self.store.get_project(project.id)? {
+            Some(_) => vec![],
+            None => vec![(
+                Scope::from(project.id).key(AUTO_MERGE),
+                Some("true".to_string()),
+            )],
+        };
+        self.store.apply(&Change {
+            projects: std::slice::from_ref(&project),
+            settings: &settings,
+            ..Change::default()
+        })?;
         self.bus.publish(BusEvent::ProjectChanged(project.clone()));
         Ok(project)
     }

@@ -1,6 +1,5 @@
-//! The dialogs about a project's repositories: a new project with several, adding some,
-//! removing one and splitting a project. A project with several repositories is a
-//! `Workspace` inside.
+//! The dialogs about a project's repositories: a new project, adding some, removing one
+//! and splitting a project. A project with several repositories is a `Workspace` inside.
 
 use crate::state::AppModel;
 use crate::zoom::zpx;
@@ -72,14 +71,20 @@ impl Draft {
             Err(orch_git::GitError::NotARepo(_)) => (folder, true),
             Err(e) => return Err(e.into()),
         };
-        let choice = match projects.iter().find(|p| p.root == root) {
-            Some(p) => {
+        // A listed folder keeps its row: a failed attempt may have made it a project since.
+        let listed = self
+            .rows
+            .iter()
+            .find(|r| matches!(&r.choice, Choice::Folder { root: r, .. } if *r == root));
+        let choice = match (listed, projects.iter().find(|p| p.root == root)) {
+            (Some(row), _) => row.choice.clone(),
+            (None, Some(p)) => {
                 if let Some(why) = taken(p.id) {
                     anyhow::bail!(why);
                 }
                 Choice::Project(p.id)
             }
-            None => Choice::Folder {
+            (None, None) => Choice::Folder {
                 root: root.clone(),
                 init,
             },
@@ -226,20 +231,46 @@ fn chooser(
         })
 }
 
-/// "New project with several repos…": a name and its repositories, from Halyard's projects
-/// with one (the selected one is ticked) and from folders picked here.
+/// What confirming "New project" does; each holds the name the project gets.
+#[derive(Debug, PartialEq)]
+enum Plan {
+    /// An ordinary project of the one picked folder.
+    Single(String),
+    /// A project with several repositories.
+    Several(String),
+}
+
+/// What the ticked choices and the entered name lead to, or why nothing can be done.
+fn plan(
+    ticked: &[Choice],
+    name: &str,
+    project_name: impl Fn(ProjectId) -> String,
+) -> Result<Plan, String> {
+    let name = name.trim();
+    match ticked {
+        [] => Err("Pick at least one repository.".into()),
+        [Choice::Project(p)] => Err(format!(
+            "{} is a project already. Pick another repository to go with it, or add a folder.",
+            project_name(*p)
+        )),
+        [Choice::Folder { root, .. }] if name.is_empty() => {
+            Ok(Plan::Single(orch_runtime::folder_name(root)))
+        }
+        [Choice::Folder { .. }] => Ok(Plan::Single(name.into())),
+        _ if name.is_empty() => Err("Give the project a name.".into()),
+        _ => Ok(Plan::Several(name.into())),
+    }
+}
+
+/// "New project": a name and one or more repositories, from Halyard's projects with one and
+/// from folders picked here.
 pub fn ask_new(window: &mut Window, cx: &mut App) {
     let model = AppModel::global(cx);
     let (draft, agent) = {
         let m = model.read(cx);
-        let rows = offered(m, None);
-        let selected = m
-            .selected_project()
-            .filter(|p| rows.iter().any(|r| r.choice == Choice::Project(*p)));
         let draft = Draft {
-            rows,
-            ticked: selected.into_iter().map(Choice::Project).collect(),
-            error: None,
+            rows: offered(m, None),
+            ..Draft::default()
         };
         let agent = m
             .scope()
@@ -249,35 +280,60 @@ pub fn ask_new(window: &mut Window, cx: &mut App) {
     };
     let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name, e.g. Shop"));
     window.open_alert_dialog(cx, move |alert, _, cx| {
+        let theme = cx.theme().clone();
+        let m = model.read(cx);
+        let ticked = draft.borrow().ticked.clone();
+        // With several, the projects among them stop being projects of their own.
+        let moving: Vec<String> = known(&ticked)
+            .into_iter()
+            .filter(|_| ticked.len() > 1)
+            .filter_map(|p| m.project(p).map(|p| p.name.clone()))
+            .collect();
         let body = div()
             .flex()
             .flex_col()
             .gap_3()
             .text_sm()
             .child(
-                "One orchestrator plans work across the repositories you pick. Each task still \
-                 runs in one repository and is merged there.",
+                "One repository is enough. With several, one orchestrator plans across them, and \
+                 each task still runs in one repository and is merged there.",
             )
-            .child(Input::new(&name))
-            .child(chooser(&draft, &model, None, "Add folder\u{2026}", cx));
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(Input::new(&name))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("With one repository, an empty name means the folder's name."),
+                    ),
+            )
+            .child(chooser(&draft, &model, None, "Add folder\u{2026}", cx))
+            .when(!moving.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_color(theme.warning)
+                        .child(new_project_note(&moving)),
+                )
+            });
         let (name, draft) = (name.clone(), draft.clone());
         let (model, agent) = (model.clone(), agent.clone());
         alert
-            .title("New project with several repos")
+            .title("New project")
             .child(body)
             .show_cancel(true)
             .ok_text("Create project")
             .on_ok(move |_, window, cx| {
-                let name = name.read(cx).value().trim().to_string();
                 let ticked = draft.borrow().ticked.clone();
+                let m = model.read(cx);
+                let project_name = |p| m.project(p).map(|p| p.name.clone()).unwrap_or_default();
                 // Checked before any folder is touched.
-                let res = if name.is_empty() {
-                    Err("Give the project a name.".to_string())
-                } else if ticked.len() < 2 {
-                    Err("Pick at least two repositories.".to_string())
-                } else {
-                    create(&model, name, &ticked, agent.clone(), cx).map_err(|e| format!("{e:#}"))
-                };
+                let res = plan(&ticked, &name.read(cx).value(), project_name).and_then(|plan| {
+                    create(&model, plan, &ticked, agent.clone(), cx).map_err(|e| format!("{e:#}"))
+                });
                 let done = res.is_ok();
                 draft.borrow_mut().error = res.err();
                 window.refresh();
@@ -312,6 +368,12 @@ pub fn ask_add(scope: Scope, window: &mut Window, cx: &mut App) {
             .filter(|p| !m.tasks_of(*p).is_empty() || m.runtime().has_settings(*p))
             .filter_map(|p| m.project(p).map(|p| p.name.clone()))
             .collect();
+        // Folders new to Halyard are left out: nothing about them asked before.
+        let added: Vec<(String, bool)> = known(&draft.borrow().ticked)
+            .into_iter()
+            .filter_map(|p| Some((m.project(p)?.name.clone(), m.auto_merge(p))))
+            .collect();
+        let unasked = auto_merge_note(m.auto_merge(scope), &added);
         let running = matches!(scope, Scope::Project(_)) && m.orchestrator_alive(scope, cx);
         let body = div()
             .flex()
@@ -333,6 +395,9 @@ pub fn ask_add(scope: Scope, window: &mut Window, cx: &mut App) {
             ))
             .when(!moving.is_empty(), |d| {
                 d.child(div().text_color(theme.warning).child(moving_note(&moving)))
+            })
+            .when_some(unasked, |d, note| {
+                d.child(div().text_color(theme.warning).child(note))
             });
         let (model, draft) = (model.clone(), draft.clone());
         alert
@@ -353,6 +418,38 @@ pub fn ask_add(scope: Scope, window: &mut Window, cx: &mut App) {
                 done
             })
     });
+}
+
+/// What happens to the projects that go into a new project with several repositories. Its
+/// settings are taken over from them once (`orch_runtime`'s `takeover.rs`).
+fn new_project_note(names: &[String]) -> String {
+    let (become_part, their, cards) = match names {
+        [_] => ("becomes part of", "its", "card goes"),
+        _ => ("become part of", "their", "cards go"),
+    };
+    format!(
+        "{} {become_part} the new project: {their} tasks move along onto its board, and {their} \
+         own {cards} away. Its settings are taken over once from its repositories, except \
+         wrap-up text and the values of credentials.",
+        names.join(", ")
+    )
+}
+
+/// The warning when repositories that asked before a merge join a project that does not.
+/// `added` holds each one's name and whether it has auto-merge on.
+fn auto_merge_note(on_here: bool, added: &[(String, bool)]) -> Option<String> {
+    let asked: Vec<&str> = added
+        .iter()
+        .filter(|(_, on)| on_here && !on)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    (!asked.is_empty()).then(|| {
+        format!(
+            "Auto-merge is on in this project, so finished tasks in {} will be merged without \
+             asking.",
+            asked.join(", ")
+        )
+    })
 }
 
 /// What happens to repositories that bring tasks or settings.
@@ -435,29 +532,40 @@ fn known(ticked: &[Choice]) -> Vec<ProjectId> {
         .collect()
 }
 
-/// Add the picked folders as projects, then create the project and show it.
+/// Add the picked folders as projects, then create the project and show it. After a failure
+/// it can be run again.
 fn create(
     model: &Entity<AppModel>,
-    name: String,
+    plan: Plan,
     ticked: &[Choice],
     agent: String,
     cx: &mut App,
 ) -> anyhow::Result<()> {
     model.update(cx, |m, cx| {
-        // Before any folder is touched.
-        m.check_quiet(&known(ticked), cx)?;
-        let projects = register(m, ticked, cx)?;
-        let id = m.save_workspace(
-            Workspace {
-                id: WorkspaceId::new(),
-                name,
-                projects,
-                orchestrator_agent: agent,
-                created_at: chrono::Utc::now(),
-            },
-            cx,
-        )?;
-        m.select_scope(id.into(), cx);
+        let scope: Scope = match plan {
+            Plan::Single(name) => {
+                let id = register(m, ticked, cx)?[0];
+                m.rename(id.into(), &name, cx)?;
+                id.into()
+            }
+            Plan::Several(name) => {
+                // Before any folder is touched.
+                m.check_quiet(&known(ticked), cx)?;
+                let projects = register(m, ticked, cx)?;
+                m.save_workspace(
+                    Workspace {
+                        id: WorkspaceId::new(),
+                        name,
+                        projects,
+                        orchestrator_agent: agent,
+                        created_at: chrono::Utc::now(),
+                    },
+                    cx,
+                )?
+                .into()
+            }
+        };
+        m.select_scope(scope, cx);
         Ok(())
     })
 }
@@ -577,6 +685,60 @@ mod tests {
     }
 
     #[test]
+    fn repositories_that_asked_are_named_when_they_join_auto_merge() {
+        let added = [
+            ("web".to_string(), false),
+            ("docs".to_string(), true),
+            ("api".to_string(), false),
+        ];
+        let note = |names: &str| {
+            Some(format!(
+                "Auto-merge is on in this project, so finished tasks in {names} will be merged \
+                 without asking."
+            ))
+        };
+        assert_eq!(auto_merge_note(true, &added[..2]), note("web"));
+        assert_eq!(auto_merge_note(true, &added), note("web, api"));
+        assert_eq!(auto_merge_note(true, &added[1..2]), None);
+        assert_eq!(auto_merge_note(true, &[]), None);
+        assert_eq!(auto_merge_note(false, &added), None);
+    }
+
+    #[test]
+    fn the_note_of_a_new_project_agrees_in_number() {
+        let one = new_project_note(&["web".into()]);
+        assert!(one.starts_with("web becomes part of the new project: its tasks"));
+        assert!(one.contains("its own card goes away"));
+        let two = new_project_note(&["web".into(), "api".into()]);
+        assert!(two.starts_with("web, api become part of the new project: their tasks"));
+        assert!(two.contains("their own cards go away"));
+    }
+
+    #[test]
+    fn the_ticked_choices_and_the_name_decide_what_is_created() {
+        let folder = |root: &str| Choice::Folder {
+            root: root.into(),
+            init: false,
+        };
+        let existing = Choice::Project(ProjectId::new());
+        let plan = |ticked: &[Choice], name: &str| plan(ticked, name, |_| "web".into());
+        assert_eq!(
+            plan(&[], "Shop"),
+            Err("Pick at least one repository.".into())
+        );
+        let one = [folder("/code/api")];
+        assert_eq!(plan(&one, " Shop "), Ok(Plan::Single("Shop".into())));
+        assert_eq!(plan(&one, "  "), Ok(Plan::Single("api".into())));
+        let e = plan(std::slice::from_ref(&existing), "Shop").unwrap_err();
+        assert!(e.starts_with("web is a project already."), "{e}");
+        for second in [folder("/code/api"), Choice::Project(ProjectId::new())] {
+            let two = [existing.clone(), second];
+            assert_eq!(plan(&two, "Shop"), Ok(Plan::Several("Shop".into())));
+            assert_eq!(plan(&two, " "), Err("Give the project a name.".into()));
+        }
+    }
+
+    #[test]
     fn picked_folders_become_choices() {
         let dir = std::env::temp_dir().join(format!("halyard-pick-{}", std::process::id()));
         let make = |name: &str| {
@@ -615,11 +777,17 @@ mod tests {
         // A folder inside a repository stands for the repository.
         std::fs::create_dir(repo.join("src")).unwrap();
         d.add_folder(&repo.join("src"), &projects, &taken).unwrap();
+        let root_of_new = repo.clone();
         let new = Choice::Folder {
             root: repo,
             init: false,
         };
         assert_eq!(d.ticked.last(), Some(&new));
+        // Picked again after a failed attempt made it a project, it is still that one choice.
+        let mut added = projects.to_vec();
+        added.push(project("repo", &root_of_new));
+        d.add_folder(&root_of_new, &added, &taken).unwrap();
+        assert_eq!((d.rows.len(), d.ticked.len()), (2, 2));
         // Any other folder waits for the user's tick, and is not touched until then.
         d.add_folder(&plain, &projects, &taken).unwrap();
         assert_eq!((d.rows.len(), d.ticked.len()), (3, 2));

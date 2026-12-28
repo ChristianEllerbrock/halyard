@@ -89,10 +89,12 @@ impl Runtime {
     }
 
     /// Whether something was set for the scope (kind of work, credentials, handoff, …).
+    /// Auto-merge does not count: a new project has it on without anyone setting it.
     pub fn has_settings(&self, scope: impl Into<Scope>) -> bool {
         let scope = scope.into();
         COPIED
             .iter()
+            .filter(|name| **name != AUTO_MERGE)
             .any(|name| self.setting(&scope.key(name)).is_some())
     }
 
