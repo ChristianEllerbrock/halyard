@@ -2,6 +2,7 @@
 //! Markdown can be shown rendered, JSON and CSV data as a table.
 
 use super::data_table::DataTableView;
+use super::picture::{self, Picture};
 use crate::state::{AppModel, CenterView, ModelEvent, OpenTarget};
 use crate::table_data::{Table, may_be_table};
 use crate::zoom::zpx;
@@ -49,6 +50,10 @@ pub struct CodePanel {
     load_task: Option<Task<()>>,
     poll: Option<Task<()>>,
     pdf: Pdf,
+    /// The file is a picture: shown instead of all the above.
+    picture: picture::Shown,
+    /// The picture file read last, to decode it only when it changed.
+    stamp: Option<Stamp>,
     /// What the editor was told; it wraps from the start.
     wrap: bool,
     focus_handle: FocusHandle,
@@ -65,29 +70,85 @@ enum Pdf {
 pub enum Loaded {
     Text(String),
     Message(String),
+    /// A picture, or why it cannot be shown.
+    Picture(Result<Box<Picture>, String>, Stamp),
+    /// The picture read before (`seen`) is still the same.
+    Unchanged,
 }
 
-fn read_file(full: &std::path::Path) -> Loaded {
+/// Tells one version of a picture file from another.
+#[derive(Clone)]
+pub struct Stamp {
+    /// Size and time of change of the file on disk, where known.
+    meta: Option<(u64, std::time::SystemTime)>,
+    hash: u64,
+}
+
+fn hash(bytes: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hasher as _};
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+/// Whether the file is read as a picture: by its name, or by how it starts.
+fn is_picture(path: &str, start: &[u8]) -> bool {
+    picture::has_picture_name(path) || crate::avatars::picture_format(start).is_some()
+}
+
+fn read_file(full: &std::path::Path, path: &str, seen: Option<&Stamp>) -> Loaded {
     use std::io::Read as _;
+    let cannot = |e: std::io::Error| Loaded::Message(format!("Cannot read file: {e}"));
     let meta = match std::fs::metadata(full) {
         Ok(m) => m,
-        Err(e) => return Loaded::Message(format!("Cannot read file: {e}")),
+        Err(e) => return cannot(e),
     };
-    if meta.len() > MAX_BYTES {
-        let mb = meta.len() as f64 / (1024.0 * 1024.0);
-        return Loaded::Message(format!("File too large to show ({mb:.1} MB)"));
-    }
+    let mut file = match std::fs::File::open(full) {
+        Ok(f) => f,
+        Err(e) => return cannot(e),
+    };
     let mut bytes = Vec::new();
-    if let Err(e) = std::fs::File::open(full).and_then(|mut f| f.read_to_end(&mut bytes)) {
-        return Loaded::Message(format!("Cannot read file: {e}"));
+    if let Err(e) = (&mut file).take(12).read_to_end(&mut bytes) {
+        return cannot(e);
     }
-    from_bytes(bytes)
+    let pictured = is_picture(path, &bytes);
+    let limit = if pictured {
+        picture::MAX_BYTES
+    } else {
+        MAX_BYTES
+    };
+    if meta.len() > limit {
+        return Loaded::Message(picture::too_large(meta.len()));
+    }
+    let changed = meta.modified().ok().map(|t| (meta.len(), t));
+    if pictured && changed.is_some() && seen.is_some_and(|s| s.meta == changed) {
+        return Loaded::Unchanged;
+    }
+    // One byte more than allowed, should the file have grown.
+    if let Err(e) = file
+        .take(limit + 1 - bytes.len() as u64)
+        .read_to_end(&mut bytes)
+    {
+        return cannot(e);
+    }
+    from_bytes(bytes, path, changed, seen)
 }
 
-fn from_bytes(bytes: Vec<u8>) -> Loaded {
+fn from_bytes(
+    bytes: Vec<u8>,
+    path: &str,
+    meta: Option<(u64, std::time::SystemTime)>,
+    seen: Option<&Stamp>,
+) -> Loaded {
+    if is_picture(path, &bytes) {
+        let hash = hash(&bytes);
+        if seen.is_some_and(|s| s.hash == hash) {
+            return Loaded::Unchanged;
+        }
+        return Loaded::Picture(picture::decode(&bytes).map(Box::new), Stamp { meta, hash });
+    }
     if bytes.len() as u64 > MAX_BYTES {
-        let mb = bytes.len() as f64 / (1024.0 * 1024.0);
-        return Loaded::Message(format!("File too large to show ({mb:.1} MB)"));
+        return Loaded::Message(picture::too_large(bytes.len() as u64));
     }
     if bytes.iter().take(8192).any(|b| *b == 0) {
         return Loaded::Message("Binary file".into());
@@ -96,12 +157,12 @@ fn from_bytes(bytes: Vec<u8>) -> Loaded {
 }
 
 /// A project file on disk, or as it was in the commit `rev`. Blocks.
-pub fn load(root: &std::path::Path, path: &str, rev: Option<&str>) -> Loaded {
+pub fn load(root: &std::path::Path, path: &str, rev: Option<&str>, seen: Option<&Stamp>) -> Loaded {
     let Some(rev) = rev else {
-        return read_file(&root.join(path));
+        return read_file(&root.join(path), path, seen);
     };
     match orch_git::Repo::open(root).and_then(|r| r.file_at(rev, path)) {
-        Ok(bytes) => from_bytes(bytes),
+        Ok(bytes) => from_bytes(bytes, path, None, seen),
         Err(e) => Loaded::Message(format!("Cannot read file: {e:#}")),
     }
 }
@@ -220,6 +281,8 @@ impl CodePanel {
             load_task: None,
             poll: None,
             pdf: Pdf::None,
+            picture: None,
+            stamp: None,
             wrap: true,
             focus_handle: cx.focus_handle(),
         };
@@ -288,27 +351,42 @@ impl CodePanel {
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (root, path, rev) = (self.root.clone(), self.path.clone(), self.rev.clone());
         let name = path.clone();
+        let seen = self.stamp.clone();
         self.load_task = Some(cx.spawn_in(window, async move |this, cx| {
             let (loaded, table) = cx
                 .background_executor()
                 .spawn(async move {
-                    let loaded = load(&root, &path, rev.as_deref());
+                    let loaded = load(&root, &path, rev.as_deref(), seen.as_ref());
                     let table = match &loaded {
                         Loaded::Text(text) => Table::parse(&name, text),
-                        Loaded::Message(_) => None,
+                        _ => None,
                     };
                     (loaded, table)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.load_task = None;
                 // Unchanged: keep the scroll position and a table's sorting.
+                if matches!(loaded, Loaded::Unchanged) {
+                    return;
+                }
                 if this.loaded && matches!(&loaded, Loaded::Text(t) if *t == *this.text) {
                     return;
                 }
                 this.table =
                     table.map(|t| cx.new(|cx| DataTableView::new(&this.path, t, window, cx)));
                 match loaded {
+                    // Returned above.
+                    Loaded::Unchanged => {}
+                    Loaded::Picture(read, stamp) => {
+                        picture::put(&mut this.picture, read, cx);
+                        this.stamp = Some(stamp);
+                        this.message = None;
+                        this.loaded = false;
+                    }
                     Loaded::Text(text) => {
+                        this.picture = None;
+                        this.stamp = None;
                         this.message = None;
                         this.loaded = true;
                         this.text = text.clone().into();
@@ -316,6 +394,8 @@ impl CodePanel {
                             .update(cx, |e, cx| e.set_value(text, window, cx));
                     }
                     Loaded::Message(m) => {
+                        this.picture = None;
+                        this.stamp = None;
                         this.message = Some(m);
                         this.loaded = false;
                     }
@@ -347,8 +427,13 @@ impl gpui_kit::base::dock::Panel for CodePanel {
         // A task or another program may change the file: read it now and while it is shown.
         self.poll = (active && self.rev.is_none()).then(|| {
             cx.spawn_in(window, async move |this, cx| {
+                // A load that still runs (a large picture) is not started over.
                 while this
-                    .update_in(cx, |this, window, cx| this.reload(window, cx))
+                    .update_in(cx, |this, window, cx| {
+                        if this.load_task.is_none() {
+                            this.reload(window, cx);
+                        }
+                    })
                     .is_ok()
                 {
                     cx.background_executor().timer(RELOAD).await;
@@ -390,8 +475,11 @@ impl Render for CodePanel {
             self.editor
                 .update(cx, |e, cx| e.set_soft_wrap(wrap, window, cx));
         }
+        let pictured = self.picture.is_some();
         let shows_source = self.message.is_none()
+            && !pictured
             && !(self.preview && (self.is_markdown() || self.table.is_some()));
+        let view = self.picture.as_ref().and_then(|p| p.as_ref().ok());
         let theme = cx.theme().clone();
         let header = div()
             .flex()
@@ -404,12 +492,24 @@ impl Render for CodePanel {
             .border_color(theme.border)
             .child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .gap_3()
+                    .min_w_0()
                     .text_xs()
-                    .font_family(theme.mono_font_family.clone())
                     .text_color(theme.muted_foreground)
-                    .child(match self.short_rev() {
-                        Some(r) => format!("{} at {r}", self.path),
-                        None => self.path.clone(),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(theme.mono_font_family.clone())
+                            .child(match self.short_rev() {
+                                Some(r) => format!("{} at {r}", self.path),
+                                None => self.path.clone(),
+                            }),
+                    )
+                    .when_some(view, |d, view| {
+                        d.child(div().flex_none().child(view.read(cx).info()))
                     }),
             )
             .child(
@@ -439,8 +539,9 @@ impl Render for CodePanel {
                     .when_some(self.table.as_ref().filter(|_| self.preview), |d, table| {
                         d.child(DataTableView::export_button(table))
                     })
+                    .when_some(view, |d, view| d.child(picture::size_button(view, cx)))
                     .when(
-                        self.preview && self.is_markdown() && self.message.is_none(),
+                        self.preview && self.is_markdown() && self.message.is_none() && !pictured,
                         |d| {
                             let working = matches!(self.pdf, Pdf::Working);
                             d.when_some(
@@ -477,37 +578,40 @@ impl Render for CodePanel {
                             )
                         },
                     )
-                    .when(self.is_markdown() || self.table.is_some(), |d| {
-                        let preview = self.preview;
-                        let table = self.table.is_some();
-                        d.child(
-                            Button::new("code-preview")
-                                .ghost()
-                                .xsmall()
-                                .icon(if preview {
-                                    IconName::Code
-                                } else if table {
-                                    IconName::Table
-                                } else {
-                                    IconName::Eye
-                                })
-                                .label(match (preview, table) {
-                                    (true, _) => "Source",
-                                    (false, true) => "Table",
-                                    (false, false) => "Preview",
-                                })
-                                .tooltip(match (preview, table) {
-                                    (true, _) => "Show the text of the file",
-                                    (false, true) => "Show the data as a table",
-                                    (false, false) => "Show the Markdown rendered",
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_preview(!preview);
-                                    AppModel::tab_state_changed(cx);
-                                    cx.notify();
-                                })),
-                        )
-                    })
+                    .when(
+                        !pictured && (self.is_markdown() || self.table.is_some()),
+                        |d| {
+                            let preview = self.preview;
+                            let table = self.table.is_some();
+                            d.child(
+                                Button::new("code-preview")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if preview {
+                                        IconName::Code
+                                    } else if table {
+                                        IconName::Table
+                                    } else {
+                                        IconName::Eye
+                                    })
+                                    .label(match (preview, table) {
+                                        (true, _) => "Source",
+                                        (false, true) => "Table",
+                                        (false, false) => "Preview",
+                                    })
+                                    .tooltip(match (preview, table) {
+                                        (true, _) => "Show the text of the file",
+                                        (false, true) => "Show the data as a table",
+                                        (false, false) => "Show the Markdown rendered",
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_preview(!preview);
+                                        AppModel::tab_state_changed(cx);
+                                        cx.notify();
+                                    })),
+                            )
+                        },
+                    )
                     .when(shows_source, |d| d.child(crate::wrap::button(cx)))
                     .child(
                         Button::new("code-reload")
@@ -518,12 +622,18 @@ impl Render for CodePanel {
                             .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
                     ),
             );
-        let body = match &self.message {
+        let why = self.picture.as_ref().and_then(|p| p.as_ref().err());
+        let body = match self.message.as_ref().or(why) {
             Some(m) => div()
                 .p_3()
                 .text_sm()
                 .text_color(theme.muted_foreground)
                 .child(m.clone())
+                .into_any_element(),
+            None if let Some(Ok(view)) = &self.picture => div()
+                .flex_1()
+                .min_h_0()
+                .child(view.clone())
                 .into_any_element(),
             None if self.preview && self.table.is_some() => div()
                 .flex_1()

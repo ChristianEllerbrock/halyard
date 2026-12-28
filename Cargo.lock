@@ -5057,6 +5057,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "gpui-kit",
+ "image",
  "markdown",
  "orch-agents",
  "orch-core",
