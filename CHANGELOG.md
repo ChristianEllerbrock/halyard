@@ -7,6 +7,7 @@ What changed for the people who use Halyard, newest build first. New entries go 
 
 - **Held tasks stay held:** a task the orchestrator creates without starting it no longer starts by itself when other work finishes; start it with "Start" in the Inspector, or ask the orchestrator to.
 - **No false "could not start":** a task no longer shows this error when two things start it at once, and tasks that start at the same moment no longer trip over each other in git.
+- **Right click copies in terminals:** select text in the Orchestrator or Shell tab and right-click to copy it; the selection disappears to show that it worked.
 
 ## Build 23 (2026-12-28)
 
