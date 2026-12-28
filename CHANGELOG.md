@@ -14,6 +14,7 @@ What changed for the people who use Halyard, newest build first. New entries go 
 - **One card per project:** a repository that is part of a project with several has no card any more and can't be opened on its own.
 - **Old settings of such a repository have no effect,** auto-merge included. Only the project's settings count.
 - **File names are links:** in an agent's answers a click on a file name opens it in a tab, and pictures (PNG, JPEG, GIF, WebP) are shown as pictures.
+- **Screenshots stay:** pictures that an agent's report names and git doesn't have, such as screenshots in an ignored folder, are kept, so their links still open after the task is merged.
 - **Thinking is shown:** in a task's tab every "Thinking" now shows its text, also earlier ones and those of finished tasks. Click the line to close one.
 
 ## Build 21 (2026-12-28)

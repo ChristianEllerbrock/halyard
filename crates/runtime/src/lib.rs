@@ -3,6 +3,8 @@
 
 pub mod credentials;
 mod explain;
+pub mod kept;
+pub mod mentions;
 mod owner;
 mod projects;
 mod research;
@@ -225,6 +227,10 @@ impl Runtime {
             }
         }
         owner::sweep(dir);
+        // Every task was read without an error: what no task owns can go.
+        if let Some(base) = self.store.kept_dir() {
+            kept::sweep(&base, |id| matches!(self.store.get_task(id), Ok(None)));
+        }
         Ok(interrupted)
     }
 
@@ -269,6 +275,17 @@ impl Runtime {
         };
         if let Err(e) = self.store.set_run(task, &run) {
             tracing::warn!(%task, "recording the run failed: {e}");
+        }
+    }
+
+    /// Where the pictures kept of a task are (see [`kept`]); none for a store in memory.
+    pub fn kept_dir(&self, task: TaskId) -> Option<PathBuf> {
+        Some(self.store.kept_dir()?.join(task.to_string()))
+    }
+
+    fn remove_kept(&self, task: TaskId) {
+        if let Some(base) = self.store.kept_dir() {
+            kept::remove(&base, task);
         }
     }
 
@@ -865,6 +882,7 @@ impl Runtime {
         let _g = self.state_lock.lock().expect("state lock");
         self.open_note(id)?;
         self.store.delete_note(id)?;
+        self.remove_kept(id);
         self.bus.publish(BusEvent::NoteDeleted(id));
         Ok(())
     }
@@ -1281,6 +1299,7 @@ impl Runtime {
             }
             RunOutcome::Succeeded { text, cost, tokens } => {
                 let text = text.map(|t| self.masked(&task, t));
+                let said = text.clone();
                 let leaks = self.files_with_credentials(&task);
                 let text = if leaks.is_empty() {
                     text
@@ -1298,6 +1317,14 @@ impl Runtime {
                     if let Err(e) = repo.commit_all(wt, &msg) {
                         tracing::warn!(task = %id, "auto-commit failed: {e}");
                     }
+                }
+                // Before the task is in review, so no merge removes the worktree first.
+                // After the commit: what it holds needs no copy.
+                if let (Some(wt), Some(into), Some(said)) =
+                    (&task.worktree, self.kept_dir(id), &said)
+                    && let Err(e) = kept::keep(wt, &into, said)
+                {
+                    tracing::warn!(task = %id, "keeping pictures failed: {e:#}");
                 }
                 let cost = sum_cost(task.cost_usd, cost);
                 let tokens = sum_tokens(task.tokens, tokens);
@@ -1735,6 +1762,9 @@ impl Runtime {
             }
         }
         self.store.delete_project(project)?;
+        for id in ids {
+            self.remove_kept(id);
+        }
         self.remove_settings_of(project.into());
         self.bus.publish(BusEvent::ProjectRemoved(project));
         // Its workspaces go on with their other projects; one left empty goes too.

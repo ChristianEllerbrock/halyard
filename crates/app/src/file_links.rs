@@ -1,13 +1,15 @@
 //! File names in an agent's text become links that open the file in a tab.
 //!
 //! The text comes from an AI that may have read foreign web pages. So only a file inside the
-//! project's folder (which holds the worktrees) is ever opened, after symlinks and `..` are
-//! resolved, and only in Halyard: no file is run or handed to another program.
+//! project's folder (which holds the worktrees), or a picture Halyard kept of the task, is
+//! ever opened, after symlinks and `..` are resolved, and only in Halyard: no file is run or
+//! handed to another program. How paths are found in a text is in `orch_runtime::mentions`.
 
 use crate::panels::tool_view::relative;
 use crate::state::OpenTarget;
-use markdown::mdast::Node;
-use orch_core::model::ProjectId;
+use orch_core::model::{ProjectId, TaskId};
+use orch_runtime::kept;
+use orch_runtime::mentions::{self, decode, without_line};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -15,9 +17,6 @@ use std::path::{Path, PathBuf};
 const SCHEME: &str = "halyard-file:";
 /// Words of one message looked up on disk, at most.
 const MAX_CANDIDATES: usize = 200;
-const MAX_FOLDERS: usize = 10;
-/// Longer than this is no path.
-const MAX_PATH: usize = 1024;
 
 /// Where the task's files are, to show paths short and open them.
 #[derive(Clone, Default)]
@@ -25,15 +24,18 @@ pub struct Places {
     pub worktree: Option<String>,
     pub root: Option<PathBuf>,
     pub project: Option<ProjectId>,
+    pub task: Option<TaskId>,
+    /// The task's folder of kept pictures.
+    pub kept: Option<PathBuf>,
 }
 
-/// A piece of the Markdown source that may name a file.
-struct Span {
-    start: usize,
-    end: usize,
-    /// The path as meant, in the order to try: with and without punctuation around it.
-    names: Vec<String>,
-    code: bool,
+/// The file a link leads to.
+#[derive(Debug, PartialEq)]
+pub enum Lead {
+    /// Relative to the project's folder.
+    Project(String),
+    /// Relative to the task's folder of kept pictures.
+    Kept(String),
 }
 
 /// A link that stays on the web, opened as before.
@@ -45,18 +47,36 @@ pub fn is_web(url: &str) -> bool {
 }
 
 impl Places {
-    /// The file a tool touched as a project file to open (worktrees lie inside the
-    /// project, under `.halyard/`).
+    /// The file a tool touched as a file to open (worktrees lie inside the project, under
+    /// `.halyard/`).
     pub fn open_target(&self, path: &str) -> Option<OpenTarget> {
         let abs = if Path::new(path).is_absolute() {
             PathBuf::from(path)
         } else {
             PathBuf::from(self.worktree.as_ref()?).join(path)
         };
-        Some(OpenTarget::File {
-            project: self.project?,
-            path: self.in_project(&abs, self.root.as_ref()?)?,
-            rev: None,
+        let root = self.root.as_ref()?;
+        let rel = self.in_project(&abs, root)?;
+        if !root.join(&rel).exists()
+            && let Some((kept, false)) = self.find_kept(&abs)
+        {
+            return self.opens(Lead::Kept(kept));
+        }
+        self.opens(Lead::Project(rel))
+    }
+
+    /// The tab that shows what a link leads to.
+    pub fn opens(&self, lead: Lead) -> Option<OpenTarget> {
+        Some(match lead {
+            Lead::Project(path) => OpenTarget::File {
+                project: self.project?,
+                path,
+                rev: None,
+            },
+            Lead::Kept(path) => OpenTarget::Kept {
+                task: self.task?,
+                path,
+            },
         })
     }
 
@@ -74,24 +94,33 @@ impl Places {
         Some(path)
     }
 
-    /// The file or folder `name` names (absolute, or relative to the worktree), if it
-    /// exists inside the project: its path there with everything resolved, and whether it is
-    /// a folder.
-    fn find(&self, name: &Path) -> Option<(String, bool)> {
-        let root = self.root.as_ref()?;
-        let real_root = root.canonicalize().ok()?;
+    /// The file or folder `name` names (absolute, or relative to the worktree): in the
+    /// worktree or the project, else among the task's kept pictures.
+    fn find(&self, name: &Path) -> Option<(Lead, bool)> {
         let abs = if name.is_absolute() {
             name.to_path_buf()
         } else {
             match &self.worktree {
                 Some(w) => Path::new(w).join(name),
-                None => root.join(name),
+                None => self.root.as_ref()?.join(name),
             }
         };
+        if let Some((rel, is_dir)) = self.find_in_project(&abs) {
+            return Some((Lead::Project(rel), is_dir));
+        }
+        let (rel, is_dir) = self.find_kept(&abs)?;
+        Some((Lead::Kept(rel), is_dir))
+    }
+
+    /// What `abs` names, if it exists inside the project: its path there with everything
+    /// resolved, and whether it is a folder.
+    fn find_in_project(&self, abs: &Path) -> Option<(String, bool)> {
+        let root = self.root.as_ref()?;
+        let real_root = root.canonicalize().ok()?;
         let real = abs.canonicalize().ok().or_else(|| {
             let rel = self
-                .in_project(&abs, root)
-                .or_else(|| self.in_project(&abs, &real_root))?;
+                .in_project(abs, root)
+                .or_else(|| self.in_project(abs, &real_root))?;
             root.join(rel).canonicalize().ok()
         })?;
         let rel = real.strip_prefix(&real_root).ok()?.to_str()?;
@@ -99,20 +128,45 @@ impl Places {
         (meta.is_file() || meta.is_dir()).then(|| (rel.to_string(), meta.is_dir()))
     }
 
+    /// The same among the kept pictures, which are filed by their path in the worktree.
+    fn find_kept(&self, abs: &Path) -> Option<(String, bool)> {
+        let dir = self.kept.as_ref()?;
+        let in_worktree = self
+            .worktree
+            .as_ref()
+            .and_then(|w| abs.strip_prefix(w).ok());
+        let rel = match in_worktree {
+            Some(rel) => rel.to_str()?,
+            None => {
+                let root = self.root.as_ref()?;
+                let rel = abs
+                    .strip_prefix(root)
+                    .ok()
+                    .map(Path::to_path_buf)
+                    .or_else(|| {
+                        let real = root.canonicalize().ok()?;
+                        abs.strip_prefix(real).ok().map(Path::to_path_buf)
+                    })?;
+                return kept::find(dir, relative(rel.to_str()?, None));
+            }
+        };
+        kept::find(dir, rel)
+    }
+
     /// The file `name` names, also as `path:12` or `path:12:5`.
-    fn file(&self, name: &str) -> Option<String> {
+    fn file(&self, name: &str) -> Option<Lead> {
         [Some(name), without_line(name)]
             .into_iter()
             .flatten()
             .find_map(|n| match self.find(Path::new(n))? {
-                (rel, false) => Some(rel),
+                (lead, false) => Some(lead),
                 _ => None,
             })
     }
 
-    /// The project file a clicked link leads to. Checked again here: the text may hold any
-    /// link, also one that looks like those made by [`Places::linkify`].
-    pub fn link_target(&self, url: &str) -> Option<String> {
+    /// The file a clicked link leads to. Checked again here: the text may hold any link,
+    /// also one that looks like those made by [`Places::linkify`].
+    pub fn link_target(&self, url: &str) -> Option<Lead> {
         if is_web(url) || url.starts_with('#') {
             return None;
         }
@@ -127,8 +181,11 @@ impl Places {
 
     /// What hovering a link shows.
     pub fn tooltip(&self, url: &str) -> String {
-        match (self.link_target(url), &self.root) {
-            (Some(rel), Some(root)) => root.join(rel).display().to_string(),
+        match (self.link_target(url), &self.root, &self.kept) {
+            (Some(Lead::Project(rel)), Some(root), _) => root.join(rel).display().to_string(),
+            (Some(Lead::Kept(rel)), _, Some(dir)) => {
+                format!("Kept by Halyard: {}", dir.join(rel).display())
+            }
             _ if is_web(url) => url.to_string(),
             _ => "No such file in this project".to_string(),
         }
@@ -137,67 +194,19 @@ impl Places {
     /// `text` with the files it names turned into links; `None` if there are none. Reads the
     /// disk.
     pub fn linkify(&self, text: &str) -> Option<String> {
-        self.root.as_ref()?;
-        let tree = markdown::to_mdast(text, &markdown::ParseOptions::gfm()).ok()?;
-        let mut spans = Vec::new();
-        collect(&tree, text, &mut spans);
-
-        let mut looked = HashMap::new();
-        let mut budget = MAX_CANDIDATES;
-        let mut find = |name: &str| -> Option<(String, bool)> {
-            if let Some(found) = looked.get(name) {
-                return Clone::clone(found);
-            }
-            budget = budget.checked_sub(1)?;
-            let found = self.find(Path::new(name)).or_else(|| {
-                let found = self.find(Path::new(without_line(name)?))?;
-                (!found.1).then_some(found)
-            });
-            looked.insert(name.to_string(), found.clone());
-            found
-        };
-
-        // Folders first: a bare name may come before the folder it is in.
-        let mut folders: Vec<String> = Vec::new();
-        for span in &spans {
-            for name in &span.names {
-                if (span.code || name.contains('/'))
-                    && folders.len() < MAX_FOLDERS
-                    && let Some((rel, true)) = find(name)
-                    && !rel.is_empty()
-                    && !folders.contains(&rel)
-                {
-                    folders.push(rel);
-                    break;
-                }
-            }
-        }
         let root = self.root.as_ref()?;
-        let mut links = Vec::new();
-        for span in &spans {
-            let file = span.names.iter().find_map(|name| {
-                // Ordinary words are not looked up.
-                if !span.code && !path_like(name) {
-                    return None;
-                }
-                if let Some(found) = find(name) {
-                    return (!found.1).then_some(found.0);
-                }
-                if name.contains('/') || !path_like(name) {
-                    return None;
-                }
-                folders.iter().find_map(|folder| {
-                    let inside = root.join(folder).join(name);
-                    match find(inside.to_str()?)? {
-                        (rel, false) => Some(rel),
-                        _ => None,
-                    }
-                })
-            });
-            if let Some(rel) = file {
-                links.push((span, rel));
-            }
-        }
+        let spans = mentions::mentions(text);
+        let named = mentions::resolve(&spans, root, MAX_CANDIDATES, |name| {
+            // A kept file's path reads like the project's: clicking it looks again.
+            self.find(name).map(|(lead, is_dir)| match lead {
+                Lead::Project(rel) | Lead::Kept(rel) => (rel, is_dir),
+            })
+        });
+        let links: Vec<_> = named
+            .files
+            .into_iter()
+            .map(|(ix, rel)| (&spans[ix], rel))
+            .collect();
         if links.is_empty() {
             return None;
         }
@@ -229,111 +238,6 @@ impl Places {
     }
 }
 
-/// The words and code spans of a document, outside code blocks, links, pictures and HTML.
-fn collect(node: &Node, source: &str, spans: &mut Vec<Span>) {
-    match node {
-        Node::Link(_)
-        | Node::LinkReference(_)
-        | Node::Definition(_)
-        | Node::Image(_)
-        | Node::ImageReference(_) => {}
-        Node::InlineCode(code) => {
-            if let Some(position) = &code.position {
-                let name = code.value.trim();
-                if plausible(name) {
-                    spans.push(Span {
-                        start: position.start.offset,
-                        end: position.end.offset,
-                        names: vec![name.to_string()],
-                        code: true,
-                    });
-                }
-            }
-        }
-        Node::Text(text) => {
-            if let Some(position) = &text.position {
-                words(source, position.start.offset, position.end.offset, spans);
-            }
-        }
-        _ => {
-            for child in node.children().into_iter().flatten() {
-                collect(child, source, spans);
-            }
-        }
-    }
-}
-
-/// The words of `source[start..end]`, without the punctuation around them.
-fn words(source: &str, start: usize, end: usize, spans: &mut Vec<Span>) {
-    const BEFORE: &[char] = &['(', '[', '{', '<', '"', '\'', '“', '„', '‘', '«'];
-    const AFTER: &[char] = &[
-        ')', ']', '}', '>', '"', '\'', '”', '“', '’', '»', ',', ';', ':', '.', '!', '?', '…',
-    ];
-    let Some(slice) = source.get(start..end) else {
-        return;
-    };
-    for word in slice.split_whitespace() {
-        let trimmed = word.trim_start_matches(BEFORE).trim_end_matches(AFTER);
-        if trimmed.is_empty() {
-            continue;
-        }
-        let offset = start + (trimmed.as_ptr() as usize - slice.as_ptr() as usize);
-        let name = unescape(trimmed);
-        if plausible(&name) {
-            spans.push(Span {
-                start: offset,
-                end: offset + trimmed.len(),
-                names: vec![name],
-                code: false,
-            });
-        }
-    }
-}
-
-/// Not a pattern, a web address or something too long.
-fn plausible(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_PATH
-        && !name.contains(['*', '?', '\n', '\0'])
-        && !name.contains("://")
-        && !name.chars().all(|c| matches!(c, '.' | '/'))
-}
-
-/// Whether a word looks like a path: it has a folder or an extension.
-fn path_like(name: &str) -> bool {
-    if name.contains('/') {
-        return true;
-    }
-    let name = without_line(name).unwrap_or(name);
-    name.rsplit_once('.').is_some_and(|(_, ext)| {
-        (1..=12).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric())
-    })
-}
-
-/// `path` of `path:12` or `path:12:5`.
-fn without_line(name: &str) -> Option<&str> {
-    let strip = |s: &str| -> Option<usize> {
-        let (path, line) = s.rsplit_once(':')?;
-        (!path.is_empty() && !line.is_empty() && line.chars().all(|c| c.is_ascii_digit()))
-            .then_some(path.len())
-    };
-    let once = &name[..strip(name)?];
-    Some(strip(once).map_or(once, |len| &once[..len]))
-}
-
-/// A word of the source without its backslash escapes.
-fn unescape(word: &str) -> String {
-    let mut out = String::with_capacity(word.len());
-    let mut chars = word.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' && chars.peek().is_some_and(char::is_ascii_punctuation) {
-            continue;
-        }
-        out.push(c);
-    }
-    out
-}
-
 /// A word of the source as a link's text: what was literal stays literal.
 fn escape(word: &str, out: &mut String) {
     let mut escaped = false;
@@ -354,29 +258,6 @@ fn encode(path: &str, out: &mut String) {
             out.push_str(&format!("%{byte:02X}"));
         }
     }
-}
-
-fn decode(url: &str) -> String {
-    let bytes = url.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        let hex = (bytes[at] == b'%')
-            .then(|| url.get(at + 1..at + 3))
-            .flatten()
-            .and_then(|h| u8::from_str_radix(h, 16).ok());
-        match hex {
-            Some(byte) => {
-                out.push(byte);
-                at += 3;
-            }
-            None => {
-                out.push(bytes[at]);
-                at += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Messages worked out so far, so that rendering never reads the disk. An entry counts for

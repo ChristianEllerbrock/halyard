@@ -273,6 +273,22 @@ impl Repo {
         Ok(res)
     }
 
+    /// Which of the files `paths` (relative to the work tree `dir`) its last commit holds.
+    pub fn committed(
+        &self,
+        dir: &Path,
+        paths: &[String],
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut args = vec!["ls-tree", "-r", "-z", "--name-only", "HEAD", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        let out = git(dir, &args)?;
+        Ok(out
+            .split('\0')
+            .filter(|f| !f.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
     pub fn commit_all(&self, dir: &Path, message: &str) -> Result<Option<String>> {
         git(dir, &["add", "-A"])?;
         match git(dir, &["diff", "--cached", "--quiet"]) {

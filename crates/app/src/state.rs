@@ -159,6 +159,9 @@ pub enum OpenTarget {
         path: Option<String>,
         old_path: Option<String>,
     },
+    /// A picture Halyard kept of a task (see `orch_runtime::kept`); `path` is relative to
+    /// the task's folder of them.
+    Kept { task: TaskId, path: String },
     /// The project's commit graph across all branches.
     History { project: ProjectId },
     /// Interactive rebase of the branch checked out onto a commit.
@@ -1309,6 +1312,11 @@ impl AppModel {
     }
 
     /// The root directory of a project.
+    /// Where the pictures kept of a task are.
+    pub fn kept_dir(&self, task: TaskId) -> Option<PathBuf> {
+        self.rt.kept_dir(task)
+    }
+
     pub fn project_root(&self, id: ProjectId) -> Option<PathBuf> {
         self.project(id).map(|p| p.root.clone())
     }

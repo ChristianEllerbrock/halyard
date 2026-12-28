@@ -103,6 +103,9 @@ pub struct FileInfo {
     /// The commit the file is shown from (`None`: the file on disk).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rev: Option<String>,
+    /// A picture kept of this task: `path` is then relative to the task's folder of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<TaskId>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -174,7 +177,8 @@ pub fn restorable(state: &PanelState, model: &AppModel) -> bool {
                 Scope::Project(p) => has_project(p),
                 Scope::Workspace(w) => model.workspace(w).is_some(),
             }),
-        "code" => info::<FileInfo>(state).is_some_and(|i| has_project(i.project)),
+        "code" => info::<FileInfo>(state)
+            .is_some_and(|i| has_project(i.project) && i.kept.is_none_or(has_task)),
         "diff" => info::<DiffInfo>(state).is_some_and(|i| match i.target {
             OpenTarget::File { project, .. }
             | OpenTarget::WorkingDiff { project, .. }
@@ -183,7 +187,7 @@ pub fn restorable(state: &PanelState, model: &AppModel) -> bool {
             | OpenTarget::Rebase { project, .. }
             | OpenTarget::ProjectSettings { project }
             | OpenTarget::Stats { project } => has_project(project),
-            OpenTarget::TaskDiff { task } => has_task(task),
+            OpenTarget::TaskDiff { task } | OpenTarget::Kept { task, .. } => has_task(task),
             OpenTarget::WorkspaceSettings { workspace }
             | OpenTarget::WorkspaceHistory { workspace }
             | OpenTarget::WorkspaceStats { workspace } => model.workspace(workspace).is_some(),
@@ -572,18 +576,25 @@ pub fn register(cx: &mut App) {
             path,
             preview,
             rev,
+            kept,
         } = info(ctx.state()).unwrap_or(FileInfo {
             project: ProjectId::default(),
             path: String::new(),
             preview: false,
             rev: None,
+            kept: None,
         });
-        let root = AppModel::global(cx)
-            .read(cx)
-            .project_root(project)
-            .unwrap_or_default();
+        let model = AppModel::global(cx).read(cx);
+        let root = match kept {
+            Some(task) => model.kept_dir(task),
+            None => model.project_root(project),
+        }
+        .unwrap_or_default();
         panel_handle(cx.new(|cx| {
-            let mut panel = CodePanel::new(project, root, path, rev, window, cx);
+            let mut panel = match kept {
+                Some(task) => CodePanel::kept(task, project, root, path, window, cx),
+                None => CodePanel::new(project, root, path, rev, window, cx),
+            };
             panel.set_preview(preview);
             panel
         }))
@@ -770,6 +781,7 @@ mod tests {
                 path: "a.rs".into(),
                 preview: false,
                 rev: None,
+                kept: None,
             },
         );
         let center = tabs(1, vec![leaf("board"), page(back), file]);

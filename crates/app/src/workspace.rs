@@ -549,6 +549,18 @@ impl Workspace {
                 let panel = cx.new(|cx| CodePanel::new(*p, root, path, rev, window, cx));
                 self.add_center(panel, project, window, cx)
             }
+            OpenTarget::Kept { task, path } => {
+                let model = self.model.read(cx);
+                let (Some(p), Some(dir)) = (
+                    model.task(*task).map(|t| t.project_id),
+                    model.kept_dir(*task),
+                ) else {
+                    return;
+                };
+                let (task, path) = (*task, path.clone());
+                let panel = cx.new(|cx| CodePanel::kept(task, p, dir, path, window, cx));
+                self.add_center(panel, project, window, cx)
+            }
             OpenTarget::History { project: p } => {
                 let p = *p;
                 let panel = cx.new(|cx| HistoryPanel::new(p, None, window, cx));
@@ -1099,7 +1111,9 @@ impl Workspace {
             | OpenTarget::Rebase { project, .. }
             | OpenTarget::ProjectSettings { project }
             | OpenTarget::Stats { project } => Some(*project),
-            OpenTarget::TaskDiff { task } => self.model.read(cx).task(*task).map(|t| t.project_id),
+            OpenTarget::TaskDiff { task } | OpenTarget::Kept { task, .. } => {
+                self.model.read(cx).task(*task).map(|t| t.project_id)
+            }
             OpenTarget::Board
             | OpenTarget::WorkspaceSettings { .. }
             | OpenTarget::WorkspaceHistory { .. }

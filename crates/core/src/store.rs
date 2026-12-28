@@ -36,6 +36,8 @@ pub struct Run {
 
 pub struct Store {
     conn: Mutex<rusqlite::Connection>,
+    /// The database's file; `None` in memory.
+    path: Option<PathBuf>,
 }
 
 /// Ordered migrations; entry `i` brings the schema to `user_version = i + 1`.
@@ -319,7 +321,15 @@ impl Store {
         }
         let conn = rusqlite::Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        Self::init(conn)
+        let mut store = Self::init(conn)?;
+        store.path = Some(std::path::absolute(path)?);
+        Ok(store)
+    }
+
+    /// The folder next to the database for the files Halyard keeps of tasks; `None` for a
+    /// database in memory.
+    pub fn kept_dir(&self) -> Option<PathBuf> {
+        Some(self.path.as_ref()?.with_file_name("kept"))
     }
 
     pub fn open_in_memory() -> StoreResult<Self> {
@@ -332,6 +342,7 @@ impl Store {
         Self::migrate(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            path: None,
         })
     }
 

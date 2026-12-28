@@ -109,6 +109,8 @@ pub struct ThreadPanel {
     open_groups: HashSet<usize>,
     /// The messages with the files they name turned into links, by item.
     links: LinkCache<usize, TaskState>,
+    /// The line about pictures that were not kept.
+    kept_note: Option<String>,
     scroll: ScrollHandle,
     input: Entity<InputState>,
     send_error: Option<String>,
@@ -159,6 +161,7 @@ impl ThreadPanel {
             seen: Default::default(),
             open_groups: Default::default(),
             links: Default::default(),
+            kept_note: None,
             scroll: ScrollHandle::new(),
             input: input.clone(),
             send_error: None,
@@ -171,6 +174,7 @@ impl ThreadPanel {
         this.scroll.scroll_to_bottom();
         this.sync_enabled(window, cx);
         this.relink(cx);
+        this.read_kept_note(cx);
         // While the agent works, the header's time counts up: redraw once a second.
         cx.spawn(async move |this, cx| {
             loop {
@@ -210,6 +214,7 @@ impl ThreadPanel {
                     ModelEvent::TaskChanged(t) if *t == this.task => {
                         this.sync_enabled(window, cx);
                         this.relink(cx);
+                        this.read_kept_note(cx);
                     }
                     _ => return,
                 }
@@ -237,7 +242,26 @@ impl ThreadPanel {
                 .map(|w| w.to_string_lossy().into_owned()),
             root: task.and_then(|t| model.project_root(t.project_id)),
             project: task.map(|t| t.project_id),
+            task: Some(self.task),
+            kept: model.kept_dir(self.task),
         }
+    }
+
+    /// Read which pictures of the task were not kept.
+    fn read_kept_note(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = AppModel::global(cx).read(cx).kept_dir(self.task) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let note = cx
+                .background_spawn(async move { orch_runtime::kept::note(&dir) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.kept_note = note;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Find the files named by messages that are complete and new, or were worked out in
@@ -1409,7 +1433,15 @@ impl Render for ThreadPanel {
             .gap_2()
             .px_3()
             .py_3()
-            .children(self.list(&own, &places, &theme, cx));
+            .children(self.list(&own, &places, &theme, cx))
+            .when_some(self.kept_note.clone(), |d, note| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(note),
+                )
+            });
 
         let red = theme.danger;
         let footer = div()

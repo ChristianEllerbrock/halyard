@@ -21,7 +21,7 @@ use gpui_kit::gpui::{
     InteractiveElement as _, IntoElement, ParentElement as _, PromptLevel, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Task, Window, div,
 };
-use orch_core::model::ProjectId;
+use orch_core::model::{ProjectId, TaskId};
 use std::path::PathBuf;
 
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
@@ -36,6 +36,9 @@ pub struct CodePanel {
     path: String,
     /// Shown as it was in this commit (`None`: the file on disk).
     rev: Option<String>,
+    /// A picture kept of this task: `root` is then the task's folder of them, and nothing
+    /// outside it is read.
+    kept: Option<TaskId>,
     editor: Entity<EditorState>,
     /// Shown instead of the editor (too large, binary, unreadable).
     message: Option<String>,
@@ -167,6 +170,14 @@ pub fn load(root: &std::path::Path, path: &str, rev: Option<&str>, seen: Option<
     }
 }
 
+/// A kept picture, if `path` stays inside the task's folder `dir`. Blocks.
+fn load_kept(dir: &std::path::Path, path: &str, seen: Option<&Stamp>) -> Loaded {
+    match orch_runtime::kept::resolve(dir, path) {
+        Some(file) => read_file(&file, path, seen),
+        None => Loaded::Message("Halyard has no kept copy of this file".into()),
+    }
+}
+
 pub fn is_markdown(path: &str) -> bool {
     language_for_path(path) == "markdown"
 }
@@ -219,6 +230,12 @@ pub fn language_for_path(path: &str) -> &'static str {
 
 impl CodePanel {
     pub fn target(&self) -> OpenTarget {
+        if let Some(task) = self.kept {
+            return OpenTarget::Kept {
+                task,
+                path: self.path.clone(),
+            };
+        }
         OpenTarget::File {
             project: self.project,
             path: self.path.clone(),
@@ -241,6 +258,30 @@ impl CodePanel {
         root: PathBuf,
         path: String,
         rev: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(project, root, path, rev, None, window, cx)
+    }
+
+    /// Show the picture `path` kept of `task` in its folder `dir`.
+    pub fn kept(
+        task: TaskId,
+        project: ProjectId,
+        dir: PathBuf,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(project, dir, path, None, Some(task), window, cx)
+    }
+
+    fn build(
+        project: ProjectId,
+        root: PathBuf,
+        path: String,
+        rev: Option<String>,
+        kept: Option<TaskId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -274,6 +315,7 @@ impl CodePanel {
             table: None,
             path,
             rev,
+            kept,
             editor,
             message: None,
             loaded: false,
@@ -351,12 +393,17 @@ impl CodePanel {
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (root, path, rev) = (self.root.clone(), self.path.clone(), self.rev.clone());
         let name = path.clone();
+        let kept = self.kept.is_some();
         let seen = self.stamp.clone();
         self.load_task = Some(cx.spawn_in(window, async move |this, cx| {
             let (loaded, table) = cx
                 .background_executor()
                 .spawn(async move {
-                    let loaded = load(&root, &path, rev.as_deref(), seen.as_ref());
+                    let loaded = if kept {
+                        load_kept(&root, &path, seen.as_ref())
+                    } else {
+                        load(&root, &path, rev.as_deref(), seen.as_ref())
+                    };
                     let table = match &loaded {
                         Loaded::Text(text) => Table::parse(&name, text),
                         _ => None,
@@ -419,6 +466,7 @@ impl gpui_kit::base::dock::Panel for CodePanel {
                 path: self.path.clone(),
                 preview: self.preview,
                 rev: self.rev.clone(),
+                kept: self.kept,
             },
         )
     }
@@ -508,6 +556,9 @@ impl Render for CodePanel {
                                 None => self.path.clone(),
                             }),
                     )
+                    .when(self.kept.is_some(), |d| {
+                        d.child(div().flex_none().child("Kept copy"))
+                    })
                     .when_some(view, |d, view| {
                         d.child(div().flex_none().child(view.read(cx).info()))
                     }),

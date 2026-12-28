@@ -3,7 +3,7 @@
 //! tab, and nothing else happens.
 
 use crate::file_links::{LinkCache, Places, is_web};
-use crate::state::{AppModel, OpenTarget};
+use crate::state::AppModel;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::gpui::{AppContext as _, ClickEvent, Context, ElementId, MouseButton, SharedString};
@@ -29,13 +29,10 @@ pub fn markdown(
             }
             if is_web(url) {
                 cx.open_url(url);
-            } else if let (Some(project), Some(path)) = (clicked.project, clicked.link_target(url))
+            } else if let Some(target) = clicked
+                .link_target(url)
+                .and_then(|lead| clicked.opens(lead))
             {
-                let target = OpenTarget::File {
-                    project,
-                    path,
-                    rev: None,
-                };
                 AppModel::global(cx).update(cx, |m, cx| m.open(target, cx));
             }
         })

@@ -1849,3 +1849,122 @@ fn a_project_with_one_repository_in_a_workspace_is_not_grown_as_a_bare_repositor
     assert!(err.to_string().contains("the project shop"), "{err}");
     assert_eq!(rt.workspaces(), [solo]);
 }
+
+const PNG: &str = r"\211PNG\r\n\032\n";
+
+/// A runtime with a database on disk, so that pictures are kept, and a project that ignores
+/// `Logs/`.
+fn setup_keeping(agents: Vec<AgentSpec>) -> (Arc<Runtime>, Project, PathBuf) {
+    let db = tmpdir("db").join("halyard.db");
+    let store = Arc::new(Store::open(&db).unwrap());
+    let rt = Runtime::new(store, EventBus::default(), agents);
+    let root = repo();
+    fs::write(root.join(".gitignore"), "Logs/\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "ignore"]);
+    let p = rt
+        .add_project(Project {
+            id: ProjectId::new(),
+            name: "demo".into(),
+            root,
+            orchestrator_agent: "claude".into(),
+            created_at: chrono::Utc::now(),
+        })
+        .unwrap();
+    (rt, p, db)
+}
+
+/// Makes screenshots and reports them; a follow-up "again" changes one and adds one.
+fn photographer() -> AgentSpec {
+    let body = r#"
+pic() { mkdir -p "$(dirname "$1")"; printf 'PNG_MAGIC%s' "$2" > "$1"; }
+report() {
+  printf '{"type":"result","subtype":"success","is_error":false,"result":"%s"}\n' "$1"
+  exit 0
+}
+if [ "$PROMPT" = again ]; then
+  pic Logs/Seaplane/compare-old.png second
+  pic Logs/Seaplane/later.png x
+  report "Changed: Logs/Seaplane/compare-old.png and Logs/Seaplane/later.png"
+fi
+for n in compare-old game-flight close-nose close-tail cockpit-seat unnamed; do
+  pic "Logs/Seaplane/$n.png" first
+done
+pic docs/committed.png x
+printf 'text' > Logs/Seaplane/close-notes.png
+report "All are in $PWD/Logs/Seaplane/:\nOld and new: compare-old.png\nIn the game: game-flight.png\nThe rest: the other close-* and cockpit-* pictures\nAlso docs/committed.png"
+"#
+    .replace("PNG_MAGIC", PNG);
+    fake_agent("photographer", &body, true)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pictures_git_does_not_have_outlive_the_worktree() {
+    let (rt, p, db) = setup_keeping(vec![photographer()]);
+    let t = rt
+        .create_task(p.id, new_task("photographer", "shoot", vec![]))
+        .unwrap();
+    rt.start_task(t.id).unwrap();
+    let t = rt.wait_for(&[t.id], WAIT).await.unwrap().remove(0);
+    assert_eq!(t.state, TaskState::Review, "error: {:?}", t.error);
+    let kept = db.with_file_name("kept").join(t.id.to_string());
+    assert_eq!(rt.kept_dir(t.id), Some(kept.clone()));
+    let files = |dir: &Path| {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let first = [
+        "close-nose.png",
+        "close-tail.png",
+        "cockpit-seat.png",
+        "compare-old.png",
+        "game-flight.png",
+    ];
+    // Kept as soon as the task is in review.
+    assert_eq!(files(&kept.join("Logs/Seaplane")), first);
+    assert!(!kept.join("docs").exists(), "git has that one");
+
+    rt.send_message(t.id, "again".into()).unwrap();
+    let t = rt.wait_for(&[t.id], WAIT).await.unwrap().remove(0);
+    assert_eq!(t.state, TaskState::Review, "error: {:?}", t.error);
+    let wt = t.worktree.clone().unwrap();
+    assert!(matches!(
+        rt.merge_task(t.id).unwrap(),
+        MergeOutcome::Merged { .. }
+    ));
+    assert!(!wt.exists());
+    assert!(p.root.join("docs/committed.png").exists());
+    assert_eq!(files(&kept.join("Logs/Seaplane")).len(), 6);
+    let read = |name: &str| fs::read(kept.join("Logs/Seaplane").join(name)).unwrap();
+    assert!(read("compare-old.png").ends_with(b"second"));
+    assert!(read("game-flight.png").ends_with(b"first"));
+
+    // Removing the project removes the copies, also without cleaning up in git.
+    rt.remove_project(p.id, false).unwrap();
+    assert!(!kept.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kept_pictures_stay_after_a_cancel_and_go_with_their_task() {
+    let (rt, p, db) = setup_keeping(vec![photographer()]);
+    let t = rt
+        .create_task(p.id, new_task("photographer", "shoot", vec![]))
+        .unwrap();
+    rt.start_task(t.id).unwrap();
+    rt.wait_for(&[t.id], WAIT).await.unwrap();
+    rt.cancel_task(t.id).unwrap();
+    let base = db.with_file_name("kept");
+    let kept = base.join(t.id.to_string());
+    let orphan = base.join(TaskId::new().to_string());
+    fs::create_dir_all(&orphan).unwrap();
+    // The next start.
+    let store = Arc::new(Store::open(&db).unwrap());
+    let next = Runtime::new(store, EventBus::default(), vec![]);
+    next.recover(&db.with_file_name("run")).unwrap();
+    assert!(kept.join("Logs/Seaplane/compare-old.png").exists());
+    assert!(!orphan.exists());
+}

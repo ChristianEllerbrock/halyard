@@ -435,6 +435,8 @@ impl InspectorPanel {
                     .map(|w| w.to_string_lossy().into_owned()),
                 root: self.model.read(cx).project_root(task.project_id),
                 project: Some(task.project_id),
+                task: Some(id),
+                kept: self.model.read(cx).kept_dir(id),
             };
             if self.links.want(id, &r, task.state) {
                 let jobs = vec![(id, r.clone())];

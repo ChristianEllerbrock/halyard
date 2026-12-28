@@ -33,6 +33,8 @@ impl Project {
             worktree: Some(self.worktree.to_string_lossy().into_owned()),
             root: Some(self.root.clone()),
             project: None,
+            task: None,
+            kept: None,
         }
     }
 
@@ -47,6 +49,10 @@ impl Project {
             literal(shown)
         )
     }
+}
+
+fn in_project(rel: &str) -> Option<Lead> {
+    Some(Lead::Project(rel.to_string()))
 }
 
 /// A plain word as a link's text: the temporary folder's name may hold "_".
@@ -122,8 +128,8 @@ fn line_numbers() {
         );
     }
     assert_eq!(
-        p.places().link_target("src/main.rs:12").as_deref(),
-        Some(".halyard/worktrees/e2598e65/src/main.rs")
+        p.places().link_target("src/main.rs:12"),
+        in_project(".halyard/worktrees/e2598e65/src/main.rs")
     );
     assert_eq!(without_line("a:b"), None);
 }
@@ -178,8 +184,8 @@ fn leaves_code_blocks_links_and_urls() {
     }
     // An existing link to a file still opens it.
     assert_eq!(
-        p.places().link_target("docs/a.txt").as_deref(),
-        Some(".halyard/worktrees/e2598e65/docs/a.txt")
+        p.places().link_target("docs/a.txt"),
+        in_project(".halyard/worktrees/e2598e65/docs/a.txt")
     );
     // "!" before a name must not make a picture of it.
     assert_eq!(
@@ -199,8 +205,8 @@ fn spaces_brackets_and_underscores() {
     );
     let url = linked.split("](").nth(1).unwrap().trim_end_matches(')');
     assert_eq!(
-        p.places().link_target(url).as_deref(),
-        Some(".halyard/worktrees/e2598e65/My Shots/shot 1 (b).png")
+        p.places().link_target(url),
+        in_project(".halyard/worktrees/e2598e65/My Shots/shot 1 (b).png")
     );
     assert_eq!(
         p.linkify("a_b_c.txt and a\\_b\\_c.txt").unwrap(),
@@ -243,9 +249,8 @@ fn a_merged_task_opens_the_projects_copy() {
     // A link made before the merge still works.
     assert_eq!(
         p.places()
-            .link_target("halyard-file:.halyard/worktrees/e2598e65/Logs/a.png")
-            .as_deref(),
-        Some("Logs/a.png")
+            .link_target("halyard-file:.halyard/worktrees/e2598e65/Logs/a.png"),
+        in_project("Logs/a.png")
     );
     // Tool lines open the same copy, also a file that is gone altogether.
     let places = Places {
@@ -268,4 +273,94 @@ fn a_cache_entry_counts_for_its_text_and_state() {
     assert_eq!(cache.shown(0, "a"), "[a](x)");
     assert_eq!(cache.shown(0, "ab"), "ab");
     assert!(cache.want(0, "a", 2));
+}
+
+#[test]
+fn a_kept_picture_comes_after_the_worktree_and_the_project() {
+    let p = Project::new(&["Logs/Seaplane/close-nose.png"]);
+    let store = tempfile::tempdir().unwrap();
+    let kept = store.path().canonicalize().unwrap().join("task");
+    fs::create_dir_all(kept.join("Logs/Seaplane")).unwrap();
+    for name in ["close-nose.png", "close-tail.png"] {
+        fs::write(kept.join("Logs/Seaplane").join(name), "x").unwrap();
+    }
+    let task = TaskId::new();
+    let places = Places {
+        project: Some(ProjectId::new()),
+        task: Some(task),
+        kept: Some(kept.clone()),
+        ..p.places()
+    };
+    let nose = "halyard-file:.halyard/worktrees/e2598e65/Logs/Seaplane/close-nose.png";
+    let in_worktree = ".halyard/worktrees/e2598e65/Logs/Seaplane/close-nose.png";
+    assert_eq!(places.link_target(nose), in_project(in_worktree));
+
+    // Merged: the worktree is gone.
+    fs::remove_dir_all(&p.worktree).unwrap();
+    let merged = Places {
+        worktree: None,
+        ..places.clone()
+    };
+    let lead = |name: &str| Some(Lead::Kept(format!("Logs/Seaplane/{name}")));
+    assert_eq!(merged.link_target(nose), lead("close-nose.png"));
+    let folder = p.worktree.join("Logs/Seaplane");
+    let text = format!("All are in {}/:\nclose-tail.png", folder.display());
+    let linked = merged.linkify(&text).unwrap();
+    assert!(
+        linked.contains("[close-tail.png](halyard-file:Logs/Seaplane/close-tail.png)"),
+        "{linked}"
+    );
+    let url = "halyard-file:Logs/Seaplane/close-tail.png";
+    assert_eq!(merged.link_target(url), lead("close-tail.png"));
+    assert_eq!(
+        merged.tooltip(url),
+        format!(
+            "Kept by Halyard: {}",
+            kept.join("Logs/Seaplane/close-tail.png").display()
+        )
+    );
+    assert_eq!(
+        merged.open_target(&folder.join("close-tail.png").display().to_string()),
+        Some(OpenTarget::Kept {
+            task,
+            path: "Logs/Seaplane/close-tail.png".into()
+        })
+    );
+    // The project's own copy goes before the kept one.
+    fs::create_dir_all(p.root.join("Logs/Seaplane")).unwrap();
+    fs::write(p.root.join("Logs/Seaplane/close-nose.png"), "x").unwrap();
+    assert_eq!(
+        merged.link_target(nose),
+        in_project("Logs/Seaplane/close-nose.png")
+    );
+}
+
+#[test]
+fn nothing_outside_the_kept_folder() {
+    let p = Project::new(&[]);
+    let store = tempfile::tempdir().unwrap();
+    let base = store.path().canonicalize().unwrap();
+    let kept = base.join("task");
+    fs::create_dir_all(&kept).unwrap();
+    fs::write(base.join("halyard.db"), "x").unwrap();
+    fs::write(kept.join(".halyard-left-out.json"), "{}").unwrap();
+    std::os::unix::fs::symlink(base.join("halyard.db"), kept.join("db.png")).unwrap();
+    let places = Places {
+        kept: Some(kept.clone()),
+        ..p.places()
+    };
+    let abs = base.join("halyard.db").display().to_string();
+    for url in [
+        "halyard-file:../halyard.db",
+        "halyard-file:%2E%2E/halyard.db",
+        "halyard-file:db.png",
+        "halyard-file:.halyard-left-out.json",
+        "../halyard.db",
+        &abs,
+    ] {
+        assert_eq!(places.link_target(url), None, "{url}");
+    }
+    assert_eq!(places.linkify("`db.png` and ../halyard.db"), None);
+    assert_eq!(kept::resolve(&kept, "../halyard.db"), None);
+    assert_eq!(kept::resolve(&kept, &abs), None);
 }
