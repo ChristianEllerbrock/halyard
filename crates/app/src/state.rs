@@ -2632,7 +2632,6 @@ mod tests {
         assert!(matches!(two, Some(Subject::Workspace { .. })));
     }
 
-    /// Tasks without an orchestrator's word on them.
     #[test]
     fn a_displayed_task_tab_selects_its_task() {
         let (project, elsewhere) = (ProjectId::new(), ProjectId::new());
@@ -2684,6 +2683,7 @@ mod tests {
         }
     }
 
+    /// Tasks without an orchestrator's word on them.
     fn plain(lanes: &[Lane]) -> impl Iterator<Item = (Lane, Option<Review>)> {
         lanes.iter().map(|l| (*l, None))
     }
