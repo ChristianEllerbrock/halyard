@@ -1,13 +1,13 @@
 //! Center tab "Project settings": the one page of a project, whether it has one repository or
 //! several (a `Workspace` inside). Its name, repositories, then what holds for all of them:
-//! code or research, which AIs take its tasks, credentials, the wrap-up, how tasks are merged,
+//! code or research, which AIs take its tasks, how tasks are merged, credentials, the wrap-up,
 //! and removing it.
 
 use crate::panels::credentials::CredentialsSection;
 use crate::panels::scope_settings::{Part, ScopeSettings};
+use crate::panels::settings_ui as ui;
 use crate::panels::wrap_up::WrapUpSection;
 use crate::state::{AppModel, CenterView, ModelEvent, OpenTarget};
-use crate::zoom::zpx;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
@@ -15,11 +15,10 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, Window, div,
 };
 use orch_core::model::{ProjectId, Scope};
 
@@ -118,59 +117,70 @@ impl ProjectSettingsPanel {
     /// and "Add repository…".
     fn repositories(&self, cx: &App) -> Div {
         let theme = cx.theme().clone();
-        let muted = theme.muted_foreground;
         let m = self.model.read(cx);
         let repositories = m.repositories(self.scope);
         let several = repositories.len() > 1;
         let scope = self.scope;
 
-        let mut list = div().flex().flex_col().gap_2();
+        let mut rows = Vec::new();
         for (ix, (project, name)) in repositories.into_iter().enumerate() {
             let path = m
                 .project_root(project)
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
-            list = list.child(repository_row(
+            rows.push(repository_row(
                 ix, scope, project, name, path, several, &theme,
             ));
         }
         let about = if several {
-            "One orchestrator works on these repositories together. Each task belongs to one of \
-             them and is merged there; its agent can read the others. A task that depends on one \
-             in another repository starts when that one is merged. A running orchestrator is told \
-             about a repository you add when it next starts."
+            "Each task belongs to one of them and is merged there; its agent can read the others. \
+             A task that depends on one in another repository starts when that one is merged. A \
+             running orchestrator is told about a repository you add when it next starts."
         } else {
             "Add a repository to have one orchestrator work on several that belong together."
         };
-        list.child(
-            div().flex().flex_row().child(
-                Button::new("add-repository")
-                    .small()
-                    .outline()
-                    .icon(IconName::FolderPlus)
-                    .label("Add repository\u{2026}")
-                    .on_click(move |_, window, cx| {
-                        crate::workspace_dialogs::ask_add(scope, window, cx)
-                    }),
-            ),
+        rows.push(
+            ui::block()
+                .child(
+                    div().flex().flex_row().child(
+                        Button::new("add-repository")
+                            .small()
+                            .outline()
+                            .icon(IconName::FolderPlus)
+                            .label("Add repository\u{2026}")
+                            .on_click(move |_, window, cx| {
+                                crate::workspace_dialogs::ask_add(scope, window, cx)
+                            }),
+                    ),
+                )
+                .child(ui::explanation(about, &theme)),
+        );
+        ui::section(
+            "Repositories",
+            several.then_some("One orchestrator works on these repositories together."),
+            ui::card(rows, &theme),
+            &theme,
         )
-        .child(div().text_sm().text_color(muted).child(about))
     }
 
     /// Removing the project; one with several repositories can also be split into one
     /// project per repository.
     fn removal(&self, cx: &App) -> Div {
+        let theme = cx.theme().clone();
         let scope = self.scope;
-        let remove = Button::new("remove-project")
-            .small()
-            .outline()
-            .label("Remove project\u{2026}")
-            .on_click(move |_, _, cx| {
-                AppModel::global(cx)
-                    .update(cx, |_, cx| cx.emit(ModelEvent::AskRemoveProject(scope)));
-            });
-        let split = match scope {
-            Scope::Workspace(id) if self.model.read(cx).several(scope) => Some(
+        let mut rows = Vec::new();
+        if let Scope::Workspace(id) = scope
+            && self.model.read(cx).several(scope)
+        {
+            rows.push(ui::row(
+                ui::label(
+                    "Split into single projects",
+                    Some(
+                        "Every repository becomes a project of its own. Tasks and files stay; \
+                         this project's settings, handoff note and wrap-up text are deleted.",
+                    ),
+                    &theme,
+                ),
                 Button::new("split-project")
                     .small()
                     .outline()
@@ -178,15 +188,29 @@ impl ProjectSettingsPanel {
                     .on_click(move |_, window, cx| {
                         crate::workspace_dialogs::ask_split(id, window, cx)
                     }),
+            ));
+        }
+        rows.push(ui::row(
+            ui::label(
+                "Remove from Halyard",
+                Some(
+                    "Deletes the project's tasks and threads in Halyard. Your folders and files \
+                     stay. A dialog asks first.",
+                ),
+                &theme,
             ),
-            _ => None,
-        };
-        div()
-            .flex()
-            .flex_row()
-            .gap_2()
-            .child(remove)
-            .children(split)
+            Button::new("remove-project")
+                .small()
+                .danger()
+                .outline()
+                .label("Remove project\u{2026}")
+                .on_click(move |_, _, cx| {
+                    AppModel::global(cx)
+                        .update(cx, |_, cx| cx.emit(ModelEvent::AskRemoveProject(scope)));
+                }),
+        ));
+        let card = ui::card(rows, &theme).border_color(theme.danger.opacity(0.45));
+        ui::section("Remove project", None, card, &theme)
     }
 }
 
@@ -198,15 +222,16 @@ fn repository_row(
     path: String,
     several: bool,
     theme: &gpui_kit::component::Theme,
-) -> impl IntoElement + use<> {
-    let muted = theme.muted_foreground;
+) -> Div {
     let label = if several && ix == 0 {
         format!("{name} (orchestrator starts here)")
     } else {
         name.clone()
     };
-    let remove = match scope {
-        Scope::Workspace(id) if several => Some(
+    let text = ui::label_mono(label, path, theme);
+    match scope {
+        Scope::Workspace(id) if several => ui::row(
+            text,
             Button::new(("remove-repository", ix))
                 .small()
                 .ghost()
@@ -218,28 +243,8 @@ fn repository_row(
                     crate::workspace_dialogs::ask_remove_repository(id, project, window, cx)
                 }),
         ),
-        _ => None,
-    };
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(div().text_sm().child(label))
-                .child(
-                    div()
-                        .truncate()
-                        .text_xs()
-                        .text_color(muted)
-                        .font_family(theme.mono_font_family.clone())
-                        .child(path),
-                ),
-        )
-        .children(remove)
+        _ => ui::block().child(text),
+    }
 }
 
 impl gpui_kit::base::dock::Panel for ProjectSettingsPanel {
@@ -295,52 +300,37 @@ impl Focusable for ProjectSettingsPanel {
 impl Render for ProjectSettingsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let muted = theme.muted_foreground;
-        let root = div()
-            .id("project-settings")
-            .size_full()
+        let root = ui::page("project-settings")
             .bg(theme.background)
-            .overflow_y_scroll()
             .track_focus(&self.focus_handle);
-        if self.model.read(cx).scope_name(self.scope).is_none() {
+        let Some(name) = self.model.read(cx).scope_name(self.scope) else {
             return root.child(
-                div()
-                    .p_6()
-                    .text_sm()
-                    .text_color(muted)
+                ui::column()
+                    .text_color(theme.muted_foreground)
                     .child("This project was removed."),
             );
-        }
-        let section = |title: &'static str| div().pt_2().text_xs().text_color(muted).child(title);
+        };
         let page = &self.page;
+        let mut name_row = ui::block().child(Input::new(&page.name));
+        if let Some(e) = &page.error {
+            name_row = name_row.child(ui::error(e.clone(), &theme));
+        }
 
         root.child(
-            div()
-                .max_w(zpx(640.))
-                .p_6()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child("Project settings"),
-                )
-                .when_some(page.error.clone(), |d, e| {
-                    d.child(div().text_sm().text_color(theme.danger).child(e))
-                })
-                .child(section("NAME"))
-                .child(Input::new(&page.name))
-                .child(section("REPOSITORIES"))
+            ui::column()
+                .child(ui::title("Project settings", Some(name.into()), &theme))
+                .child(ui::section(
+                    "Name",
+                    None,
+                    ui::card([name_row], &theme),
+                    &theme,
+                ))
                 .child(self.repositories(cx))
                 .child(page.work.clone())
                 .child(page.workers.clone())
+                .child(page.merging.clone())
                 .child(page.credentials.clone())
                 .child(page.wrap_up.clone())
-                .child(page.merging.clone())
-                .child(section("REMOVE"))
                 .child(self.removal(cx)),
         )
     }

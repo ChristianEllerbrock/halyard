@@ -2,6 +2,7 @@
 //! orchestrator? connect/disconnect them).
 //! The orchestrator agent is chosen on the toolbar's Start orchestrator button.
 
+use crate::panels::settings_ui as ui;
 use crate::state::{AppModel, ModelEvent};
 use crate::zoom::zpx;
 use gpui_kit::component::ActiveTheme as _;
@@ -12,9 +13,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div,
+    App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Window, div,
 };
 use orch_agents::mcp_link::McpLink;
 use orch_agents::models::Models;
@@ -164,26 +164,26 @@ impl SettingsPanel {
         cx.notify();
     }
 
-    /// The AI's model menus: its default model, and the models for tasks by
+    /// The rows of the AI's model menus: its default model, and the models for tasks by
     /// difficulty.
-    fn model_rows(&self, agent: &AgentSpec, theme: &Theme, cx: &mut Context<Self>) -> Div {
-        let mut col = div().flex().flex_col().gap_1().pt_1();
-        for slot in [
+    fn model_rows(&self, agent: &AgentSpec, theme: &Theme, cx: &mut Context<Self>) -> Vec<Div> {
+        let mut rows: Vec<Div> = [
             None,
             Some(Difficulty::Hard),
             Some(Difficulty::Medium),
             Some(Difficulty::Easy),
-        ] {
-            col = col.child(self.model_row(agent, slot, theme, cx));
-        }
+        ]
+        .into_iter()
+        .map(|slot| self.model_row(agent, slot, theme, cx))
+        .collect();
         if let Some(e) = self
             .cards
             .get(&agent.name)
             .and_then(|c| c.model_error.clone())
         {
-            col = col.child(div().text_sm().text_color(theme.red).child(e));
+            rows.push(ui::block().child(ui::error(e, theme)));
         }
-        col
+        rows
     }
 
     /// One model setting (`slot`: the default model, or the one for tasks of a difficulty) with
@@ -230,29 +230,16 @@ impl SettingsPanel {
             Some(name) => m.model_label(&agent.name, name),
             None => unset.into(),
         };
-        let mut row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .child(div().w(zpx(110.)).text_sm().child(title));
-        match card.and_then(|c| c.models.as_ref()) {
-            None => {
-                row = row.child(
-                    div()
-                        .text_sm()
-                        .text_color(muted)
-                        .child(format!("{label} \u{b7} loading models\u{2026}")),
-                );
-            }
-            Some(Err(e)) => {
-                row = row.child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.red)
-                        .child(format!("Cannot read the models: {e}")),
-                );
-            }
+        let mut note = None;
+        let control = match card.and_then(|c| c.models.as_ref()) {
+            None => div()
+                .text_color(muted)
+                .child(format!("{label} \u{b7} loading models\u{2026}"))
+                .into_any_element(),
+            Some(Err(e)) => div()
+                .text_color(theme.red)
+                .child(format!("Cannot read the models: {e}"))
+                .into_any_element(),
             Some(Ok(models)) => {
                 let names: Vec<(String, String)> = models
                     .names
@@ -261,46 +248,45 @@ impl SettingsPanel {
                     .collect();
                 let this = cx.entity().downgrade();
                 let name = agent.name.clone();
-                row = row.child(
-                    Button::new(model_menu_id(&agent.name, slot))
-                        .small()
-                        .outline()
-                        .label(label)
-                        .dropdown_caret(true)
-                        .tooltip(tip)
-                        .dropdown_menu(move |mut menu, _, _| {
-                            let named = names.iter().cloned();
-                            let options = std::iter::once((None, unset.to_string()))
-                                .chain(named.map(|(name, text)| (Some(name), text)));
-                            for (option, text) in options {
-                                let (this, name) = (this.clone(), name.clone());
-                                menu = menu.item(
-                                    PopupMenuItem::new(text)
-                                        .checked(option == current)
-                                        .on_click(move |_, _, cx| {
-                                            let option = option.clone();
-                                            let _ = this.update(cx, |this, cx| {
-                                                this.set_model(&name, slot, option, cx)
-                                            });
-                                        }),
-                                );
-                            }
-                            menu
-                        }),
-                );
-                if let Some(why) = &models.unknown
-                    && slot.is_none()
-                {
-                    row = row.child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("(model list unavailable: {why})")),
-                    );
+                if slot.is_none() {
+                    note = models
+                        .unknown
+                        .as_ref()
+                        .map(|why| format!("(model list unavailable: {why})"));
                 }
+                Button::new(model_menu_id(&agent.name, slot))
+                    .small()
+                    .outline()
+                    .label(label)
+                    .dropdown_caret(true)
+                    .tooltip(tip)
+                    .dropdown_menu(move |mut menu, _, _| {
+                        let named = names.iter().cloned();
+                        let options = std::iter::once((None, unset.to_string()))
+                            .chain(named.map(|(name, text)| (Some(name), text)));
+                        for (option, text) in options {
+                            let (this, name) = (this.clone(), name.clone());
+                            menu = menu.item(
+                                PopupMenuItem::new(text)
+                                    .checked(option == current)
+                                    .on_click(move |_, _, cx| {
+                                        let option = option.clone();
+                                        let _ = this.update(cx, |this, cx| {
+                                            this.set_model(&name, slot, option, cx)
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    })
+                    .into_any_element()
             }
+        };
+        let mut text = ui::label(title, None, theme);
+        if let Some(note) = note {
+            text = text.child(ui::explanation(note, theme));
         }
-        row
+        ui::row(text, control).py(zpx(8.))
     }
 
     fn ask(&mut self, agent: &AgentSpec, action: Action, cx: &mut Context<Self>) {
@@ -393,14 +379,17 @@ fn kind_label(kind: AgentKind) -> &'static str {
     }
 }
 
-fn section_title(text: String, color: Hsla) -> Div {
-    div()
-        .px_2()
-        .pt_3()
-        .pb_1()
-        .text_xs()
-        .text_color(color)
-        .child(text)
+/// What the AI is, in one line: its description, with the kind before it unless the
+/// description names that already.
+fn subtitle(kind: AgentKind, description: &str) -> String {
+    let kind = kind_label(kind);
+    if description.is_empty() {
+        kind.into()
+    } else if description.to_lowercase().contains(&kind.to_lowercase()) {
+        description.into()
+    } else {
+        format!("{kind} \u{b7} {description}")
+    }
 }
 
 impl Focusable for SettingsPanel {
@@ -421,15 +410,7 @@ impl Render for SettingsPanel {
         };
         let agents = self.model.read(cx).agents();
 
-        let mut col = div()
-            .w_full()
-            .max_w(zpx(720.))
-            .flex_none()
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(section_title("AIs".into(), muted));
+        let mut col = ui::column().child(ui::title("AIs", None, &theme));
 
         for (ix, agent) in agents.iter().enumerate() {
             let card = self.cards.get(&agent.name);
@@ -449,51 +430,55 @@ impl Render for SettingsPanel {
                 }
             };
 
-            let mut el = div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p_3()
-                .rounded_md()
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.sidebar)
+            // A status too long to stand beside the name wraps to a line of its own.
+            let header = ui::block()
+                .flex_row()
+                .flex_wrap()
+                .items_start()
+                .justify_between()
+                .gap_x(zpx(16.))
                 .child(
                     div()
                         .flex()
-                        .items_baseline()
-                        .gap_2()
+                        .flex_col()
+                        .gap(zpx(2.))
+                        .flex_1()
+                        .min_w(zpx(240.))
                         .child(
                             div()
-                                .font_weight(gpui_kit::gpui::FontWeight::SEMIBOLD)
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .child(agent.name.clone()),
                         )
-                        .child(div().text_color(muted).child(kind_label(agent.kind)))
-                        .child(div().text_color(muted).child(mode)),
-                );
-            if !agent.description.is_empty() {
-                el = el.child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(agent.description.clone()),
-                );
-            }
-            el = el
+                        .child(
+                            div()
+                                .text_color(muted)
+                                .child(subtitle(agent.kind, &agent.description)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .font_family(theme.mono_font_family.clone())
+                                .child(format!("{} \u{b7} {mode}", agent.command)),
+                        ),
+                )
                 .child(
                     div()
+                        .min_w_0()
+                        .max_w_full()
                         .text_xs()
-                        .text_color(muted)
-                        .font_family(theme.mono_font_family.clone())
-                        .child(agent.command.clone()),
-                )
-                .child(div().text_sm().text_color(status_color).child(status))
-                .child(self.model_rows(agent, &theme, cx));
+                        .text_color(status_color)
+                        .child(status),
+                );
+            let mut rows = vec![header];
+            rows.extend(self.model_rows(agent, &theme, cx));
 
+            // The outcome of the last command, the buttons and the confirm box.
+            let mut actions = Vec::new();
             if let Some((text, ok)) = card.and_then(|c| c.result.clone()) {
-                el = el.child(
+                actions.push(
                     div()
-                        .text_sm()
                         .text_color(if ok { muted } else { theme.red })
                         .child(text),
                 );
@@ -507,7 +492,7 @@ impl Render for SettingsPanel {
                 _ => (false, false, false),
             };
             if (can_connect || can_reconnect || can_disconnect) && confirm.is_none() {
-                let mut row = div().flex().gap_2().pt_1();
+                let mut row = div().flex().gap_2();
                 if can_connect || can_reconnect {
                     let a = agent.clone();
                     row = row.child(
@@ -534,7 +519,7 @@ impl Render for SettingsPanel {
                             })),
                     );
                 }
-                el = el.child(row);
+                actions.push(row);
             }
 
             // Confirm box.
@@ -553,11 +538,11 @@ impl Render for SettingsPanel {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .mt_1()
                     .p_2()
                     .rounded_md()
                     .border_1()
                     .border_color(theme.border)
+                    .bg(theme.background)
                     .child(div().text_sm().child(intro))
                     .child(
                         div()
@@ -605,21 +590,16 @@ impl Render for SettingsPanel {
                             d.child(div().text_color(muted).child("Running\u{2026}"))
                         }),
                 );
-                el = el.child(b);
+                actions.push(b);
             }
-            col = col.child(el);
+            if !actions.is_empty() {
+                rows.push(ui::block().children(actions));
+            }
+            col = col.child(ui::card(rows, &theme));
         }
 
-        div()
-            .id("settings-panel")
-            .size_full()
-            .bg(theme.background)
-            .overflow_y_scroll()
-            .text_sm()
+        ui::page("settings-panel")
             .text_color(theme.foreground)
-            .flex()
-            .flex_col()
-            .items_center()
             .child(col)
     }
 }
@@ -637,6 +617,20 @@ mod tests {
         ];
         assert_eq!(shell_join(&cmd), "grok mcp '/Applications/My App/halyard'");
         assert_eq!(shell_join(&[]), "");
+    }
+
+    #[test]
+    fn subtitles_name_the_kind_once() {
+        assert_eq!(
+            subtitle(AgentKind::Claude, "Claude Code (Anthropic)"),
+            "Claude Code (Anthropic)"
+        );
+        assert_eq!(subtitle(AgentKind::Grok, "Grok Build"), "Grok Build");
+        assert_eq!(
+            subtitle(AgentKind::Agy, "Google"),
+            "Antigravity \u{b7} Google"
+        );
+        assert_eq!(subtitle(AgentKind::Copilot, ""), "GitHub Copilot");
     }
 
     #[test]

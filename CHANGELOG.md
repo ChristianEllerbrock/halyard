@@ -10,6 +10,7 @@ What changed for the people who use Halyard, newest build first. New entries go 
 - **Read what will run:** the tab of a task that has not run yet shows its description.
 - **Numbers on diff tabs:** a task's diff tab now shows the task's number.
 - **A clearer Inspector:** a task's state, error and buttons now stand at the top, the size of its diff below them, and details and result are folded away. The diff itself opens with "Open diff" only.
+- **Easier settings:** Project settings and the Settings dialog share a new look, with clearly separated sections in cards and each control beside its explanation. The last handoff note is now folded.
 
 ## Build 24 (2026-12-28)
 

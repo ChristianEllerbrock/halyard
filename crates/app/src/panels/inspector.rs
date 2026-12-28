@@ -4,19 +4,17 @@ use super::commit_details::CommitDetailsView;
 use super::linked;
 use crate::file_links::{LinkCache, Places};
 use crate::format::{fmt_tokens, state_label};
+use crate::panels::fold::fold_header;
 use crate::state::{AppModel, ModelEvent, OpenTarget};
 use chrono::{DateTime, Utc};
-use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::Theme;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
 use gpui_kit::gpui::{
-    App, AppContext as _, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
-    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Stateful,
+    App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use orch_core::model::{AgentMode, TaskId, TaskState};
@@ -192,28 +190,6 @@ fn size_line(stat: &[DiffStat]) -> String {
             sum(|f| f.removed)
         ),
     }
-}
-
-/// The clickable line over a folded section.
-fn fold_header(id: &'static str, label: &'static str, open: bool, theme: &Theme) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_1()
-        .text_sm()
-        .cursor_pointer()
-        .child(
-            Icon::new(if open {
-                IconName::ChevronDown
-            } else {
-                IconName::ChevronRight
-            })
-            .xsmall()
-            .text_color(theme.muted_foreground),
-        )
-        .child(label)
 }
 
 fn field(label: &'static str, value: impl IntoElement, muted: Hsla) -> gpui_kit::gpui::Div {
