@@ -3,7 +3,7 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
-## Next build
+## Build 24 (2026-12-28)
 
 - **Held tasks stay held:** a task the orchestrator creates without starting it no longer starts by itself when other work finishes; start it with "Start" in the Inspector, or ask the orchestrator to.
 - **No false "could not start":** a task no longer shows this error when two things start it at once, and tasks that start at the same moment no longer trip over each other in git.
