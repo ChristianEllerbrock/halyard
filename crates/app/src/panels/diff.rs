@@ -1,7 +1,9 @@
 //! Center tab: a diff (working changes, a commit, or a task) in the kit's virtualized diff view.
-//! The diff of a single Markdown file can show the file rendered instead.
+//! The diff of a single Markdown file can show the file rendered instead; that of a single
+//! picture shows the picture as it is after the change.
 
-use super::code::{self, Loaded};
+use super::code::{self, Loaded, Stamp};
+use super::picture;
 use crate::state::{AppModel, CenterView, ModelEvent, OpenTarget};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
@@ -32,6 +34,9 @@ pub struct DiffPanel {
     rendered: bool,
     /// The text after the change, when the diff is that of one Markdown file that has one.
     markdown: Option<SharedString>,
+    /// The picture, when the diff is that of one picture file that is still there.
+    picture: picture::Shown,
+    stamp: Option<Stamp>,
     /// `None` until the first load finishes.
     loaded: Option<Result<Summary, String>>,
     /// Set when new content arrives: the diff widget sizes its rows from the
@@ -113,6 +118,8 @@ impl DiffPanel {
             preview: false,
             rendered: false,
             markdown: None,
+            picture: None,
+            stamp: None,
             state: cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx)),
             loaded: None,
             relayout: false,
@@ -131,7 +138,13 @@ impl DiffPanel {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(5)).await;
-                if this.update(cx, |this, cx| this.reload(cx)).is_err() {
+                let again = this.update(cx, |this, cx| {
+                    // A load that still runs (a large picture) is not started over.
+                    if this._load.is_none() {
+                        this.reload(cx);
+                    }
+                });
+                if again.is_err() {
                     break;
                 }
             }
@@ -170,6 +183,8 @@ impl DiffPanel {
         self.loaded = None;
         self.last_text = None;
         self.markdown = None;
+        self.picture = None;
+        self.stamp = None;
         self.reload(cx);
         cx.notify();
     }
@@ -180,6 +195,7 @@ impl DiffPanel {
         let model = self.model.read(cx);
         let target = self.target.clone();
         let file = self.file();
+        let seen = self.stamp.clone();
         let rt = model.runtime().clone();
         let root = match &target {
             OpenTarget::WorkingDiff { project, .. } | OpenTarget::CommitDiff { project, .. } => {
@@ -191,18 +207,21 @@ impl DiffPanel {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let markdown = match (&root, file) {
-                        (Some(root), Some(OpenTarget::File { path, rev, .. }))
-                            if code::is_markdown(&path) =>
-                        {
-                            match code::load(root, &path, rev.as_deref()) {
-                                Loaded::Text(text) => Some(SharedString::from(text)),
+                    let mut markdown = None;
+                    let mut pictured = None;
+                    if let (Some(root), Some(OpenTarget::File { path, rev, .. })) = (&root, file) {
+                        let shows = code::is_markdown(&path) || picture::has_picture_name(&path);
+                        if shows {
+                            match code::load(root, &path, rev.as_deref(), seen.as_ref()) {
+                                Loaded::Text(text) => markdown = Some(SharedString::from(text)),
+                                loaded @ (Loaded::Picture(..) | Loaded::Unchanged) => {
+                                    pictured = Some(loaded)
+                                }
                                 // Deleted, or too large to show.
-                                Loaded::Message(_) => None,
+                                Loaded::Message(_) => {}
                             }
                         }
-                        _ => None,
-                    };
+                    }
                     let text = match target {
                         OpenTarget::WorkingDiff { path, .. } => {
                             let root = root.ok_or("project not found")?;
@@ -234,15 +253,29 @@ impl DiffPanel {
                         }
                         _ => return Err("not a diff target".to_string()),
                     };
-                    Ok::<_, String>((text, markdown))
+                    Ok::<_, String>((text, markdown, pictured))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
                 }
+                this._load = None;
                 match res {
-                    Ok((text, markdown)) => {
+                    Ok((text, markdown, pictured)) => {
+                        // Before the patch is compared: that of a picture need not change.
+                        match pictured {
+                            Some(Loaded::Picture(read, stamp)) => {
+                                picture::put(&mut this.picture, read, cx);
+                                this.stamp = Some(stamp);
+                                cx.notify();
+                            }
+                            Some(_) => {}
+                            None => {
+                                this.picture = None;
+                                this.stamp = None;
+                            }
+                        }
                         if this.last_text.as_deref() == Some(text.as_str())
                             && matches!(this.loaded, Some(Ok(_)))
                         {
@@ -369,7 +402,8 @@ impl Render for DiffPanel {
             _ => String::new(),
         };
         let rendered = self.markdown.clone().filter(|_| self.rendered);
-        let shows_diff = rendered.is_none();
+        let view = self.picture.as_ref().and_then(|p| p.as_ref().ok());
+        let shows_diff = rendered.is_none() && self.picture.is_none();
         let split = self.state.read(cx).mode() == DiffMode::Split;
         let toolbar = div()
             .flex()
@@ -383,7 +417,10 @@ impl Render for DiffPanel {
             .border_color(theme.border)
             .text_xs()
             .text_color(theme.muted_foreground)
-            .child(SharedString::from(summary))
+            .child(SharedString::from(match view {
+                Some(view) => view.read(cx).info(),
+                None => summary,
+            }))
             .child(
                 div()
                     .flex()
@@ -401,18 +438,19 @@ impl Render for DiffPanel {
                                 })),
                         )
                     })
+                    .when_some(view, |d, view| d.child(picture::size_button(view, cx)))
                     .when(self.markdown.is_some(), |d| {
                         d.child(
                             Button::new("diff-preview")
                                 .ghost()
                                 .xsmall()
-                                .icon(if shows_diff {
+                                .icon(if !self.rendered {
                                     IconName::Eye
                                 } else {
                                     IconName::FileDiff
                                 })
-                                .label(if shows_diff { "Preview" } else { "Changes" })
-                                .tooltip(if shows_diff {
+                                .label(if !self.rendered { "Preview" } else { "Changes" })
+                                .tooltip(if !self.rendered {
                                     "Show the Markdown rendered, with these changes"
                                 } else {
                                     "Show what changed"
@@ -472,6 +510,12 @@ impl Render for DiffPanel {
                 .flex_col()
                 .child(code::markdown_view(text, theme.foreground)),
             Some(Ok(s)) if s.files == 0 => centered("No changes".into(), theme.muted_foreground),
+            Some(Ok(_)) if let Some(Ok(view)) = &self.picture => {
+                div().flex_1().min_h_0().child(view.clone())
+            }
+            Some(Ok(_)) if let Some(Err(why)) = &self.picture => {
+                centered(why.clone().into(), theme.muted_foreground)
+            }
             Some(Ok(Summary {
                 only_meta: Some(text),
                 ..

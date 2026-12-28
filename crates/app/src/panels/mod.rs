@@ -13,6 +13,8 @@ pub(crate) mod file_list;
 mod git;
 mod history;
 mod inspector;
+mod linked;
+pub(crate) mod picture;
 mod project_settings;
 mod rebase;
 mod scope_settings;

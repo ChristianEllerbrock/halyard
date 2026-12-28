@@ -66,8 +66,9 @@ fn worth_asking(email: &str) -> bool {
     email.contains('@') && !email.ends_with("@users.noreply.github.com")
 }
 
-fn picture(bytes: Vec<u8>) -> Option<Image> {
-    let format = match &bytes[..] {
+/// The kind of picture these first bytes are of: PNG, JPEG, GIF or WebP.
+pub(crate) fn picture_format(bytes: &[u8]) -> Option<ImageFormat> {
+    Some(match bytes {
         [0x89, b'P', b'N', b'G', ..] => ImageFormat::Png,
         [0xff, 0xd8, 0xff, ..] => ImageFormat::Jpeg,
         [b'G', b'I', b'F', b'8', ..] => ImageFormat::Gif,
@@ -87,8 +88,11 @@ fn picture(bytes: Vec<u8>) -> Option<Image> {
             ..,
         ] => ImageFormat::Webp,
         _ => return None,
-    };
-    Some(Image::from_bytes(format, bytes))
+    })
+}
+
+fn picture(bytes: Vec<u8>) -> Option<Image> {
+    Some(Image::from_bytes(picture_format(&bytes)?, bytes))
 }
 
 impl Avatars {
