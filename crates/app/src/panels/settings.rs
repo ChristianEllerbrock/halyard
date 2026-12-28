@@ -13,8 +13,8 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window,
-    div,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, div,
 };
 use orch_agents::mcp_link::McpLink;
 use orch_agents::models::Models;
@@ -166,13 +166,7 @@ impl SettingsPanel {
 
     /// The AI's model menus: its default model, and the models for tasks by
     /// difficulty.
-    fn model_rows(
-        &self,
-        ix: usize,
-        agent: &AgentSpec,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn model_rows(&self, agent: &AgentSpec, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let mut col = div().flex().flex_col().gap_1().pt_1();
         for slot in [
             None,
@@ -180,7 +174,7 @@ impl SettingsPanel {
             Some(Difficulty::Medium),
             Some(Difficulty::Easy),
         ] {
-            col = col.child(self.model_row(ix, agent, slot, theme, cx));
+            col = col.child(self.model_row(agent, slot, theme, cx));
         }
         if let Some(e) = self
             .cards
@@ -196,7 +190,6 @@ impl SettingsPanel {
     /// a menu of the models the CLI lists.
     fn model_row(
         &self,
-        ix: usize,
         agent: &AgentSpec,
         slot: Option<Difficulty>,
         theme: &Theme,
@@ -232,12 +225,6 @@ impl SettingsPanel {
                 "Default model",
                 "For tasks the orchestrator marks easy: mechanical, small, well specified",
             ),
-        };
-        let slot_ix = match slot {
-            None => 0,
-            Some(Difficulty::Hard) => 1,
-            Some(Difficulty::Medium) => 2,
-            Some(Difficulty::Easy) => 3,
         };
         let label = match &current {
             Some(name) => m.model_label(&agent.name, name),
@@ -275,7 +262,7 @@ impl SettingsPanel {
                 let this = cx.entity().downgrade();
                 let name = agent.name.clone();
                 row = row.child(
-                    Button::new(("model", ix * 3 + slot_ix))
+                    Button::new(model_menu_id(&agent.name, slot))
                         .small()
                         .outline()
                         .label(label)
@@ -391,6 +378,12 @@ impl SettingsPanel {
     }
 }
 
+/// The element id of one AI's model menu. Agent names are unique (agents.toml is refused
+/// otherwise), and the slot comes first, so no name can make two ids the same.
+fn model_menu_id(agent: &str, slot: Option<Difficulty>) -> SharedString {
+    SharedString::from(format!("model:{slot:?}:{agent}"))
+}
+
 fn kind_label(kind: AgentKind) -> &'static str {
     match kind {
         AgentKind::Claude => "Claude Code",
@@ -495,7 +488,7 @@ impl Render for SettingsPanel {
                         .child(agent.command.clone()),
                 )
                 .child(div().text_sm().text_color(status_color).child(status))
-                .child(self.model_rows(ix, agent, &theme, cx));
+                .child(self.model_rows(agent, &theme, cx));
 
             if let Some((text, ok)) = card.and_then(|c| c.result.clone()) {
                 el = el.child(
@@ -644,6 +637,22 @@ mod tests {
         ];
         assert_eq!(shell_join(&cmd), "grok mcp '/Applications/My App/halyard'");
         assert_eq!(shell_join(&[]), "");
+    }
+
+    #[test]
+    fn model_menu_ids_are_distinct() {
+        let agents = ["claude", "grok", "agy", "claude:None", "None:claude"];
+        let slots = [
+            None,
+            Some(Difficulty::Hard),
+            Some(Difficulty::Medium),
+            Some(Difficulty::Easy),
+        ];
+        let ids: std::collections::HashSet<SharedString> = agents
+            .iter()
+            .flat_map(|a| slots.iter().map(|s| model_menu_id(a, *s)))
+            .collect();
+        assert_eq!(ids.len(), agents.len() * slots.len());
     }
 
     #[test]
