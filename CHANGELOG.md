@@ -3,7 +3,7 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
-## Next build
+## Build 22 (2026-12-28)
 
 - **New project:** "+" in Projects now opens "New project", for one repository or several, in place of the two menu entries.
 - **Auto-merge is on for new projects:** the orchestrator merges their finished tasks without asking, unless there is a conflict. Existing projects keep their setting, and you can turn it off in Project settings.
