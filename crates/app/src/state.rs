@@ -1311,12 +1311,12 @@ impl AppModel {
         cx.emit(ModelEvent::ShowRendered(target));
     }
 
-    /// The root directory of a project.
     /// Where the pictures kept of a task are.
     pub fn kept_dir(&self, task: TaskId) -> Option<PathBuf> {
         self.rt.kept_dir(task)
     }
 
+    /// The root directory of a project.
     pub fn project_root(&self, id: ProjectId) -> Option<PathBuf> {
         self.project(id).map(|p| p.root.clone())
     }
