@@ -16,9 +16,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Div, DragMoveEvent, Entity, FontWeight,
-    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
-    prelude::FluentBuilder as _,
+    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Task, Window, div, prelude::FluentBuilder as _,
 };
 use orch_core::model::{ProjectId, Scope, TaskId, TaskState};
 use std::collections::{HashMap, HashSet};
@@ -130,7 +129,6 @@ pub(crate) fn avatar(name: &str, size: f32, round: bool, cx: &App) -> impl IntoE
 
 pub struct ProjectsView {
     model: Entity<AppModel>,
-    error: Option<String>,
     /// The topics of the selected card's research projects, read every few seconds.
     results: HashMap<ProjectId, Vec<Topic>>,
     /// Topics whose files are folded away.
@@ -188,7 +186,6 @@ impl ProjectsView {
         let width = parse_width(model.read(cx).setting(WIDTH_KEY).as_deref());
         Self {
             model,
-            error: None,
             results: HashMap::new(),
             folded: HashSet::new(),
             reading_results: None,
@@ -409,31 +406,6 @@ impl ProjectsView {
             }
         }
         Some(list)
-    }
-
-    fn pick_folder(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Add repo".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                let res = this
-                    .model
-                    .update(cx, |m, cx| m.add_project_or_ask(&path, cx));
-                this.error = res.err().map(|e| format!("{e:#}"));
-                cx.notify();
-            });
-        })
-        .detach();
     }
 }
 
@@ -764,29 +736,14 @@ impl ProjectsView {
         )
     }
 
-    /// The "+" beside the heading: what adds a project.
-    fn add_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let this = cx.entity().downgrade();
+    /// The "+" beside the heading: a new project.
+    fn add_button(&self) -> impl IntoElement + use<> {
         Button::new("projects-add")
             .ghost()
             .small()
             .icon(IconName::Plus)
-            .tooltip("Add a project")
-            .dropdown_menu(move |menu, _, _| {
-                let this = this.clone();
-                menu.item(
-                    PopupMenuItem::new("Add repo\u{2026}")
-                        .icon(IconName::FolderPlus)
-                        .on_click(move |_, _, cx| {
-                            let _ = this.update(cx, |this, cx| this.pick_folder(cx));
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new("New project with several repos\u{2026}")
-                        .icon(IconName::Layers)
-                        .on_click(|_, window, cx| crate::workspace_dialogs::ask_new(window, cx)),
-                )
-            })
+            .tooltip("New project")
+            .on_click(|_, window, cx| crate::workspace_dialogs::ask_new(window, cx))
     }
 
     fn render_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -805,8 +762,8 @@ impl ProjectsView {
                 )
                 .child(
                     Button::new("add-project-empty")
-                        .label("Add repo\u{2026}")
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_folder(cx))),
+                        .label("New project\u{2026}")
+                        .on_click(|_, window, cx| crate::workspace_dialogs::ask_new(window, cx)),
                 )
                 .into_any_element();
         }
@@ -883,7 +840,7 @@ impl Render for ProjectsView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Projects"),
             )
-            .child(self.add_menu(cx));
+            .child(self.add_button());
         let body = self.render_body(cx);
         // Over the view's right edge, inside it: the dock is drawn after the view.
         let handle = div()
@@ -911,15 +868,6 @@ impl Render for ProjectsView {
                 this.resize(x / crate::zoom::factor(), cx);
             }))
             .child(heading)
-            .children(self.error.clone().map(|e| {
-                div()
-                    .flex_none()
-                    .px_3()
-                    .pb_1()
-                    .text_xs()
-                    .text_color(theme.red)
-                    .child(e)
-            }))
             .child(body)
             .child(handle)
     }
