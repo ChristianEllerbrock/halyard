@@ -225,6 +225,24 @@ fn selects_text_with_the_mouse() {
     s.clear_selection();
     s.select_to(at(0, 3, true));
     assert_eq!(s.selected_text(), None);
+
+    // Taking the text removes the selection.
+    s.select(SelectBy::Word, at(0, 7, false));
+    assert_eq!(s.take_selected_text().as_deref(), Some("big"));
+    assert_eq!(s.selected_text(), None);
+    assert!(
+        s.snapshot()
+            .rows
+            .iter()
+            .flatten()
+            .all(|span| !span.selected)
+    );
+    assert_eq!(s.take_selected_text(), None);
+    // Without text there is nothing to take, and the selection stays to be dragged on.
+    s.select(SelectBy::Cell, at(0, 6, false));
+    assert_eq!(s.take_selected_text(), None);
+    s.select_to(at(0, 8, true));
+    assert_eq!(s.selected_text().as_deref(), Some("big"));
 }
 
 #[test]

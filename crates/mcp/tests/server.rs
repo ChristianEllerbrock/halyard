@@ -902,6 +902,7 @@ async fn a_workspace_orchestrator_works_on_all_its_repositories() {
                 difficulty: None,
                 workspace: None,
                 note: None,
+                held: false,
             },
         )
         .unwrap();
@@ -1114,8 +1115,54 @@ async fn reading_a_task_in_review_is_published_and_auto_merge_reported() {
     // Only tasks that wait for a review.
     let v = parsed(call(&c, "get_task", serde_json::json!({"id": backlog})).await);
     assert!(v.get("auto_merge").is_none(), "{v}");
+    assert_eq!(
+        (&v["state"], &v["held"]),
+        (&"backlog".into(), &true.into()),
+        "the other task's end must not start a held one"
+    );
     call(&c, "read_task_output", serde_json::json!({"id": backlog})).await;
     assert_eq!(looks(), Vec::<String>::new());
     assert!(server.idle_for().is_some(), "the calls count as activity");
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_created_without_start_runs_with_start_task() {
+    let (_rt, _p, server) = start().await;
+    let c = connect(&server).await;
+    let parsed = |r: CallToolResult| serde_json::from_str::<serde_json::Value>(&text(&r)).unwrap();
+    let made = parsed(
+        call(
+            &c,
+            "create_task",
+            serde_json::json!({"title": "t", "description": "x", "agent": "fake", "start": false}),
+        )
+        .await,
+    );
+    assert_eq!(
+        (&made["state"], &made["held"]),
+        (&"backlog".into(), &true.into())
+    );
+    let id = made["id"].clone();
+
+    let started = parsed(call(&c, "start_task", serde_json::json!({"id": id})).await);
+    assert_eq!(started["state"], "running", "{started}");
+    assert!(started.get("held").is_none(), "{started}");
+    let again = call(&c, "start_task", serde_json::json!({"id": id})).await;
+    assert_eq!(again.is_error, Some(true));
+    assert!(
+        text(&again).contains("only a task in Backlog"),
+        "{}",
+        text(&again)
+    );
+    let w = parsed(
+        call(
+            &c,
+            "wait_for_tasks",
+            serde_json::json!({"ids": [id], "timeout_seconds": 20}),
+        )
+        .await,
+    );
+    assert_eq!(w["tasks"][0]["state"], "review", "{w}");
     server.shutdown();
 }

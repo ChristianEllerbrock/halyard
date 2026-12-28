@@ -289,6 +289,9 @@ pub(crate) struct TaskView {
     /// without being asked.
     #[serde(skip_serializing_if = "Option::is_none")]
     auto_merge: Option<bool>,
+    /// In Backlog and held back: it starts only with start_task.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    held: bool,
 }
 
 impl From<&Task> for TaskView {
@@ -314,6 +317,7 @@ impl From<&Task> for TaskView {
             cost_usd: t.cost_usd,
             tokens: t.tokens,
             auto_merge: None,
+            held: t.held,
         }
     }
 }
@@ -353,7 +357,8 @@ pub struct CreateTaskParams {
     /// repository of the project must be merged first.
     #[serde(default)]
     pub depends_on: Vec<String>,
-    /// Start right away when dependencies allow (default true).
+    /// Start right away when dependencies allow (default true). false holds the task back:
+    /// nothing starts it until you call start_task for it (or the user starts it).
     #[serde(default)]
     pub start: Option<bool>,
     /// Model to run the task on, one of the agent's `models` from list_agents. Only when the
@@ -501,8 +506,8 @@ impl OrchestratorTools {
 
     #[tool(
         description = "Create a task for a worker agent. It runs in its own git worktree \
-        and branch. Starts immediately unless it has unfinished dependencies or start=false. \
-        Returns the task (with its id)."
+        and branch. Starts immediately unless it has unfinished dependencies or start=false, \
+        which holds it back until start_task. Returns the task (with its id)."
     )]
     async fn create_task(
         &self,
@@ -567,6 +572,7 @@ impl OrchestratorTools {
                         Scope::Project(_) => None,
                     },
                     note: note.map(|n| n.id),
+                    held: !p.start.unwrap_or(true),
                 },
             )
             .map_err(err)?;
@@ -783,6 +789,17 @@ impl OrchestratorTools {
     ) -> Result<String, String> {
         let task = self.own_task(&p.id)?;
         let task = self.rt.send_message(task.id, p.text).map_err(err)?;
+        to_json(&self.view(&task))
+    }
+
+    #[tool(
+        description = "Start a task in Backlog that was held back (create_task with \
+        start=false). If its dependencies are not finished yet, it starts once they are. Refused \
+        for notes and for tasks that are not in Backlog. Returns the task."
+    )]
+    async fn start_task(&self, Parameters(p): Parameters<TaskIdParams>) -> Result<String, String> {
+        let task = self.own_task(&p.id)?;
+        let task = self.rt.release_task(task.id).map_err(err)?;
         to_json(&self.view(&task))
     }
 

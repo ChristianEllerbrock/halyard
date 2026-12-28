@@ -118,10 +118,22 @@ fn new_task(agent: &str, desc: &str, deps: Vec<TaskId>) -> NewTask {
         difficulty: None,
         workspace: None,
         note: None,
+        held: false,
     }
 }
 
 const WAIT: Duration = Duration::from_secs(20);
+
+/// Wait until the task's run has ended altogether: its state settles a little earlier.
+async fn wait_until_idle(rt: &Runtime, id: TaskId) {
+    for _ in 0..200 {
+        if !rt.is_running(id) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the run did not end");
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn task_runs_commits_and_merges() {
@@ -778,10 +790,16 @@ async fn a_task_waits_for_the_merge_of_one_in_another_repository() {
     let ws = |desc: &str, deps| NewTask {
         workspace: Some(w.id),
         note: None,
+        held: false,
         ..new_task("a", desc, deps)
     };
     let back = rt.create_task(api.id, ws("endpoint", vec![])).unwrap();
     let front = rt.create_task(web.id, ws("form", vec![back.id])).unwrap();
+    let held = NewTask {
+        held: true,
+        ..ws("later", vec![back.id])
+    };
+    let held = rt.create_task(web.id, held).unwrap();
     assert_eq!((back.number, front.number), (1, 1), "numbers stay per repo");
     rt.start_ready(api.id).unwrap();
     rt.start_ready(web.id).unwrap();
@@ -797,6 +815,7 @@ async fn a_task_waits_for_the_merge_of_one_in_another_repository() {
     rt.merge_task(back.id).unwrap();
     let front = rt.wait_for(&[front.id], WAIT).await.unwrap().remove(0);
     assert_eq!(front.state, TaskState::Review, "{:?}", front.error);
+    assert_eq!(rt.task(held.id).unwrap().state, TaskState::Backlog);
     // Its agent was told where the other repository is, not to change it.
     let prompt = fs::read_to_string(front.worktree.unwrap().join("out.txt")).unwrap();
     assert!(
@@ -1452,6 +1471,7 @@ async fn a_note_waits_until_the_orchestrator_makes_it_a_task() {
         .unwrap();
     let new = NewTask {
         note: Some(n.id),
+        held: false,
         ..new_task("a", "Brief for the worker", vec![])
     };
     let t = rt.create_task(p.id, new.clone()).unwrap();
@@ -1741,6 +1761,7 @@ fn a_note_becomes_a_task_of_the_workspace() {
     let new = NewTask {
         workspace: Some(w.id),
         note: Some(n.id),
+        held: false,
         ..new_task("a", "Brief", vec![])
     };
     let t = rt.create_task(api.id, new).unwrap();
@@ -2208,4 +2229,488 @@ async fn kept_pictures_stay_after_a_cancel_and_go_with_their_task() {
     next.recover(&db.with_file_name("run")).unwrap();
     assert!(kept.join("Logs/Seaplane/compare-old.png").exists());
     assert!(!orphan.exists());
+}
+
+/// A task as `create_task` with `start: false` makes it.
+fn held_task(agent: &str, desc: &str, deps: Vec<TaskId>) -> NewTask {
+    NewTask {
+        held: true,
+        ..new_task(agent, desc, deps)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_task_starts_only_when_released() {
+    let (rt, p) = setup(vec![
+        fake_agent("a", "echo x > out.txt", true),
+        fake_agent("fail", "", false),
+    ]);
+    let held = rt
+        .create_task(p.id, held_task("a", "held", vec![]))
+        .unwrap();
+    let dependent = rt
+        .create_task(p.id, new_task("a", "after", vec![held.id]))
+        .unwrap();
+    let still_held = |rt: &Runtime| {
+        let t = rt.task(held.id).unwrap();
+        assert!(t.held && t.state == TaskState::Backlog, "{t:?}");
+        assert_eq!(rt.task(dependent.id).unwrap().state, TaskState::Backlog);
+    };
+
+    // Another is created and started, and finishes.
+    let other = rt
+        .create_task(p.id, new_task("fail", "other", vec![]))
+        .unwrap();
+    let started = rt.start_ready(p.id).unwrap();
+    assert_eq!(started.iter().map(|t| t.id).collect::<Vec<_>>(), [other.id]);
+    still_held(&rt);
+    rt.wait_for(&[other.id], WAIT).await.unwrap();
+    wait_until_idle(&rt, other.id).await;
+    still_held(&rt);
+    // And is retried.
+    rt.retry_task(other.id).unwrap();
+    rt.wait_for(&[other.id], WAIT).await.unwrap();
+    wait_until_idle(&rt, other.id).await;
+    still_held(&rt);
+    let context = rt.session_context(p.id).unwrap();
+    assert!(context.contains("#1 task held: held back"), "{context}");
+    assert!(context.contains("#2 task after: not started"), "{context}");
+
+    let released = rt.release_task(held.id).unwrap();
+    assert!(!released.held);
+    assert_eq!(released.state, TaskState::Running);
+    let err = rt.release_task(held.id).unwrap_err().to_string();
+    assert!(err.contains("only a task in Backlog"), "{err}");
+    let done = rt.wait_for(&[held.id], WAIT).await.unwrap().remove(0);
+    assert_eq!(done.state, TaskState::Review, "{:?}", done.error);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_released_task_still_waits_for_its_dependencies() {
+    let (rt, p) = setup(vec![fake_agent("a", "echo x > out.txt", true)]);
+    let first = rt
+        .create_task(p.id, held_task("a", "first", vec![]))
+        .unwrap();
+    let second = rt
+        .create_task(p.id, held_task("a", "second", vec![first.id]))
+        .unwrap();
+    let released = rt.release_task(second.id).unwrap();
+    assert!(!released.held);
+    assert_eq!(released.state, TaskState::Backlog);
+    assert_eq!(rt.task(first.id).unwrap().state, TaskState::Backlog);
+
+    rt.release_task(first.id).unwrap();
+    rt.wait_for(&[first.id], WAIT).await.unwrap();
+    let second = rt.wait_for(&[second.id], WAIT).await.unwrap().remove(0);
+    assert_eq!(second.state, TaskState::Review, "{:?}", second.error);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retrying_a_cancelled_held_task_releases_it() {
+    let (rt, p) = setup(vec![fake_agent("a", "echo x > out.txt", true)]);
+    let t = rt.create_task(p.id, held_task("a", "x", vec![])).unwrap();
+    rt.cancel_task(t.id).unwrap();
+    let t = rt.retry_task(t.id).unwrap();
+    assert!(!t.held);
+    assert_eq!(t.state, TaskState::Running);
+    rt.wait_for(&[t.id], WAIT).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_is_kept_in_the_database() {
+    let db = tmpdir("db").join("halyard.db");
+    let open = || {
+        Runtime::new(
+            Arc::new(Store::open(&db).unwrap()),
+            EventBus::default(),
+            vec![fake_agent("a", "", true)],
+        )
+    };
+    let id = {
+        let rt = open();
+        let p = rt
+            .add_project(Project {
+                id: ProjectId::new(),
+                name: "demo".into(),
+                root: repo(),
+                orchestrator_agent: "claude".into(),
+                created_at: chrono::Utc::now(),
+            })
+            .unwrap();
+        rt.create_task(p.id, held_task("a", "x", vec![]))
+            .unwrap()
+            .id
+    };
+    let rt = open();
+    let t = rt.task(id).unwrap();
+    assert!(t.held);
+    assert!(rt.start_ready(t.project_id).unwrap().is_empty());
+}
+
+// ----- simultaneous starts -----
+
+/// Shell that waits until `file` exists (for half a minute at most, so a failed test leaves
+/// no process behind).
+fn wait_for_file(file: &Path) -> String {
+    format!(
+        "i=0; while [ ! -e '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done",
+        file.display()
+    )
+}
+
+/// An agent "a" that appends its prompt to the log and then works until the gate exists.
+struct Gated {
+    spec: AgentSpec,
+    log: PathBuf,
+    gate: PathBuf,
+}
+
+fn gated() -> Gated {
+    let dir = tmpdir("gate");
+    let (log, gate) = (dir.join("runs"), dir.join("go"));
+    let body = format!(
+        "echo \"$PROMPT\" >> '{}'; {}",
+        log.display(),
+        wait_for_file(&gate)
+    );
+    Gated {
+        spec: fake_agent("a", &body, true),
+        log,
+        gate,
+    }
+}
+
+type Call<'a, T> = Box<dyn FnOnce() -> T + Send + 'a>;
+
+/// Run the calls at the same moment, each on its own thread.
+fn at_once<T: Send>(calls: Vec<Call<'_, T>>) -> Vec<T> {
+    let barrier = std::sync::Barrier::new(calls.len());
+    let tokio = tokio::runtime::Handle::current();
+    std::thread::scope(|s| {
+        let threads: Vec<_> = calls
+            .into_iter()
+            .map(|call| {
+                let (barrier, tokio) = (&barrier, tokio.clone());
+                s.spawn(move || {
+                    let _runtime = tokio.enter();
+                    barrier.wait();
+                    call()
+                })
+            })
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    })
+}
+
+/// The task's agent was started exactly once and nothing is wrong with the task.
+fn assert_started_once(rt: &Runtime, id: TaskId, log: &Path) {
+    let t = rt.task(id).unwrap();
+    assert_eq!(t.error, None, "{t:?}");
+    assert_eq!(t.state, TaskState::Review, "{t:?}");
+    let runs = fs::read_to_string(log).unwrap();
+    assert_eq!(runs.lines().filter(|l| *l == t.description).count(), 1);
+    let prompts = rt
+        .events(id, None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| matches!(e.kind, AgentEventKind::UserMessage { .. }))
+        .count();
+    assert_eq!(prompts, 1);
+}
+
+const ROUNDS: usize = 5;
+const TASKS: usize = 4;
+const STARTERS: usize = 8;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn simultaneous_start_ready_runs_each_task_once() {
+    for _ in 0..ROUNDS {
+        let agent = gated();
+        let (rt, p) = setup(vec![agent.spec]);
+        let ids: Vec<TaskId> = (0..TASKS)
+            .map(|i| {
+                rt.create_task(p.id, new_task("a", &format!("t{i}"), vec![]))
+                    .unwrap()
+                    .id
+            })
+            .collect();
+        let calls = (0..STARTERS)
+            .map(|_| Box::new(|| rt.start_ready(p.id).unwrap()) as Call<_>)
+            .collect();
+        let started: Vec<Vec<Task>> = at_once(calls);
+        // While the agents still work: finishing would clear a false error again.
+        for id in &ids {
+            let t = rt.task(*id).unwrap();
+            assert_eq!((t.state, t.error), (TaskState::Running, None));
+            let lists = started.iter().flatten().filter(|t| t.id == *id).count();
+            assert_eq!(lists, 1, "returned as started");
+        }
+        fs::write(&agent.gate, "").unwrap();
+        rt.wait_for(&ids, WAIT).await.unwrap();
+        for id in &ids {
+            assert_started_once(&rt, *id, &agent.log);
+        }
+    }
+}
+
+/// `release_task` (on held tasks) and `retry_task` (on cancelled ones), one per task, against
+/// several `start_ready`.
+async fn races_with_start_ready(
+    held: bool,
+    ask: fn(&Arc<Runtime>, TaskId) -> anyhow::Result<Task>,
+) {
+    for _ in 0..ROUNDS {
+        let agent = gated();
+        let (rt, p) = setup(vec![agent.spec]);
+        let ids: Vec<TaskId> = (0..TASKS)
+            .map(|i| {
+                let new = new_task("a", &format!("t{i}"), vec![]);
+                let id = rt.create_task(p.id, NewTask { held, ..new }).unwrap().id;
+                if !held {
+                    rt.cancel_task(id).unwrap();
+                }
+                id
+            })
+            .collect();
+        let mut calls: Vec<Call<()>> = Vec::new();
+        for id in &ids {
+            let (rt, p, id) = (&rt, p.id, *id);
+            calls.push(Box::new(move || {
+                ask(rt, id).unwrap();
+            }));
+            calls.push(Box::new(move || {
+                rt.start_ready(p).unwrap();
+            }));
+        }
+        at_once(calls);
+        for id in &ids {
+            let t = rt.task(*id).unwrap();
+            assert_eq!((t.state, t.error), (TaskState::Running, None));
+        }
+        fs::write(&agent.gate, "").unwrap();
+        rt.wait_for(&ids, WAIT).await.unwrap();
+        for id in &ids {
+            assert_started_once(&rt, *id, &agent.log);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn release_task_racing_start_ready_runs_the_task_once() {
+    races_with_start_ready(true, |rt, id| rt.release_task(id)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_task_racing_start_ready_runs_the_task_once() {
+    races_with_start_ready(false, |rt, id| rt.retry_task(id)).await;
+}
+
+/// Makes the first new worktree of the repository stop in the middle of `git worktree add`:
+/// `entered` appears, and git goes on once `go` exists.
+fn stop_first_checkout(root: &Path) -> (PathBuf, PathBuf) {
+    let dir = tmpdir("hook");
+    let (entered, go) = (dir.join("entered"), dir.join("go"));
+    let hook = root.join(".git/hooks/post-checkout");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let script = format!(
+        "#!/bin/sh\nif mkdir '{}' 2>/dev/null; then {}; fi\n",
+        entered.display(),
+        wait_for_file(&go)
+    );
+    fs::write(&hook, script).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    (entered, go)
+}
+
+/// `start_task` on its own thread, returned once it is stopped in git.
+async fn start_stopped_in_git(
+    rt: &Arc<Runtime>,
+    root: &Path,
+    id: TaskId,
+) -> (std::thread::JoinHandle<anyhow::Result<Task>>, PathBuf) {
+    let (entered, go) = stop_first_checkout(root);
+    let (rt, tokio) = (rt.clone(), tokio::runtime::Handle::current());
+    let start = std::thread::spawn(move || {
+        let _runtime = tokio.enter();
+        rt.start_task(id)
+    });
+    for _ in 0..400 {
+        if entered.exists() {
+            return (start, go);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("git was not reached");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_being_started_is_left_alone_and_others_start_meanwhile() {
+    let agent = gated();
+    let (rt, p) = setup(vec![agent.spec]);
+    let t = rt.create_task(p.id, new_task("a", "slow", vec![])).unwrap();
+    let (start, go) = start_stopped_in_git(&rt, &p.root, t.id).await;
+
+    assert!(rt.start_ready(p.id).unwrap().is_empty());
+    let err = rt.start_task(t.id).unwrap_err().to_string();
+    assert!(err.contains("already being started"), "{err}");
+    assert_eq!(rt.task(t.id).unwrap(), t, "untouched");
+    let other = rt
+        .create_task(p.id, new_task("a", "quick", vec![]))
+        .unwrap();
+    let started = rt.start_ready(p.id).unwrap();
+    assert_eq!(started.iter().map(|t| t.id).collect::<Vec<_>>(), [other.id]);
+
+    fs::write(go, "").unwrap();
+    assert_eq!(start.join().unwrap().unwrap().state, TaskState::Running);
+    fs::write(&agent.gate, "").unwrap();
+    rt.wait_for(&[t.id, other.id], WAIT).await.unwrap();
+    assert_started_once(&rt, t.id, &agent.log);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_cancelled_while_it_starts_can_be_retried() {
+    let agent = gated();
+    fs::write(&agent.gate, "").unwrap();
+    let (rt, p) = setup(vec![agent.spec]);
+    let t = rt.create_task(p.id, new_task("a", "x", vec![])).unwrap();
+    let (start, go) = start_stopped_in_git(&rt, &p.root, t.id).await;
+    rt.cancel_task(t.id).unwrap();
+    fs::write(go, "").unwrap();
+    assert!(start.join().unwrap().is_err());
+    let t = rt.task(t.id).unwrap();
+    assert_eq!((t.state, &t.error), (TaskState::Cancelled, &None));
+    assert!(!rt.is_running(t.id));
+    assert!(t.worktree.as_ref().is_some_and(|w| w.exists()), "{t:?}");
+    assert!(!agent.log.exists(), "no agent ran");
+
+    rt.retry_task(t.id).unwrap();
+    rt.wait_for(&[t.id], WAIT).await.unwrap();
+    assert_started_once(&rt, t.id, &agent.log);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_and_retry_while_a_task_starts_leave_it_running() {
+    let agent = gated();
+    let (rt, p) = setup(vec![agent.spec]);
+    let t = rt.create_task(p.id, new_task("a", "x", vec![])).unwrap();
+    let (start, go) = start_stopped_in_git(&rt, &p.root, t.id).await;
+    rt.cancel_task(t.id).unwrap();
+    rt.retry_task(t.id).unwrap();
+    fs::write(go, "").unwrap();
+    start.join().unwrap().unwrap();
+    fs::write(&agent.gate, "").unwrap();
+    rt.wait_for(&[t.id], WAIT).await.unwrap();
+    // The cancel is not left over for the run that started after it.
+    assert_started_once(&rt, t.id, &agent.log);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_fails_is_recorded_and_can_be_repeated() {
+    let agent = gated();
+    fs::write(&agent.gate, "").unwrap();
+    let spec = agent.spec.clone();
+    let (rt, p) = setup(vec![agent.spec]);
+    let t = rt.create_task(p.id, new_task("a", "x", vec![])).unwrap();
+    let fails = |cause: &str| {
+        let err = rt.start_task(t.id).unwrap_err().to_string();
+        assert!(err.contains(cause), "{err}");
+        assert!(rt.start_ready(p.id).unwrap().is_empty());
+        let t = rt.task(t.id).unwrap();
+        assert_eq!(t.state, TaskState::Backlog);
+        let error = t.error.unwrap();
+        assert!(error.starts_with("could not start: "), "{error}");
+        assert!(error.contains(cause), "{error}");
+    };
+    // The agent is not set up any more.
+    rt.set_agents(vec![]);
+    fails("agent");
+    // git cannot make the task's branch.
+    rt.set_agents(vec![spec]);
+    let branch = format!("halyard/{}", t.id.short());
+    git(&p.root, &["branch", &branch]);
+    fails("already exists");
+
+    git(&p.root, &["branch", "-D", &branch]);
+    assert_eq!(rt.start_ready(p.id).unwrap().len(), 1);
+    rt.wait_for(&[t.id], WAIT).await.unwrap();
+    assert_started_once(&rt, t.id, &agent.log);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_start_leaves_the_running_task_alone() {
+    let agent = gated();
+    let (rt, p) = setup(vec![agent.spec]);
+    let t = rt.create_task(p.id, new_task("a", "x", vec![])).unwrap();
+    rt.start_task(t.id).unwrap();
+    // The agent's process is recorded and its first events are in once it works.
+    for _ in 0..400 {
+        if agent.log.exists() && rt.events(t.id, None).unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let before = (rt.task(t.id).unwrap(), rt.store().run(t.id).unwrap());
+    let events = rt.events(t.id, None).unwrap().len();
+
+    let err = rt.start_task(t.id).unwrap_err().to_string();
+    assert!(err.contains("is running"), "{err}");
+    assert!(rt.send_message(t.id, "more".into()).is_err());
+    let after = (rt.task(t.id).unwrap(), rt.store().run(t.id).unwrap());
+    assert_eq!(format!("{after:?}"), format!("{before:?}"));
+    assert_eq!(rt.events(t.id, None).unwrap().len(), events);
+
+    fs::write(&agent.gate, "").unwrap();
+    rt.wait_for(&[t.id], WAIT).await.unwrap();
+    assert_started_once(&rt, t.id, &agent.log);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of_simultaneous_follow_ups_one_is_sent() {
+    for _ in 0..ROUNDS {
+        let agent = gated();
+        fs::write(&agent.gate, "").unwrap();
+        let (rt, p) = setup(vec![agent.spec]);
+        let t = rt.create_task(p.id, new_task("a", "x", vec![])).unwrap();
+        rt.start_task(t.id).unwrap();
+        rt.wait_for(&[t.id], WAIT).await.unwrap();
+        wait_until_idle(&rt, t.id).await;
+        fs::remove_file(&agent.gate).unwrap();
+
+        let calls = (0..STARTERS)
+            .map(|_| Box::new(|| rt.send_message(t.id, "more".into())) as Call<_>)
+            .collect();
+        let sent: Vec<anyhow::Result<Task>> = at_once(calls);
+        assert_eq!(sent.iter().filter(|r| r.is_ok()).count(), 1, "{sent:?}");
+        let t = rt.task(t.id).unwrap();
+        assert_eq!((t.state, t.error), (TaskState::Running, None));
+        fs::write(&agent.gate, "").unwrap();
+        rt.wait_for(&[t.id], WAIT).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_right_as_a_task_starts_stops_its_agent() {
+    for _ in 0..30 {
+        let agent = gated();
+        let (rt, p) = setup(vec![agent.spec]);
+        let t = rt.create_task(p.id, new_task("a", "x", vec![])).unwrap();
+        let mut changes = rt.bus().subscribe();
+        let canceller = {
+            let rt = rt.clone();
+            std::thread::spawn(move || {
+                loop {
+                    if let BusEvent::TaskChanged(t) = changes.blocking_recv().unwrap()
+                        && t.state == TaskState::Running
+                    {
+                        rt.cancel_task(t.id).unwrap();
+                        return;
+                    }
+                }
+            })
+        };
+        rt.start_task(t.id).unwrap();
+        canceller.join().unwrap();
+        // Both calls returned: nothing is left that the cancel missed.
+        assert!(!rt.is_running(t.id));
+    }
 }

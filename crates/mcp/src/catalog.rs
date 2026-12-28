@@ -132,6 +132,7 @@ mod tests {
     /// The tools placed as "changes tasks" on purpose (see `effect_of`).
     const CLASSIFIED_CHANGES: &[&str] = &[
         "create_task",
+        "start_task",
         "send_message",
         "cancel_task",
         "retry_task",
@@ -142,7 +143,7 @@ mod tests {
     fn every_tool_is_listed_with_a_description_and_placed() {
         let cat = tool_catalog();
         let names: Vec<&str> = cat.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names.len(), 13, "{names:?}");
+        assert_eq!(names.len(), 14, "{names:?}");
         for t in &cat {
             assert!(!t.description.is_empty(), "{} has no description", t.name);
             if t.effect == ToolEffect::ChangesTasks {

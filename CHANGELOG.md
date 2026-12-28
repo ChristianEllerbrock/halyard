@@ -3,6 +3,12 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
+## Build 24 (2026-12-28)
+
+- **Held tasks stay held:** a task the orchestrator creates without starting it no longer starts by itself when other work finishes; start it with "Start" in the Inspector, or ask the orchestrator to.
+- **No false "could not start":** a task no longer shows this error when two things start it at once, and tasks that start at the same moment no longer trip over each other in git.
+- **Right click copies in terminals:** select text in the Orchestrator or Shell tab and right-click to copy it; the selection disappears to show that it worked.
+
 ## Build 23 (2026-12-28)
 
 - **Links are checked everywhere:** in file previews, task descriptions and notes, handoff notes and commit explanations, a click on a link now opens only web and mail addresses and files of the project, which open in a tab. Links between Markdown files now work in the preview.

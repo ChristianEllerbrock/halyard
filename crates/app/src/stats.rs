@@ -220,6 +220,7 @@ mod tests {
             tokens,
             merged_commit: None,
             merged_from: None,
+            held: false,
             base: None,
             model: model.map(Into::into),
             created_at: now,

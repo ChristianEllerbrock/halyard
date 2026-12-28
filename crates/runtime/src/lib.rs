@@ -28,7 +28,7 @@ use orch_git::{
     BranchLoss, Branches, MergeOutcome, NewCommit, RebaseRange, Repo, ResetMode, ResetUndo,
     Rewrite, SwitchTo,
 };
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -60,10 +60,27 @@ pub struct NewTask {
     pub workspace: Option<WorkspaceId>,
     /// The user's note that becomes this task; it keeps its number.
     pub note: Option<TaskId>,
+    /// Hold the task back: nothing starts it until [`Runtime::release_task`].
+    pub held: bool,
 }
 
 struct Running {
     cancel: Option<oneshot::Sender<()>>,
+}
+
+/// The right to start one task, see [`Runtime::claim`]; given up when dropped.
+struct Claim<'a> {
+    launching: &'a Mutex<HashSet<TaskId>>,
+    id: TaskId,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.launching
+            .lock()
+            .expect("launching lock")
+            .remove(&self.id);
+    }
 }
 
 pub struct Runtime {
@@ -71,6 +88,8 @@ pub struct Runtime {
     bus: EventBus,
     agents: RwLock<Vec<AgentSpec>>,
     running: Mutex<HashMap<TaskId, Running>>,
+    /// Tasks a start is under way for.
+    launching: Mutex<HashSet<TaskId>>,
     /// Model lists by agent name, read from the CLIs once.
     models: Mutex<HashMap<String, Models>>,
     /// Serializes state changes per runtime (simple and sufficient for a desktop app).
@@ -177,6 +196,7 @@ impl Runtime {
             bus,
             agents: RwLock::new(agents),
             running: Mutex::new(HashMap::new()),
+            launching: Mutex::new(HashSet::new()),
             models: Mutex::new(HashMap::new()),
             state_lock: Mutex::new(()),
             tree_lock: Mutex::new(()),
@@ -502,6 +522,7 @@ impl Runtime {
             })
             .map(|t| {
                 let state = match t.state {
+                    TaskState::Backlog if t.held => "held back",
                     TaskState::Backlog => "not started",
                     TaskState::Running => "running",
                     TaskState::Review => "in review, not merged",
@@ -763,6 +784,7 @@ impl Runtime {
             difficulty: new.difficulty,
             workspace_id: new.workspace,
             note: None,
+            held: new.held,
             created_at: now,
             updated_at: now,
         };
@@ -834,6 +856,7 @@ impl Runtime {
             difficulty: None,
             workspace_id: None,
             note: Some(note),
+            held: false,
             created_at: now,
             updated_at: now,
         };
@@ -878,38 +901,118 @@ impl Runtime {
         notes
     }
 
-    /// Start every Backlog task of the project whose dependencies are all met (see
-    /// [`task_engine::dependency_met`]).
-    /// Returns the started tasks.
+    /// Start every Backlog task of the project that is not held and whose dependencies are all
+    /// met (see [`task_engine::dependency_met`]).
+    /// Returns the started tasks. A task that another call is starting, or that left Backlog
+    /// since it was listed, is skipped without a word.
     pub fn start_ready(self: &Arc<Self>, project_id: ProjectId) -> Result<Vec<Task>> {
         let tasks = self.store.list_tasks(project_id)?;
         let mut started = Vec::new();
-        for t in tasks.iter().filter(|t| t.state == TaskState::Backlog) {
+        for t in tasks
+            .iter()
+            .filter(|t| t.state == TaskState::Backlog && !t.held)
+        {
             let ready = t.depends_on.iter().all(|d| {
                 self.task(*d)
                     .is_ok_and(|d| task_engine::dependency_met(t, &d))
             });
-            if ready {
-                match self.start_task(t.id) {
-                    Ok(t) => started.push(t),
-                    Err(e) => {
-                        tracing::warn!(task = %t.id, "could not start: {e:#}");
-                        // Stays in Backlog (no legal transition), but surface why.
-                        if let Ok(mut fresh) = self.task(t.id) {
-                            fresh.error = Some(format!("could not start: {e:#}"));
-                            fresh.updated_at = Utc::now();
-                            let _ = self.save(&fresh);
-                        }
-                    }
-                }
+            if !ready {
+                continue;
+            }
+            let Some(claim) = self.claim(t.id) else {
+                continue;
+            };
+            if !self
+                .task(t.id)
+                .is_ok_and(|t| t.state == TaskState::Backlog && !t.held)
+            {
+                continue;
+            }
+            match self.start_claimed(&claim) {
+                Ok(t) => started.push(t),
+                // Still claimed, so no other start comes in between.
+                Err(e) => self.start_failed(t.id, &e),
             }
         }
         Ok(started)
     }
 
+    /// Ask for a Backlog task to run: ends its hold and starts it if its dependencies are
+    /// met. Otherwise it waits in Backlog like any other task and starts when they are.
+    pub fn release_task(self: &Arc<Self>, id: TaskId) -> Result<Task> {
+        let project = {
+            let _g = self.state_lock.lock().expect("state lock");
+            let mut task = self.task(id)?;
+            match task.state {
+                TaskState::Backlog => {}
+                TaskState::Note => bail!(
+                    "#{} is a note, not a task: create a task from it first",
+                    task.number
+                ),
+                state => bail!(
+                    "#{} is {}; only a task in Backlog can be started",
+                    task.number,
+                    format!("{state:?}").to_lowercase()
+                ),
+            }
+            if task.held {
+                task.held = false;
+                task.updated_at = Utc::now();
+                self.store.update_task(&task)?;
+                self.bus.publish(BusEvent::TaskChanged(task.clone()));
+            }
+            task.project_id
+        };
+        self.start_ready(project)?;
+        self.task(id)
+    }
+
+    /// Why a start of [`Runtime::start_ready`] failed, on the task. It stays in Backlog (no
+    /// legal transition) for a later start. Nothing is written on a task that has left Backlog
+    /// (cancelled meanwhile).
+    fn start_failed(&self, id: TaskId, error: &anyhow::Error) {
+        let _g = self.state_lock.lock().expect("state lock");
+        let Ok(mut task) = self.task(id) else { return };
+        if task.state != TaskState::Backlog {
+            return;
+        }
+        tracing::warn!(task = %id, "could not start: {error:#}");
+        task.error = Some(format!("could not start: {error:#}"));
+        task.updated_at = Utc::now();
+        if self.store.update_task(&task).is_ok() {
+            self.bus.publish(BusEvent::TaskChanged(task));
+        }
+    }
+
+    /// Claim the start of a task, or `None` while another start of it is under way. Every
+    /// start reads the task only once it has the claim, so it decides on the current state.
+    /// The claim is no lock: git runs while it is held, and other tasks start meanwhile.
+    fn claim(&self, id: TaskId) -> Option<Claim<'_>> {
+        let mut launching = self.launching.lock().expect("launching lock");
+        launching.insert(id).then(|| Claim {
+            launching: &self.launching,
+            id,
+        })
+    }
+
+    /// [`Runtime::claim`] for a start the caller asked for, which hears why it was refused.
+    fn claim_or_refuse(&self, id: TaskId) -> Result<Claim<'_>> {
+        match self.claim(id) {
+            Some(claim) => Ok(claim),
+            None => bail!("#{} is already being started", self.task(id)?.number),
+        }
+    }
+
     /// Create the worktree (first run) and launch the agent with the task description.
+    /// Refused, with nothing changed, while another start of the task is under way or when its
+    /// state allows none.
     pub fn start_task(self: &Arc<Self>, id: TaskId) -> Result<Task> {
-        let task = self.task(id)?;
+        let claim = self.claim_or_refuse(id)?;
+        self.start_claimed(&claim)
+    }
+
+    fn start_claimed(self: &Arc<Self>, claim: &Claim<'_>) -> Result<Task> {
+        let task = self.task(claim.id)?;
         let mut prompt = task.description.clone();
         if let Some(note) = self.workspace_note(&task) {
             prompt.push_str("\n\n");
@@ -957,6 +1060,7 @@ impl Runtime {
 
     /// Send a follow-up message to a task in Review: resumes the agent's session.
     pub fn send_message(self: &Arc<Self>, id: TaskId, text: String) -> Result<Task> {
+        let _claim = self.claim_or_refuse(id)?;
         let task = self.task(id)?;
         if task.state != TaskState::Review {
             bail!("task is {:?}; follow-ups need a task in review", task.state);
@@ -971,12 +1075,21 @@ impl Runtime {
         self.launch(task, text, session)
     }
 
+    /// The caller holds the task's claim and read `task` after taking it.
     fn launch(
         self: &Arc<Self>,
         mut task: Task,
         prompt: String,
         resume: Option<String>,
     ) -> Result<Task> {
+        // Before anything is made or recorded for the run.
+        if task_engine::next_state(task.state, &TaskAction::Start).is_err() {
+            bail!(
+                "#{} is {}; it cannot be started",
+                task.number,
+                format!("{:?}", task.state).to_lowercase()
+            );
+        }
         if task.mode == AgentMode::Interactive {
             bail!("interactive tasks run in a terminal pane (not yet supported by the runtime)");
         }
@@ -1005,7 +1118,19 @@ impl Runtime {
         }
         self.record_run(task.id, None);
         self.set_request(task.id, None);
-        self.transition(&mut task, TaskAction::Start)?;
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        // In one step with the change to Running: a cancel either comes before, and the start
+        // fails, or finds the run to stop.
+        let now_running = self.transition_then(&mut task, TaskAction::Start, |id| {
+            let run = Running {
+                cancel: Some(cancel_tx),
+            };
+            self.running.lock().expect("running lock").insert(id, run);
+        });
+        if let Err(e) = now_running {
+            self.keep_worktree(&task);
+            return Err(e);
+        }
 
         let cwd = task.worktree.clone().expect("worktree set above");
         let rules = if self.research(self.settings_scope(&task)) {
@@ -1022,13 +1147,6 @@ impl Runtime {
             model: task.model.clone(),
             extra_dirs: self.siblings(&task).into_iter().map(|p| p.root).collect(),
         };
-        let (cancel_tx, cancel_rx) = oneshot::channel();
-        self.running.lock().expect("running lock").insert(
-            task.id,
-            Running {
-                cancel: Some(cancel_tx),
-            },
-        );
         self.emit(task.id, AgentEventKind::UserMessage { text: prompt })?;
 
         let rt = Arc::clone(self);
@@ -1837,6 +1955,16 @@ impl Runtime {
     // ----- internals -----
 
     fn transition(&self, task: &mut Task, action: TaskAction) -> Result<()> {
+        self.transition_then(task, action, |_| ())
+    }
+
+    /// [`Runtime::transition`], with `then` run before any other state change can happen.
+    fn transition_then(
+        &self,
+        task: &mut Task,
+        action: TaskAction,
+        then: impl FnOnce(TaskId),
+    ) -> Result<()> {
         let _g = self.state_lock.lock().expect("state lock");
         // Re-read so concurrent changes (e.g. a cancel racing a finish) are not lost.
         let mut current = self.task(task.id)?;
@@ -1846,9 +1974,27 @@ impl Runtime {
         current.base = task.base.clone().or(current.base);
         current.worktree = task.worktree.clone().or(current.worktree);
         self.store.update_task(&current)?;
+        then(current.id);
         self.bus.publish(BusEvent::TaskChanged(current.clone()));
         *task = current;
         Ok(())
+    }
+
+    /// For a start that was called off after its worktree was made (the task was cancelled
+    /// meanwhile): the task keeps it, and a retry goes on in it. Without this the retry would
+    /// fail on the branch that already exists.
+    fn keep_worktree(&self, task: &Task) {
+        let _g = self.state_lock.lock().expect("state lock");
+        let Ok(mut current) = self.task(task.id) else {
+            return;
+        };
+        current.branch = task.branch.clone().or(current.branch);
+        current.base = task.base.clone().or(current.base);
+        current.worktree = task.worktree.clone().or(current.worktree);
+        match self.store.update_task(&current) {
+            Ok(()) => self.bus.publish(BusEvent::TaskChanged(current)),
+            Err(e) => tracing::warn!(task = %task.id, "recording the worktree failed: {e}"),
+        }
     }
 
     fn save(&self, task: &Task) -> Result<()> {

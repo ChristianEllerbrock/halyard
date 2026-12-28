@@ -288,6 +288,10 @@ pub struct Task {
     /// The user's note the task came from; `None`: the orchestrator's own task.
     #[serde(default)]
     pub note: Option<Note>,
+    /// Held back (`create_task` with `start: false`): a Backlog task that nothing starts by
+    /// itself, until it is released on purpose.
+    #[serde(default)]
+    pub held: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

@@ -434,6 +434,7 @@ impl BoardPanel {
                 "Done"
             }
             .into(),
+            Lane::Queued if task.held => "Held back".into(),
             Lane::Queued => {
                 let titles: Vec<&str> = deps
                     .iter()

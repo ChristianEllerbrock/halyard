@@ -40,6 +40,7 @@ fn task(p: &Project) -> Task {
         tokens: None,
         merged_commit: None,
         merged_from: None,
+        held: false,
         base: None,
         model: Some("opus".into()),
         created_at: now,

@@ -534,10 +534,21 @@ impl TerminalPanel {
         }
     }
 
-    fn copy(&mut self, cx: &mut Context<Self>) {
-        let session = self.program.session.as_ref();
-        if let Some(text) = session.and_then(|s| s.selected_text()) {
+    /// A right click copies the selected text and removes the selection, which shows that it
+    /// did. It never reaches the program. It ends a drag under way, so that the release of
+    /// the left button neither selects nor clicks.
+    fn on_right_mouse_down(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.selecting = None;
+        self.press = None;
+        self.copy(TerminalSession::take_selected_text, cx);
+    }
+
+    /// Put the text `selected` gets from the session on the clipboard, if there is any.
+    fn copy(&mut self, selected: fn(&TerminalSession) -> Option<String>, cx: &mut Context<Self>) {
+        let session = self.program.session.as_deref();
+        if let Some(text) = session.and_then(selected) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.notify();
         }
     }
 }
@@ -865,9 +876,12 @@ impl Render for TerminalPanel {
             .on_action(cx.listener(|this, _: &SendInterrupt, _, _| this.send(&[3])))
             .on_key_down(cx.listener(Self::on_key))
             .on_scroll(cx.listener(Self::on_scroll))
-            .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy(cx)))
+            .on_action(cx.listener(|this, _: &CopySelection, _, cx| {
+                this.copy(TerminalSession::selected_text, cx)
+            }))
             .on_action(cx.listener(|this, _: &PasteText, _, cx| this.paste(cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .size_full()
             .relative()
             .overflow_hidden()

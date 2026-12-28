@@ -86,6 +86,19 @@ impl InspectorPanel {
         }
     }
 
+    fn start(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        match self.model.update(cx, |m, _| m.release_task(id)) {
+            Ok(task) => match (task.state, task.error) {
+                (TaskState::Backlog, Some(e)) => self.set_msg(e, true, cx),
+                (TaskState::Backlog, None) => {
+                    self.set_msg("Starts when its dependencies are done", false, cx)
+                }
+                _ => self.set_msg("Starting", false, cx),
+            },
+            Err(e) => self.set_msg(format!("{e:#}"), true, cx),
+        }
+    }
+
     fn retry(&mut self, id: TaskId, cx: &mut Context<Self>) {
         match self.model.update(cx, |m, _| m.retry_task(id)) {
             Ok(()) => self.set_msg("Retrying", false, cx),
@@ -354,7 +367,15 @@ impl InspectorPanel {
             .flex()
             .flex_col()
             .gap_2()
-            .child(field("State", state_label(task.state), muted))
+            .child(field(
+                "State",
+                if task.held {
+                    "backlog, held back"
+                } else {
+                    state_label(task.state)
+                },
+                muted,
+            ))
             .child(field("Agent", task.agent.clone(), muted))
             .child(field(
                 "Model",
@@ -496,12 +517,20 @@ impl InspectorPanel {
             state,
             TaskState::Backlog | TaskState::Running | TaskState::Review
         );
+        let can_start = state == TaskState::Backlog && task.held;
         let can_retry = matches!(state, TaskState::Failed | TaskState::Cancelled);
         let can_merge = state == TaskState::Review;
         let can_diff =
             matches!(state, TaskState::Review | TaskState::Done) && task.branch.is_some();
 
         let mut actions = div().flex().flex_row().flex_wrap().gap_2();
+        if can_start {
+            actions = actions.child(
+                Button::new("act-start")
+                    .label("Start")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.start(id, cx))),
+            );
+        }
         if can_cancel {
             actions = actions.child(
                 Button::new("act-cancel")

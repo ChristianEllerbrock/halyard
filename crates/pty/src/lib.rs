@@ -452,6 +452,13 @@ impl TerminalSession {
         let lines: Vec<_> = text.lines().map(str::trim_end).collect();
         Some(lines.join("\n")).filter(|t| !t.is_empty())
     }
+
+    /// `selected_text`, removing the selection if there was any text in it.
+    pub fn take_selected_text(&self) -> Option<String> {
+        let text = self.selected_text()?;
+        self.clear_selection();
+        Some(text)
+    }
 }
 
 impl Drop for TerminalSession {
