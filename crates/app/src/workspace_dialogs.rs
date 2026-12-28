@@ -368,6 +368,12 @@ pub fn ask_add(scope: Scope, window: &mut Window, cx: &mut App) {
             .filter(|p| !m.tasks_of(*p).is_empty() || m.runtime().has_settings(*p))
             .filter_map(|p| m.project(p).map(|p| p.name.clone()))
             .collect();
+        // Folders new to Halyard are left out: nothing about them asked before.
+        let added: Vec<(String, bool)> = known(&draft.borrow().ticked)
+            .into_iter()
+            .filter_map(|p| Some((m.project(p)?.name.clone(), m.auto_merge(p))))
+            .collect();
+        let unasked = auto_merge_note(m.auto_merge(scope), &added);
         let running = matches!(scope, Scope::Project(_)) && m.orchestrator_alive(scope, cx);
         let body = div()
             .flex()
@@ -389,6 +395,9 @@ pub fn ask_add(scope: Scope, window: &mut Window, cx: &mut App) {
             ))
             .when(!moving.is_empty(), |d| {
                 d.child(div().text_color(theme.warning).child(moving_note(&moving)))
+            })
+            .when_some(unasked, |d, note| {
+                d.child(div().text_color(theme.warning).child(note))
             });
         let (model, draft) = (model.clone(), draft.clone());
         alert
@@ -424,6 +433,23 @@ fn new_project_note(names: &[String]) -> String {
          wrap-up text and the values of credentials.",
         names.join(", ")
     )
+}
+
+/// The warning when repositories that asked before a merge join a project that does not.
+/// `added` holds each one's name and whether it has auto-merge on.
+fn auto_merge_note(on_here: bool, added: &[(String, bool)]) -> Option<String> {
+    let asked: Vec<&str> = added
+        .iter()
+        .filter(|(_, on)| on_here && !on)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    (!asked.is_empty()).then(|| {
+        format!(
+            "Auto-merge is on in this project, so finished tasks in {} will be merged without \
+             asking.",
+            asked.join(", ")
+        )
+    })
 }
 
 /// What happens to repositories that bring tasks or settings.
@@ -656,6 +682,26 @@ mod tests {
         assert!(moving_note(&["web".into()]).starts_with("web becomes part of this project: its"));
         let two = moving_note(&["web".into(), "api".into()]);
         assert!(two.starts_with("web, api become part of this project: their"));
+    }
+
+    #[test]
+    fn repositories_that_asked_are_named_when_they_join_auto_merge() {
+        let added = [
+            ("web".to_string(), false),
+            ("docs".to_string(), true),
+            ("api".to_string(), false),
+        ];
+        let note = |names: &str| {
+            Some(format!(
+                "Auto-merge is on in this project, so finished tasks in {names} will be merged \
+                 without asking."
+            ))
+        };
+        assert_eq!(auto_merge_note(true, &added[..2]), note("web"));
+        assert_eq!(auto_merge_note(true, &added), note("web, api"));
+        assert_eq!(auto_merge_note(true, &added[1..2]), None);
+        assert_eq!(auto_merge_note(true, &[]), None);
+        assert_eq!(auto_merge_note(false, &added), None);
     }
 
     #[test]
