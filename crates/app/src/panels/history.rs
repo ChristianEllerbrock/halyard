@@ -1579,6 +1579,9 @@ impl HistoryPanel {
     fn switcher(&self, theme: &Theme, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         let workspace = self.workspace?;
         let model = self.model.read(cx);
+        if !model.several(workspace.into()) {
+            return None;
+        }
         let repositories: Vec<(ProjectId, SharedString)> = model
             .scope_projects(workspace.into())
             .into_iter()

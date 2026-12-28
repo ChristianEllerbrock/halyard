@@ -1,26 +1,43 @@
-//! Center tab: the settings of one project, for the work done in it on its own: code or
-//! research, which AIs take its tasks, credentials, the wrap-up, how tasks are merged.
+//! Center tab "Project settings": the one page of a project, whether it has one repository or
+//! several (a `Workspace` inside). Its name, repositories, then what holds for all of them:
+//! code or research, which AIs take its tasks, credentials, the wrap-up, how tasks are merged,
+//! and removing it.
 
 use crate::panels::credentials::CredentialsSection;
 use crate::panels::scope_settings::{Part, ScopeSettings};
 use crate::panels::wrap_up::WrapUpSection;
-use crate::state::{AppModel, CenterView, OpenTarget};
+use crate::state::{AppModel, CenterView, ModelEvent, OpenTarget};
 use crate::zoom::zpx;
+use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
 };
-use orch_core::model::ProjectId;
+use orch_core::model::{ProjectId, Scope};
 
 pub struct ProjectSettingsPanel {
-    project: ProjectId,
+    scope: Scope,
     model: Entity<AppModel>,
     focus_handle: FocusHandle,
+    /// Whether it is its group's displayed tab, as it last reported.
+    active: bool,
+    page: Page,
+}
+
+/// The parts of the page that are views of their own; built anew when the scope changes.
+struct Page {
+    error: Option<String>,
+    /// Saved when the field loses focus or on Return.
+    name: Entity<InputState>,
+    _name: Subscription,
     work: Entity<ScopeSettings>,
     workers: Entity<ScopeSettings>,
     merging: Entity<ScopeSettings>,
@@ -29,52 +46,220 @@ pub struct ProjectSettingsPanel {
 }
 
 impl ProjectSettingsPanel {
-    pub fn project(&self) -> ProjectId {
-        self.project
+    pub fn scope(&self) -> Scope {
+        self.scope
     }
 
-    pub fn new(project: ProjectId, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// What the tab is opened as.
+    pub fn target_of(scope: Scope) -> OpenTarget {
+        match scope {
+            Scope::Project(project) => OpenTarget::ProjectSettings { project },
+            Scope::Workspace(workspace) => OpenTarget::WorkspaceSettings { workspace },
+        }
+    }
+
+    pub fn new(scope: Scope, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = AppModel::global(cx);
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
-        let wrap_up = cx.new(|cx| WrapUpSection::new(project.into(), window, cx));
         Self {
-            project,
+            scope,
             model,
             focus_handle: cx.focus_handle(),
-            work: cx.new(|cx| ScopeSettings::new(Part::KindOfWork, project.into(), cx)),
-            workers: cx.new(|cx| ScopeSettings::new(Part::Workers, project.into(), cx)),
-            merging: cx.new(|cx| ScopeSettings::new(Part::Merging, project.into(), cx)),
-            credentials: cx.new(|cx| CredentialsSection::new(project.into(), cx)),
-            wrap_up,
+            active: false,
+            page: Self::page(scope, window, cx),
+        }
+    }
+
+    /// The project became one with several repositories: the same tab shows its page.
+    pub fn set_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active {
+            AppModel::report_view(self.view(), false, cx);
+        }
+        self.scope = scope;
+        self.page = Self::page(scope, window, cx);
+        if self.active {
+            AppModel::report_view(self.view(), true, cx);
+        }
+        cx.notify();
+    }
+
+    fn page(scope: Scope, window: &mut Window, cx: &mut Context<Self>) -> Page {
+        let current = AppModel::global(cx)
+            .read(cx)
+            .scope_name(scope)
+            .unwrap_or_default();
+        let name = cx.new(|cx| InputState::new(window, cx).default_value(current));
+        let subscription = cx.subscribe(&name, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                let name = input.read(cx).value().to_string();
+                let scope = this.scope;
+                let res = this.model.update(cx, |m, cx| m.rename(scope, &name, cx));
+                this.page.error = res.err().map(|e| format!("{e:#}"));
+                cx.notify();
+            }
+        });
+        Page {
+            error: None,
+            name,
+            _name: subscription,
+            work: cx.new(|cx| ScopeSettings::new(Part::KindOfWork, scope, cx)),
+            workers: cx.new(|cx| ScopeSettings::new(Part::Workers, scope, cx)),
+            merging: cx.new(|cx| ScopeSettings::new(Part::Merging, scope, cx)),
+            credentials: cx.new(|cx| CredentialsSection::new(scope, cx)),
+            wrap_up: cx.new(|cx| WrapUpSection::new(scope, window, cx)),
         }
     }
 
     fn view(&self) -> CenterView {
-        CenterView::Target(OpenTarget::ProjectSettings {
-            project: self.project,
-        })
+        CenterView::Target(Self::target_of(self.scope))
     }
+
+    /// The project's repositories, each with a button to remove it while there are several,
+    /// and "Add repository…".
+    fn repositories(&self, cx: &App) -> Div {
+        let theme = cx.theme().clone();
+        let muted = theme.muted_foreground;
+        let m = self.model.read(cx);
+        let repositories = m.repositories(self.scope);
+        let several = repositories.len() > 1;
+        let scope = self.scope;
+
+        let mut list = div().flex().flex_col().gap_2();
+        for (ix, (project, name)) in repositories.into_iter().enumerate() {
+            let path = m
+                .project_root(project)
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            list = list.child(repository_row(
+                ix, scope, project, name, path, several, &theme,
+            ));
+        }
+        let about = if several {
+            "One orchestrator works on these repositories together. Each task belongs to one of \
+             them and is merged there; its agent can read the others. A task that depends on one \
+             in another repository starts when that one is merged. A running orchestrator is told \
+             about a repository you add when it next starts."
+        } else {
+            "Add a repository to have one orchestrator work on several that belong together."
+        };
+        list.child(
+            div().flex().flex_row().child(
+                Button::new("add-repository")
+                    .small()
+                    .outline()
+                    .icon(IconName::FolderPlus)
+                    .label("Add repository\u{2026}")
+                    .on_click(move |_, window, cx| {
+                        crate::workspace_dialogs::ask_add(scope, window, cx)
+                    }),
+            ),
+        )
+        .child(div().text_sm().text_color(muted).child(about))
+    }
+
+    /// Removing the project, or splitting it into one project per repository.
+    fn removal(&self, cx: &App) -> Div {
+        let projects = self.model.read(cx).scope_projects(self.scope);
+        let button = Button::new("remove-project").small().outline();
+        let button = match (self.scope, projects.as_slice()) {
+            (Scope::Workspace(id), [_, _, ..]) => button
+                .label("Split into single projects\u{2026}")
+                .on_click(move |_, window, cx| crate::workspace_dialogs::ask_split(id, window, cx)),
+            (_, projects) => {
+                let project = projects.first().copied();
+                button
+                    .label("Remove project\u{2026}")
+                    .on_click(move |_, _, cx| {
+                        if let Some(p) = project {
+                            AppModel::global(cx)
+                                .update(cx, |_, cx| cx.emit(ModelEvent::AskRemoveProject(p)));
+                        }
+                    })
+            }
+        };
+        div().flex().flex_row().child(button)
+    }
+}
+
+fn repository_row(
+    ix: usize,
+    scope: Scope,
+    project: ProjectId,
+    name: String,
+    path: String,
+    several: bool,
+    theme: &gpui_kit::component::Theme,
+) -> impl IntoElement + use<> {
+    let muted = theme.muted_foreground;
+    let label = if several && ix == 0 {
+        format!("{name} (orchestrator starts here)")
+    } else {
+        name.clone()
+    };
+    let remove = match scope {
+        Scope::Workspace(id) if several => Some(
+            Button::new(("remove-repository", ix))
+                .small()
+                .ghost()
+                .icon(IconName::Trash)
+                .tooltip(SharedString::from(format!(
+                    "Remove {name} from the project"
+                )))
+                .on_click(move |_, window, cx| {
+                    crate::workspace_dialogs::ask_remove_repository(id, project, window, cx)
+                }),
+        ),
+        _ => None,
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(div().text_sm().child(label))
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(muted)
+                        .font_family(theme.mono_font_family.clone())
+                        .child(path),
+                ),
+        )
+        .children(remove)
 }
 
 impl gpui_kit::base::dock::Panel for ProjectSettingsPanel {
     fn panel_name(&self) -> &'static str {
-        "project_settings"
+        match self.scope {
+            Scope::Project(_) => "project_settings",
+            Scope::Workspace(_) => "workspace_settings",
+        }
     }
 
     fn dump(&self, _: &App) -> gpui_kit::base::dock::PanelState {
-        crate::layout::panel_state(
-            self.panel_name(),
-            &crate::layout::ProjectInfo {
-                project: self.project,
-            },
-        )
+        let name = self.panel_name();
+        match self.scope {
+            Scope::Project(project) => {
+                crate::layout::panel_state(name, &crate::layout::ProjectInfo { project })
+            }
+            Scope::Workspace(workspace) => {
+                crate::layout::panel_state(name, &crate::layout::WorkspaceInfo { workspace })
+            }
+        }
     }
 
     fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.active = active;
         AppModel::report_view(self.view(), active, cx);
     }
 
     fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.active = false;
         AppModel::report_view(self.view(), false, cx);
     }
 }
@@ -83,7 +268,7 @@ impl Panel for ProjectSettingsPanel {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let closable = gpui_kit::base::dock::Panel::closable(self, cx);
         crate::tab_menu::tab_title(
-            SharedString::from(self.model.read(cx).repo_tab(self.project, "Settings")),
+            SharedString::from("Project settings"),
             cx.entity_id(),
             closable,
         )
@@ -101,27 +286,24 @@ impl Focusable for ProjectSettingsPanel {
 impl Render for ProjectSettingsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let muted = theme.muted_foreground;
         let root = div()
             .id("project-settings")
             .size_full()
             .bg(theme.background)
             .overflow_y_scroll()
             .track_focus(&self.focus_handle);
-        let m = self.model.read(cx);
-        let Some(p) = m.project(self.project) else {
+        if self.model.read(cx).scope_name(self.scope).is_none() {
             return root.child(
                 div()
                     .p_6()
                     .text_sm()
-                    .text_color(theme.muted_foreground)
+                    .text_color(muted)
                     .child("This project was removed."),
             );
-        };
-        let (name, path) = (p.name.clone(), p.root.display().to_string());
-        let shared = m
-            .workspaces()
-            .iter()
-            .any(|w| w.projects.contains(&self.project));
+        }
+        let section = |title: &'static str| div().pt_2().text_xs().text_color(muted).child(title);
+        let page = &self.page;
 
         root.child(
             div()
@@ -132,41 +314,25 @@ impl Render for ProjectSettingsPanel {
                 .gap_4()
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_lg()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child("Project settings"),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child(name),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .font_family(theme.mono_font_family.clone())
-                                .child(path),
-                        ),
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child("Project settings"),
                 )
-                .when(shared, |d| {
-                    d.child(div().text_sm().text_color(theme.muted_foreground).child(
-                        "These settings apply to work done in this project on its own. Work \
-                         done in a workspace follows the workspace's settings.",
-                    ))
+                .when_some(page.error.clone(), |d, e| {
+                    d.child(div().text_sm().text_color(theme.danger).child(e))
                 })
-                .child(self.work.clone())
-                .child(self.workers.clone())
-                .child(self.credentials.clone())
-                .child(self.wrap_up.clone())
-                .child(self.merging.clone()),
+                .child(section("NAME"))
+                .child(Input::new(&page.name))
+                .child(section("REPOSITORIES"))
+                .child(self.repositories(cx))
+                .child(page.work.clone())
+                .child(page.workers.clone())
+                .child(page.credentials.clone())
+                .child(page.wrap_up.clone())
+                .child(page.merging.clone())
+                .child(section("REMOVE"))
+                .child(self.removal(cx)),
         )
     }
 }

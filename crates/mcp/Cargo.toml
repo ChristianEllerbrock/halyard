@@ -23,7 +23,7 @@ http = "1"
 http-body-util = "0.1"
 bytes = "1"
 tower-service = "0.3"
+chrono = { workspace = true }
 
 [dev-dependencies]
 rmcp = { version = "3.16", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }
-chrono = { workspace = true }

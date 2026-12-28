@@ -8,7 +8,10 @@ pub(crate) fn orchestrator_rules(repos: &[String]) -> String {
     let which = if repos.is_empty() {
         "This is a research project".to_string()
     } else {
-        format!("Research projects in this workspace: {}", repos.join(", "))
+        format!(
+            "Repositories of this research project: {}",
+            repos.join(", ")
+        )
     };
     format!("{which}. {ORCHESTRATOR}")
 }

@@ -1,6 +1,8 @@
 //! Right dock panel: details and actions for the selected task.
 
 use super::commit_details::CommitDetailsView;
+use super::linked;
+use crate::file_links::{LinkCache, Places};
 use crate::format::fmt_tokens;
 use crate::state::{AppModel, ModelEvent, OpenTarget};
 use chrono::{DateTime, Utc};
@@ -37,6 +39,8 @@ pub struct InspectorPanel {
     diff: Option<Result<String, String>>,
     diff_loading: bool,
     merging: bool,
+    /// Task results with the files they name turned into links.
+    links: LinkCache<TaskId, TaskState>,
     commit_details: Entity<CommitDetailsView>,
     focus_handle: FocusHandle,
 }
@@ -58,9 +62,14 @@ impl InspectorPanel {
             diff: None,
             diff_loading: false,
             merging: false,
+            links: Default::default(),
             commit_details: cx.new(CommitDetailsView::new),
             focus_handle: cx.focus_handle(),
         }
+    }
+
+    fn links_mut(&mut self) -> &mut LinkCache<TaskId, TaskState> {
+        &mut self.links
     }
 
     fn set_msg(&mut self, text: impl Into<String>, error: bool, cx: &mut Context<Self>) {
@@ -419,9 +428,24 @@ impl InspectorPanel {
         }
         if let Some(r) = &task.result {
             let r: String = r.chars().take(MAX_RESULT).collect();
+            let places = Places {
+                worktree: task
+                    .worktree
+                    .as_ref()
+                    .map(|w| w.to_string_lossy().into_owned()),
+                root: self.model.read(cx).project_root(task.project_id),
+                project: Some(task.project_id),
+                task: Some(id),
+                kept: self.model.read(cx).kept_dir(id),
+            };
+            if self.links.want(id, &r, task.state) {
+                let jobs = vec![(id, r.clone())];
+                linked::work_out(places.clone(), jobs, task.state, Self::links_mut, cx);
+            }
+            let shown = self.links.shown(id, &r).to_string();
             details = details.child(field(
                 "Result",
-                TextView::markdown("inspector-result", r),
+                linked::markdown("inspector-result", shown, &places),
                 muted,
             ));
         }

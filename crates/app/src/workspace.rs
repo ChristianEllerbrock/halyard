@@ -7,7 +7,7 @@ use crate::format::fmt_tokens;
 use crate::layout;
 use crate::panels::{
     BoardPanel, CodePanel, DiffPanel, HistoryPanel, InspectorPanel, ProjectSettingsPanel,
-    RebasePanel, StatsPanel, TerminalPanel, ThreadPanel, WorkspaceSettingsPanel,
+    RebasePanel, StatsPanel, TerminalPanel, ThreadPanel,
 };
 use crate::projects_view::ProjectsView;
 use crate::state::{AppModel, CenterView, Lane, ModelEvent, OpenTarget};
@@ -34,7 +34,7 @@ use gpui_kit::gpui::{
     AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render,
     Styled as _, Task, Window, div, prelude::FluentBuilder as _, px,
 };
-use orch_core::model::{ProjectId, Scope, TaskId, TaskState};
+use orch_core::model::{ProjectId, Scope, TaskId, TaskState, WorkspaceId};
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -109,8 +109,7 @@ fn of_its_scope_alone(view: &Arc<dyn PanelView>) -> bool {
     let view = view.view();
     view.clone().downcast::<HistoryPanel>().is_ok()
         || view.clone().downcast::<StatsPanel>().is_ok()
-        || view.clone().downcast::<ProjectSettingsPanel>().is_ok()
-        || view.downcast::<WorkspaceSettingsPanel>().is_ok()
+        || view.downcast::<ProjectSettingsPanel>().is_ok()
 }
 
 /// Whether a tab of `owner` is shown while `scope`, holding `projects`, is selected.
@@ -550,6 +549,18 @@ impl Workspace {
                 let panel = cx.new(|cx| CodePanel::new(*p, root, path, rev, window, cx));
                 self.add_center(panel, project, window, cx)
             }
+            OpenTarget::Kept { task, path } => {
+                let model = self.model.read(cx);
+                let (Some(p), Some(dir)) = (
+                    model.task(*task).map(|t| t.project_id),
+                    model.kept_dir(*task),
+                ) else {
+                    return;
+                };
+                let (task, path) = (*task, path.clone());
+                let panel = cx.new(|cx| CodePanel::kept(task, p, dir, path, window, cx));
+                self.add_center(panel, project, window, cx)
+            }
             OpenTarget::History { project: p } => {
                 let p = *p;
                 let panel = cx.new(|cx| HistoryPanel::new(p, None, window, cx));
@@ -573,7 +584,7 @@ impl Workspace {
             }
             OpenTarget::ProjectSettings { project: p } => {
                 let p = *p;
-                let panel = cx.new(|cx| ProjectSettingsPanel::new(p, window, cx));
+                let panel = cx.new(|cx| ProjectSettingsPanel::new(p.into(), window, cx));
                 self.add_center(panel, project, window, cx)
             }
             OpenTarget::Stats { project: p } => {
@@ -588,7 +599,7 @@ impl Workspace {
             }
             OpenTarget::WorkspaceSettings { workspace } => {
                 let w = *workspace;
-                let panel = cx.new(|cx| WorkspaceSettingsPanel::new(w, window, cx));
+                let panel = cx.new(|cx| ProjectSettingsPanel::new(w.into(), window, cx));
                 self.add_tab(panel, Some(w.into()), DockPlacement::Center, window, cx)
             }
             _ => {
@@ -820,19 +831,19 @@ impl Workspace {
             return false;
         };
         let model = self.model.clone();
+        // A repository that is part of a project with several is shown as that project.
+        let (saved, shown_as) = {
+            let m = model.read(cx);
+            let home = |p| m.home_among(p, saved.shown_workspace);
+            let shown_as = saved
+                .shown_workspace
+                .filter(|w| m.workspace(*w).is_some())
+                .or_else(|| saved.shown_project.and_then(home));
+            (layout::regroup(&saved, &home), shown_as)
+        };
         let Some(state) = ({
             let m = model.read(cx);
-            let dock = match saved.shown_workspace.and_then(|w| m.workspace(w)) {
-                // A layout from before may have each repository's Graph and Stats there.
-                Some(w) => layout::merge_workspace_tabs(
-                    saved.dock.clone(),
-                    w.id,
-                    &w.projects,
-                    saved.shown_project,
-                ),
-                None => saved.dock.clone(),
-            };
-            layout::prune_dock(&dock, &|s| layout::restorable(s, m))
+            layout::prune_dock(&saved.dock, &|s| layout::restorable(s, m))
         }) else {
             return false;
         };
@@ -887,9 +898,7 @@ impl Workspace {
         self.shown_project = saved
             .shown_project
             .filter(|p| model.read(cx).project(*p).is_some());
-        let workspace = saved
-            .shown_workspace
-            .filter(|w| model.read(cx).workspace(*w).is_some());
+        let workspace = shown_as;
         model.update(cx, |m, cx| {
             if let Some(w) = workspace {
                 m.select_scope(w.into(), cx);
@@ -902,8 +911,9 @@ impl Workspace {
         // it is and have it follow the selection.
         self.sync_placement(cx);
         self.retarget_side_graphs(cx);
-        // A workspace deleted since: its projects' tabs are sorted out by `sync_project`.
-        if self.shown_project.is_some() && workspace.is_some() == saved.shown_workspace.is_some() {
+        // Something else is shown than was saved (a workspace deleted since, or one the shown
+        // repository joined): the tabs are sorted out by `sync_project`.
+        if self.shown_project.is_some() && workspace == saved.shown_workspace {
             let m = model.read(cx);
             // A layout from before may have a project's own tabs open in a workspace, or
             // another project's at a side: then `sync_project` has to sort the tabs.
@@ -1018,10 +1028,9 @@ impl Workspace {
             self.tabs.insert(target, id);
         } else if let Ok(p) = any.clone().downcast::<ProjectSettingsPanel>() {
             self.closers.insert(id, closer(p.clone()));
-            let project = p.read(cx).project();
-            self.own(p, view, project, placement);
-            self.tabs
-                .insert(OpenTarget::ProjectSettings { project }, id);
+            let scope = p.read(cx).scope();
+            self.own(p, view, scope, placement);
+            self.tabs.insert(ProjectSettingsPanel::target_of(scope), id);
         } else if let Ok(p) = any.clone().downcast::<StatsPanel>() {
             self.closers.insert(id, closer(p.clone()));
             let (scope, target) = {
@@ -1030,12 +1039,6 @@ impl Workspace {
             };
             self.own(p, view, scope, placement);
             self.tabs.entry(target).or_insert(id);
-        } else if let Ok(p) = any.clone().downcast::<WorkspaceSettingsPanel>() {
-            self.closers.insert(id, closer(p.clone()));
-            let workspace = p.read(cx).workspace();
-            self.own(p, view, workspace, placement);
-            self.tabs
-                .insert(OpenTarget::WorkspaceSettings { workspace }, id);
         } else if let Ok(p) = any.downcast::<DiffPanel>() {
             self.closers.insert(id, closer(p.clone()));
             let (target, preview) = {
@@ -1108,7 +1111,9 @@ impl Workspace {
             | OpenTarget::Rebase { project, .. }
             | OpenTarget::ProjectSettings { project }
             | OpenTarget::Stats { project } => Some(*project),
-            OpenTarget::TaskDiff { task } => self.model.read(cx).task(*task).map(|t| t.project_id),
+            OpenTarget::TaskDiff { task } | OpenTarget::Kept { task, .. } => {
+                self.model.read(cx).task(*task).map(|t| t.project_id)
+            }
             OpenTarget::Board
             | OpenTarget::WorkspaceSettings { .. }
             | OpenTarget::WorkspaceHistory { .. }
@@ -1134,6 +1139,11 @@ impl Workspace {
     /// Show only the tabs of the selected project, or of the selected workspace and its
     /// projects: stash the others, restore its own.
     fn sync_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Before anything is stashed: a repository may just have become one of several.
+        if let Some((project, workspace)) = self.model.update(cx, |m, _| m.take_grown()) {
+            self.grow_tabs(project, workspace, window, cx);
+        }
+        self.drop_grouped_tabs(window, cx);
         let (Some(scope), Some(project)) = ({
             let m = self.model.read(cx);
             (m.scope(), m.selected_project())
@@ -1286,6 +1296,94 @@ impl Workspace {
         self.schedule_save(cx);
     }
 
+    /// `project` got more repositories: its Graph, Stats and settings tabs become those of
+    /// `workspace`, where they are.
+    fn grow_tabs(
+        &mut self,
+        project: ProjectId,
+        workspace: WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (from, to) = (Scope::Project(project), Scope::Workspace(workspace));
+        let tabs: Vec<(PanelId, Arc<dyn PanelView>)> = self
+            .owned
+            .iter()
+            .filter(|(_, t)| t.owner == from && of_its_scope_alone(&t.view))
+            .map(|(id, t)| (*id, t.view.clone()))
+            .collect();
+        for (id, view) in &tabs {
+            let view = view.view();
+            let target = if let Ok(p) = view.clone().downcast::<HistoryPanel>() {
+                p.update(cx, |p, cx| {
+                    p.show(Some(workspace), project, cx);
+                    p.target()
+                })
+            } else if let Ok(p) = view.clone().downcast::<StatsPanel>() {
+                p.update(cx, |p, cx| {
+                    p.set_scope(to, cx);
+                    p.target()
+                })
+            } else if let Ok(p) = view.downcast::<ProjectSettingsPanel>() {
+                p.update(cx, |p, cx| p.set_scope(to, window, cx));
+                ProjectSettingsPanel::target_of(to)
+            } else {
+                continue;
+            };
+            if let Some(tab) = self.owned.get_mut(id) {
+                tab.owner = to;
+            }
+            self.tabs.retain(|_, t| t != id);
+            self.tabs.insert(target, *id);
+        }
+        let moved = |id: &PanelId| tabs.iter().any(|(t, _)| t == id);
+        if let Some(stash) = self.stashed.get_mut(&from) {
+            let (gone, kept): (Vec<_>, Vec<_>) = stash.tabs.iter().partition(|id| moved(id));
+            let (gone_active, kept_active): (Vec<_>, Vec<_>) =
+                stash.active.iter().partition(|id| moved(id));
+            (stash.tabs, stash.active) = (kept, kept_active);
+            let stash = self.stashed.entry(to).or_default();
+            stash.tabs.extend(gone);
+            stash.active.extend(gone_active);
+        }
+        // The displayed one says what it shows now.
+        self.report_center(window, cx);
+        self.schedule_save(cx);
+    }
+
+    /// Close the Graph, Stats and settings tabs of repositories that are part of a project
+    /// with several: only that one has these.
+    fn drop_grouped_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let m = self.model.read(cx);
+        let gone: Vec<PanelId> = self
+            .owned
+            .iter()
+            .filter(|(_, t)| {
+                matches!(t.owner, Scope::Project(p) if m.home_of(p).is_some())
+                    && of_its_scope_alone(&t.view)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        for id in &gone {
+            if let Some(tab) = self.owned.remove(id)
+                && self.dock.read(cx).panel(*id).is_some()
+            {
+                self.dock
+                    .update(cx, |area, cx| (tab.remove)(area, window, cx));
+            }
+            self.closers.remove(id);
+        }
+        for stash in self.stashed.values_mut() {
+            stash.tabs.retain(|id| !gone.contains(id));
+            stash.active.retain(|id| !gone.contains(id));
+        }
+        self.tabs.retain(|_, id| !gone.contains(id));
+        self.schedule_save(cx);
+    }
+
     /// The tabs of one scope alone in the side docks, with where they are.
     fn scoped_tabs_at_sides(&self, cx: &Context<Self>) -> Vec<(PanelId, DockPlacement)> {
         let area = self.dock.read(cx);
@@ -1407,7 +1505,8 @@ impl Workspace {
         });
     }
 
-    /// "Remove repo…": confirm, then remove the project from Halyard.
+    /// "Remove project…", for one with a single repository: confirm, then remove it from
+    /// Halyard.
     fn ask_remove_project(
         &mut self,
         project: ProjectId,
@@ -1415,7 +1514,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let model = self.model.read(cx);
-        let Some(name) = model.project(project).map(|p| p.name.clone()) else {
+        // The project may be a `Workspace` that has this one repository left.
+        let scope = model.shown_scope(project);
+        if model.project(project).is_none() || model.several(scope) {
+            return;
+        }
+        let Some(name) = model.scope_name(scope) else {
             return;
         };
         let tasks = model.tasks_of(project);
@@ -1426,18 +1530,19 @@ impl Workspace {
             .map(|t| t.title.clone())
             .collect();
         let unmerged = model.unmerged_branches(project);
-        let orchestrator = model.orchestrator_alive(project.into(), cx);
-        let beside = model.running_beside(project.into(), &[project], cx);
+        let orchestrator =
+            model.orchestrator_alive(project.into(), cx) || model.orchestrator_alive(scope, cx);
+        let beside = model.running_beside(scope, &[project], cx);
         let mut blockers = Vec::new();
         if orchestrator {
             blockers.push(
                 "Its orchestrator is still running. Quit it in its terminal tab first.".to_string(),
             );
         }
-        if let Some(workspace) = beside {
+        if let Some(other) = beside.filter(|_| !orchestrator) {
             blockers.push(format!(
-                "The orchestrator of the workspace {workspace} is still running and works on \
-                 this project too. Quit it in its terminal tab first."
+                "The orchestrator of {other} is still running and works on this repository too. \
+                 Quit it in its terminal tab first."
             ));
         }
         if !running.is_empty() {
@@ -1513,7 +1618,7 @@ impl Workspace {
                 alert.ok_text("Close").show_cancel(false)
             } else {
                 alert
-                    .ok_text("Remove repo")
+                    .ok_text("Remove project")
                     .ok_variant(ButtonVariant::Danger)
                     .on_ok(move |_, window, cx| {
                         let res =
@@ -1616,12 +1721,14 @@ impl Workspace {
             .update(cx, |m, _| m.orchestrator_spawn(scope, goal))
         {
             Ok(spawn) => {
-                let title = match scope {
-                    Scope::Project(_) => "Orchestrator".to_string(),
-                    Scope::Workspace(_) => format!(
+                let m = self.model.read(cx);
+                let title = if m.several(scope) {
+                    format!(
                         "Orchestrator \u{b7} {}",
-                        self.model.read(cx).scope_name(scope).unwrap_or_default()
-                    ),
+                        m.scope_name(scope).unwrap_or_default()
+                    )
+                } else {
+                    "Orchestrator".to_string()
                 };
                 let term = cx.new(|cx| TerminalPanel::new(title, spawn, cx));
                 self.orchestrator_terms.insert(scope, term.clone());
@@ -2230,7 +2337,6 @@ fn type_line(term: &Entity<TerminalPanel>, text: &str, cx: &mut Context<Workspac
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch_core::model::WorkspaceId;
 
     #[test]
     fn a_scopes_own_tabs_show_only_there() {

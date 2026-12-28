@@ -3,11 +3,15 @@
 
 pub mod credentials;
 mod explain;
+pub mod kept;
+pub mod mentions;
 mod owner;
+mod projects;
 mod research;
 mod takeover;
 
 pub use explain::Explanation;
+pub use projects::folder_name;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Local, Utc};
@@ -18,7 +22,7 @@ use orch_core::model::{
     AgentEvent, AgentEventKind, AgentMode, AgentSpec, Difficulty, Note, NoteKind, Project,
     ProjectId, Scope, Task, TaskId, TaskState, Workspace, WorkspaceId,
 };
-use orch_core::store::{Run, Store};
+use orch_core::store::{Change, Run, Store};
 use orch_core::task_engine::{self, TaskAction};
 use orch_git::{
     BranchLoss, Branches, MergeOutcome, NewCommit, RebaseRange, Repo, ResetMode, ResetUndo,
@@ -223,6 +227,10 @@ impl Runtime {
             }
         }
         owner::sweep(dir);
+        // Every task was read without an error: what no task owns can go.
+        if let Some(base) = self.store.kept_dir() {
+            kept::sweep(&base, |id| matches!(self.store.get_task(id), Ok(None)));
+        }
         Ok(interrupted)
     }
 
@@ -267,6 +275,17 @@ impl Runtime {
         };
         if let Err(e) = self.store.set_run(task, &run) {
             tracing::warn!(%task, "recording the run failed: {e}");
+        }
+    }
+
+    /// Where the pictures kept of a task are (see [`kept`]); none for a store in memory.
+    pub fn kept_dir(&self, task: TaskId) -> Option<PathBuf> {
+        Some(self.store.kept_dir()?.join(task.to_string()))
+    }
+
+    fn remove_kept(&self, task: TaskId) {
+        if let Some(base) = self.store.kept_dir() {
+            kept::remove(&base, task);
         }
     }
 
@@ -343,22 +362,6 @@ impl Runtime {
         self.set_setting(&difficulty_model_key(agent, d), model)
     }
 
-    /// The scope whose settings a task follows: the workspace it was made in, if that still
-    /// exists and still has the task's project; else the project.
-    pub fn settings_scope(&self, task: &Task) -> Scope {
-        self.scope_for(task.project_id, task.workspace_id)
-    }
-
-    /// [`Runtime::settings_scope`] of a task of `project` made in `workspace`.
-    fn scope_for(&self, project: ProjectId, workspace: Option<WorkspaceId>) -> Scope {
-        workspace
-            .filter(|w| {
-                self.workspace(*w)
-                    .is_some_and(|w| w.projects.contains(&project))
-            })
-            .map_or(Scope::Project(project), Scope::Workspace)
-    }
-
     /// The AIs that may take the scope's tasks, in the agent list's order. All of them
     /// unless the user narrowed it (names no longer configured are ignored).
     pub fn workers(&self, scope: impl Into<Scope>) -> Vec<String> {
@@ -419,46 +422,6 @@ impl Runtime {
         self.workspaces().into_iter().find(|w| w.id == id)
     }
 
-    /// Create a workspace or change its name, projects or orchestrator agent.
-    pub fn save_workspace(&self, w: Workspace) -> Result<Workspace> {
-        let mut projects = Vec::new();
-        for p in &w.projects {
-            self.project(*p)?;
-            if !projects.contains(p) {
-                projects.push(*p);
-            }
-        }
-        let name = w.name.trim().to_string();
-        if name.is_empty() {
-            bail!("the workspace needs a name");
-        }
-        if projects.is_empty() {
-            bail!("a workspace needs at least one project");
-        }
-        let w = Workspace {
-            name,
-            projects,
-            ..w
-        };
-        let new = self.workspace(w.id).is_none();
-        self.store.upsert_workspace(&w)?;
-        if new {
-            self.take_over_settings_of(&w);
-        }
-        self.bus.publish(BusEvent::WorkspaceChanged(w.clone()));
-        // Its credentials are for the projects it has now.
-        self.credentials_changed();
-        Ok(w)
-    }
-
-    /// Delete a workspace and its settings; its projects and their tasks stay.
-    pub fn remove_workspace(&self, id: WorkspaceId) -> Result<()> {
-        self.store.delete_workspace(id)?;
-        self.remove_settings_of(id.into());
-        self.bus.publish(BusEvent::WorkspaceRemoved(id));
-        Ok(())
-    }
-
     /// The project or workspace was removed: so is what was set for it.
     fn remove_settings_of(&self, scope: Scope) {
         for name in SCOPE_SETTINGS {
@@ -497,7 +460,7 @@ impl Runtime {
     pub fn save_handoff(&self, scope: impl Into<Scope>, note: &str) -> Result<Handoff> {
         let scope = scope.into();
         if self.projects_in(scope).is_empty() {
-            bail!("this project or workspace was removed from Halyard");
+            bail!("this project was removed from Halyard");
         }
         let note = note.trim();
         if note.is_empty() {
@@ -511,23 +474,6 @@ impl Runtime {
             note: note.to_string(),
             saved_at,
         })
-    }
-
-    /// Give a new workspace the handoff note of the project it grew from, with the time it was
-    /// saved. A first line says where it is from: task numbers in it are that project's.
-    pub fn copy_handoff(&self, from: ProjectId, to: WorkspaceId) -> Result<()> {
-        let Some(h) = self.handoff(from) else {
-            return Ok(());
-        };
-        let name = self.project(from)?.name;
-        let note = format!(
-            "(From the repository {name}, before it joined this workspace. \
-             Task numbers below are {name}'s.)\n\n{}",
-            h.note
-        );
-        let to = Scope::Workspace(to);
-        self.set_setting(&to.key(HANDOFF), Some(&note))?;
-        self.set_setting(&to.key(HANDOFF_AT), Some(&h.saved_at.to_rfc3339()))
     }
 
     /// What "Wrap up" asks the scope's orchestrator.
@@ -739,7 +685,8 @@ impl Runtime {
             .ok_or_else(|| anyhow!("unknown task {id}"))
     }
 
-    /// Register (or update) a project. Validates it is a git repo.
+    /// Register (or update) a project. Validates it is a git repo. A project Halyard does not
+    /// have yet starts with auto-merge on.
     pub fn add_project(&self, project: Project) -> Result<Project> {
         let repo = Repo::open(&project.root)?;
         repo.ensure_excluded(&format!("{WORK_DIR}/"))?;
@@ -747,7 +694,19 @@ impl Runtime {
             root: repo.root().to_path_buf(),
             ..project
         };
-        self.store.upsert_project(&project)?;
+        // Written here, not read as the default: turning it off leaves it unset, too.
+        let settings = match self.store.get_project(project.id)? {
+            Some(_) => vec![],
+            None => vec![(
+                Scope::from(project.id).key(AUTO_MERGE),
+                Some("true".to_string()),
+            )],
+        };
+        self.store.apply(&Change {
+            projects: std::slice::from_ref(&project),
+            settings: &settings,
+            ..Change::default()
+        })?;
         self.bus.publish(BusEvent::ProjectChanged(project.clone()));
         Ok(project)
     }
@@ -759,12 +718,8 @@ impl Runtime {
         let scope = self.scope_for(project_id, new.workspace);
         let workers = self.workers(scope);
         if !workers.contains(&agent.name) {
-            let of = match scope {
-                Scope::Project(_) => "project",
-                Scope::Workspace(_) => "workspace",
-            };
             bail!(
-                "{} may not take tasks here (the user's setting for this {of}). Allowed: {}",
+                "{} may not take tasks here (the user's setting for this project). Allowed: {}",
                 agent.name,
                 workers.join(", ")
             );
@@ -774,9 +729,7 @@ impl Runtime {
                 .task(*dep)
                 .with_context(|| format!("dependency {dep}"))?;
             if d.project_id != project_id && !self.share_workspace(d.project_id, project_id) {
-                bail!(
-                    "dependency {dep} belongs to a project that shares no workspace with this one"
-                );
+                bail!("dependency {dep} belongs to a repository of another project");
             }
         }
         let model = new
@@ -929,6 +882,7 @@ impl Runtime {
         let _g = self.state_lock.lock().expect("state lock");
         self.open_note(id)?;
         self.store.delete_note(id)?;
+        self.remove_kept(id);
         self.bus.publish(BusEvent::NoteDeleted(id));
         Ok(())
     }
@@ -989,10 +943,12 @@ impl Runtime {
         self.launch(task, prompt, None)
     }
 
-    /// The workspace's other projects, for a task its orchestrator created.
+    /// The workspace's other projects, for a task its orchestrator created, while the
+    /// workspace still has the task's own.
     fn siblings(&self, task: &Task) -> Vec<Project> {
         task.workspace_id
             .map(|w| self.projects_in(w))
+            .filter(|projects| projects.iter().any(|p| p.id == task.project_id))
             .unwrap_or_default()
             .into_iter()
             .filter(|p| p.id != task.project_id)
@@ -1343,6 +1299,7 @@ impl Runtime {
             }
             RunOutcome::Succeeded { text, cost, tokens } => {
                 let text = text.map(|t| self.masked(&task, t));
+                let said = text.clone();
                 let leaks = self.files_with_credentials(&task);
                 let text = if leaks.is_empty() {
                     text
@@ -1360,6 +1317,14 @@ impl Runtime {
                     if let Err(e) = repo.commit_all(wt, &msg) {
                         tracing::warn!(task = %id, "auto-commit failed: {e}");
                     }
+                }
+                // Before the task is in review, so no merge removes the worktree first.
+                // After the commit: what it holds needs no copy.
+                if let (Some(wt), Some(into), Some(said)) =
+                    (&task.worktree, self.kept_dir(id), &said)
+                    && let Err(e) = kept::keep(wt, &into, said)
+                {
+                    tracing::warn!(task = %id, "keeping pictures failed: {e:#}");
                 }
                 let cost = sum_cost(task.cost_usd, cost);
                 let tokens = sum_tokens(task.tokens, tokens);
@@ -1797,6 +1762,9 @@ impl Runtime {
             }
         }
         self.store.delete_project(project)?;
+        for id in ids {
+            self.remove_kept(id);
+        }
         self.remove_settings_of(project.into());
         self.bus.publish(BusEvent::ProjectRemoved(project));
         // Its workspaces go on with their other projects; one left empty goes too.

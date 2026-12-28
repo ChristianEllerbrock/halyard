@@ -40,7 +40,11 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn repo() -> PathBuf {
-    let d = tmpdir("repo");
+    repo_in(tmpdir("repo"))
+}
+
+fn repo_in(d: PathBuf) -> PathBuf {
+    fs::create_dir_all(&d).unwrap();
     git(&d, &["init", "-q", "-b", "main"]);
     git(&d, &["config", "user.email", "t@example.com"]);
     git(&d, &["config", "user.name", "T"]);
@@ -545,23 +549,61 @@ async fn removing_a_project_without_cleanup_leaves_git_alone() {
 }
 
 #[test]
-fn auto_merge_is_per_project_off_by_default_and_goes_with_the_project() {
+fn auto_merge_is_per_project_on_for_a_new_one_and_goes_with_the_project() {
     let (rt, p) = setup(vec![]);
-    assert!(!rt.auto_merge(p.id), "off until the user turns it on");
-    rt.set_auto_merge(p.id, true).unwrap();
-    assert!(rt.auto_merge(p.id));
+    assert!(rt.auto_merge(p.id), "on for a new project");
+    assert!(!rt.has_settings(p.id), "nothing the user set");
     assert!(
         !rt.auto_merge(ProjectId::new()),
         "other projects are not affected"
     );
     rt.set_auto_merge(p.id, false).unwrap();
     assert!(!rt.auto_merge(p.id));
+    let p = rt.add_project(p).unwrap();
+    assert!(!rt.auto_merge(p.id), "registered again, it stays off");
     rt.set_auto_merge(p.id, true).unwrap();
     rt.remove_project(p.id, false).unwrap();
     assert!(
         !rt.auto_merge(p.id),
         "the setting is removed with the project"
     );
+}
+
+#[test]
+fn a_project_from_before_keeps_asking_before_a_merge() {
+    let (rt, _) = setup(vec![]);
+    let old = Project {
+        id: ProjectId::new(),
+        name: "old".into(),
+        root: repo(),
+        orchestrator_agent: "claude".into(),
+        created_at: chrono::Utc::now(),
+    };
+    rt.store().upsert_project(&old).unwrap();
+    assert!(!rt.auto_merge(old.id));
+    let old = rt.add_project(old).unwrap();
+    assert!(!rt.auto_merge(old.id));
+}
+
+#[test]
+fn a_new_project_with_several_merges_unasked_only_if_all_its_repositories_do() {
+    for off in [false, true] {
+        let (rt, api) = setup(vec![]);
+        let web = add(&rt, "web");
+        if off {
+            rt.set_auto_merge(api.id, false).unwrap();
+        }
+        let w = rt
+            .save_workspace(Workspace {
+                id: WorkspaceId::new(),
+                name: "shop".into(),
+                projects: vec![api.id, web.id],
+                orchestrator_agent: "claude".into(),
+                created_at: chrono::Utc::now(),
+            })
+            .unwrap();
+        assert_eq!(rt.auto_merge(w.id), !off);
+    }
 }
 
 #[test]
@@ -695,24 +737,26 @@ fn handoff_and_open_work_reach_the_next_session() {
     assert_eq!(rt.handoff(p.id), None, "goes with the project");
 }
 
-/// A runtime with two projects, "api" and "web", in the workspace "shop".
+/// A project of its own with one repository, in a folder of the same name.
+fn add(rt: &Runtime, name: &str) -> Project {
+    rt.add_project(Project {
+        id: ProjectId::new(),
+        name: name.into(),
+        root: repo_in(tmpdir("in").join(name)),
+        orchestrator_agent: "claude".into(),
+        created_at: chrono::Utc::now(),
+    })
+    .unwrap()
+}
+
+/// A runtime with two repositories, "api" and "web", in the project with several "shop".
 fn shop(agents: Vec<AgentSpec>) -> (Arc<Runtime>, Project, Project, Workspace) {
-    let (rt, api) = setup(agents);
-    let api = rt
-        .add_project(Project {
-            name: "api".into(),
-            ..api
-        })
-        .unwrap();
-    let web = rt
-        .add_project(Project {
-            id: ProjectId::new(),
-            name: "web".into(),
-            root: repo(),
-            orchestrator_agent: "claude".into(),
-            created_at: chrono::Utc::now(),
-        })
-        .unwrap();
+    let rt = Runtime::new(
+        Arc::new(Store::open_in_memory().unwrap()),
+        EventBus::default(),
+        agents,
+    );
+    let (api, web) = (add(&rt, "api"), add(&rt, "web"));
     let w = rt
         .save_workspace(Workspace {
             id: WorkspaceId::new(),
@@ -880,20 +924,159 @@ async fn acp_task_and_follow_up_with_real_agy() {
     );
 }
 
+/// Credential fields that have a value.
+fn fields(names: &[&str]) -> Vec<FieldInput> {
+    names
+        .iter()
+        .map(|n| FieldInput {
+            name: n.to_string(),
+            hidden: true,
+            value: Some("secret-value".to_string().into()),
+        })
+        .collect()
+}
+
+/// Every setting a project can have, as stored.
+fn stored(rt: &Runtime, scope: impl Into<Scope>) -> Vec<Option<String>> {
+    let scope = scope.into();
+    [
+        "workers",
+        "preferred_worker",
+        "auto_merge",
+        "research",
+        "fast_forward",
+        "handoff",
+        "handoff_at",
+        "wrap_up",
+        "credentials",
+    ]
+    .iter()
+    .map(|name| rt.setting(&scope.key(name)))
+    .collect()
+}
+
+/// Give a project something for every setting.
+fn set_everything(rt: &Runtime, scope: Scope, auto_merge: bool, note: &str) {
+    rt.set_worker(scope, "c", false).unwrap();
+    rt.set_preferred_worker(scope, Some("b")).unwrap();
+    rt.set_auto_merge(scope, auto_merge).unwrap();
+    rt.set_research(scope, true).unwrap();
+    rt.set_fast_forward(scope, false).unwrap();
+    rt.save_handoff(scope, note).unwrap();
+    rt.set_wrap_up_prompt(scope, Some(note)).unwrap();
+    rt.save_credential_set(scope, None, "staging", fields(&["TOKEN"]))
+        .unwrap();
+}
+
+fn three_agents() -> Vec<AgentSpec> {
+    ["a", "b", "c"].map(|n| fake_agent(n, "", true)).into()
+}
+
 #[test]
-fn a_workspace_starts_with_the_note_of_the_project_it_grew_from() {
-    let (rt, api, web, w) = shop(vec![fake_agent("a", "", true)]);
-    rt.copy_handoff(api.id, w.id).unwrap();
-    assert_eq!(rt.handoff(w.id), None, "nothing to copy");
-    let saved = rt.save_handoff(api.id, "Next: #3.").unwrap();
-    rt.copy_handoff(api.id, w.id).unwrap();
-    let copy = rt.handoff(w.id).unwrap();
-    assert!(copy.note.starts_with("(From the repository api,"));
-    assert!(copy.note.ends_with("\n\nNext: #3."));
-    assert_eq!(copy.saved_at, saved.saved_at);
-    // The project keeps its own.
-    assert_eq!(rt.handoff(api.id).unwrap().note, "Next: #3.");
-    assert_eq!(rt.handoff(web.id), None);
+fn a_project_that_gains_a_repository_keeps_exactly_its_settings() {
+    for on in [true, false] {
+        let (rt, _) = setup(three_agents());
+        let (base, other) = (add(&rt, "api"), add(&rt, "web"));
+        set_everything(&rt, base.id.into(), on, "base");
+        set_everything(&rt, other.id.into(), !on, "other");
+        rt.set_worker(other.id, "a", false).unwrap();
+        rt.save_credential_set(other.id, None, "extra", fields(&["KEY"]))
+            .unwrap();
+        // The name the user gave it becomes the project's; the repository is its folder.
+        let base = rt.rename_project(base.id, " Shop ").unwrap();
+        assert_eq!(base.name, "Shop");
+        let (before, others) = (stored(&rt, base.id), stored(&rt, other.id));
+
+        let w = rt.grow_project(base.id, &[other.id, other.id]).unwrap();
+        assert_eq!(w.name, "Shop");
+        assert_eq!(w.projects, [base.id, other.id]);
+        assert_eq!(w.orchestrator_agent, base.orchestrator_agent);
+        assert_eq!(rt.project(base.id).unwrap().name, "api");
+        assert_eq!(stored(&rt, w.id), before);
+        assert_eq!(stored(&rt, other.id), others, "its own stay, without a say");
+        assert_eq!(rt.auto_merge(w.id), on);
+        let sets = rt.credential_sets(w.id);
+        assert_eq!(sets.len(), 1);
+        assert!(sets[0].entered(), "the values in memory go along");
+        // The takeover at start leaves them alone.
+        rt.take_over_workspace_settings();
+        assert_eq!(stored(&rt, w.id), before);
+        let t = in_workspace(&rt, other.id, w.id, "a");
+        assert_eq!(rt.merges_unasked(&t), on);
+    }
+}
+
+#[test]
+fn a_failure_while_growing_leaves_nothing_half_done() {
+    let db = tmpdir("db").join("halyard.db");
+    let store = Arc::new(Store::open(&db).unwrap());
+    let rt = Runtime::new(store, EventBus::default(), three_agents());
+    let (base, other) = (add(&rt, "api"), add(&rt, "web"));
+    set_everything(&rt, base.id.into(), true, "base");
+    let base = rt.rename_project(base.id, "Shop").unwrap();
+    let before = stored(&rt, base.id);
+    // The last of the writes fails.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON settings WHEN NEW.key LIKE 'workspace.%'
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+    let err = rt.grow_project(base.id, &[other.id]).unwrap_err();
+    assert!(err.to_string().contains("were not added"), "{err}");
+    assert!(rt.workspaces().is_empty());
+    assert_eq!(rt.project(base.id).unwrap().name, "Shop", "not renamed");
+    assert_eq!(stored(&rt, base.id), before);
+    assert!(rt.credential_sets(base.id)[0].entered(), "values stay");
+}
+
+#[test]
+fn a_repository_of_another_project_cannot_be_added() {
+    let (rt, api, _, w) = shop(vec![]);
+    let (blog, docs) = (add(&rt, "blog"), add(&rt, "docs"));
+    let err = rt.grow_project(blog.id, &[docs.id, api.id]).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("api already belongs to the project shop"),
+        "{err}"
+    );
+    assert_eq!(rt.workspaces().len(), 1);
+    assert_eq!(rt.workspace(w.id).unwrap().projects.len(), 2);
+    assert!(rt.grow_project(blog.id, &[blog.id]).is_err());
+    assert!(rt.rename_project(blog.id, "  ").is_err());
+    assert_eq!(rt.project(blog.id).unwrap().name, "blog");
+}
+
+/// A repository that leaves starts with a copy of the settings, but never merges unasked,
+/// whatever it had of its own before.
+#[test]
+fn a_repository_that_leaves_starts_with_auto_merge_off() {
+    for split in [false, true] {
+        let (rt, api, web, mut w) = shop(three_agents());
+        rt.set_auto_merge(api.id, true).unwrap();
+        set_everything(&rt, w.id.into(), true, "shop");
+        let shop = stored(&rt, w.id);
+        let left = if split {
+            rt.remove_workspace(w.id).unwrap();
+            assert!(stored(&rt, w.id).iter().all(Option::is_none));
+            vec![api.id, web.id]
+        } else {
+            w.projects = vec![web.id];
+            rt.save_workspace(w.clone()).unwrap();
+            assert_eq!(stored(&rt, w.id), shop, "the project goes on as it was");
+            vec![api.id]
+        };
+        for repo in left {
+            assert!(!rt.auto_merge(repo), "split: {split}");
+            let mut expected = shop.clone();
+            expected[2] = None;
+            assert_eq!(stored(&rt, repo), expected, "split: {split}");
+            let sets = rt.credential_sets(repo);
+            assert_eq!(sets[0].name, "staging");
+            assert!(!sets[0].entered(), "names only");
+        }
+    }
 }
 
 /// Halyard's end cannot be played within one test process, so the run is handed to an owner
@@ -1167,13 +1350,13 @@ fn research_rules_reach_the_orchestrator_of_research_projects_only() {
 
     let alone = rt.session_context(web.id).unwrap();
     assert!(alone.starts_with("This is a research project."), "{alone}");
-    // A repository's setting says nothing about the workspace, and the other way round.
+    // A repository's setting says nothing about the project, and the other way round.
     assert_eq!(rt.session_context(shop.id), None);
     rt.set_research(shop.id, true).unwrap();
     assert_eq!(rt.session_context(api.id), None);
     let joined = rt.session_context(shop.id).unwrap();
     assert!(
-        joined.starts_with("Research projects in this workspace: api, web."),
+        joined.starts_with("Repositories of this research project: api, web."),
         "{joined}"
     );
 
@@ -1216,17 +1399,19 @@ fn in_workspace(rt: &Runtime, repo: ProjectId, w: WorkspaceId, agent: &str) -> T
 }
 
 #[test]
-fn a_task_follows_the_settings_of_where_it_was_made() {
+fn a_task_follows_the_settings_of_the_project_its_repository_is_in() {
     let (rt, api, web, mut w) = shop(vec![fake_agent("a", "", true)]);
     let (ws, alone) = (Scope::Workspace(w.id), Scope::Project(api.id));
     let t = in_workspace(&rt, api.id, w.id, "a");
-    assert_eq!(rt.settings_scope(&t), ws);
     let own = rt.create_task(api.id, new_task("a", "y", vec![])).unwrap();
-    assert_eq!(rt.settings_scope(&own), alone, "a single project's task");
-    // The repository is taken out of the workspace, then the workspace is deleted.
+    assert_eq!(rt.settings_scope(&t), ws);
+    assert_eq!(rt.settings_scope(&own), ws, "made before or elsewhere too");
+    assert_eq!(rt.home_scope(api.id), ws);
+    // The repository is taken out, added again, then the project is split.
     w.projects = vec![web.id];
     rt.save_workspace(w.clone()).unwrap();
     assert_eq!(rt.settings_scope(&t), alone);
+    assert_eq!(rt.home_scope(api.id), alone);
     w.projects = vec![web.id, api.id];
     rt.save_workspace(w.clone()).unwrap();
     assert_eq!(rt.settings_scope(&t), ws);
@@ -1235,23 +1420,28 @@ fn a_task_follows_the_settings_of_where_it_was_made() {
 }
 
 #[test]
-fn auto_merge_of_a_workspace_and_of_its_repositories_are_apart() {
+fn a_repository_in_several_projects_merges_unasked_only_if_all_allow_it() {
     let (rt, api, _, w) = shop(vec![fake_agent("a", "", true)]);
-    let t = in_workspace(&rt, api.id, w.id, "a");
+    // Old data: it cannot be made like this any more.
+    let other = old_workspace(&rt, &[&api]);
+    let made = in_workspace(&rt, api.id, other.id, "a");
     let own = rt.create_task(api.id, new_task("a", "y", vec![])).unwrap();
-    let merges = |t: &Task| rt.auto_merge(rt.settings_scope(t));
-
-    rt.set_auto_merge(api.id, true).unwrap();
-    assert!(!merges(&t), "the repository's setting does not count");
-    assert!(merges(&own));
-    rt.set_auto_merge(api.id, false).unwrap();
-    rt.set_auto_merge(w.id, true).unwrap();
-    assert!(merges(&t));
-    assert!(!merges(&own), "nor the workspace's for the project's own");
+    assert_eq!(rt.settings_scope(&made), other.id.into());
+    assert_eq!(rt.settings_scope(&own), w.id.into(), "the first one");
+    for (in_shop, in_other) in [(true, false), (false, true), (true, true), (false, false)] {
+        rt.set_auto_merge(api.id, true).unwrap();
+        rt.set_auto_merge(w.id, in_shop).unwrap();
+        rt.set_auto_merge(other.id, in_other).unwrap();
+        assert_eq!(rt.merges_unasked(&made), in_other);
+        assert_eq!(rt.merges_unasked(&own), in_shop && in_other);
+    }
+    assert!(rt.decides_merge(w.id.into(), &own));
+    assert!(rt.decides_merge(other.id.into(), &own));
+    assert!(!rt.decides_merge(w.id.into(), &made));
 }
 
 #[test]
-fn create_task_checks_the_ais_of_where_the_task_is_made() {
+fn create_task_checks_the_ais_of_the_project() {
     let agents = vec![fake_agent("a", "", true), fake_agent("b", "", true)];
     let (rt, api, _, w) = shop(agents);
     rt.set_worker(api.id, "b", false).unwrap();
@@ -1261,20 +1451,15 @@ fn create_task_checks_the_ais_of_where_the_task_is_made() {
         ..new_task(agent, "x", vec![])
     };
 
-    // Allowed in the workspace, not in the project.
-    assert!(rt.create_task(api.id, new("b", Some(w.id))).is_ok());
-    let err = rt.create_task(api.id, new("b", None)).unwrap_err();
-    assert!(
-        err.to_string().contains("this project). Allowed: a"),
-        "{err}"
-    );
-    // And the reverse.
-    assert!(rt.create_task(api.id, new("a", None)).is_ok());
-    let err = rt.create_task(api.id, new("a", Some(w.id))).unwrap_err();
-    assert!(
-        err.to_string().contains("this workspace). Allowed: b"),
-        "{err}"
-    );
+    // The repository's own setting has no effect.
+    for made_in in [Some(w.id), None] {
+        assert!(rt.create_task(api.id, new("b", made_in)).is_ok());
+        let err = rt.create_task(api.id, new("a", made_in)).unwrap_err();
+        assert!(
+            err.to_string().contains("this project). Allowed: b"),
+            "{err}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1445,16 +1630,6 @@ fn settings_are_taken_over_once_and_later_changes_stay() {
 #[test]
 fn a_workspace_takes_over_the_names_of_credential_sets() {
     let (rt, api, web) = two_repos();
-    let fields = |names: &[&str]| -> Vec<FieldInput> {
-        names
-            .iter()
-            .map(|n| FieldInput {
-                name: n.to_string(),
-                hidden: true,
-                value: Some("secret-value".to_string().into()),
-            })
-            .collect()
-    };
     let save = |scope: Scope, set: &str, vars: &[&str]| {
         rt.save_credential_set(scope, None, set, fields(vars))
             .unwrap()
@@ -1496,4 +1671,300 @@ fn a_workspace_takes_over_the_names_of_credential_sets() {
             .all(|s| !s.entered())
     );
     assert_eq!(rt.credential_sets(web.id).len(), 3);
+}
+
+/// The project "shop" after "web" was removed from it again: a workspace holding "api" alone,
+/// with its own settings, while "api" has old hidden ones that say something else.
+fn shrunk(rt: &Runtime, auto_merge: bool) -> (Project, Workspace) {
+    let (api, web) = (add(rt, "api"), add(rt, "web"));
+    let mut w = rt.grow_project(api.id, &[web.id]).unwrap();
+    w.name = "shop".into();
+    w.projects = vec![api.id];
+    let w = rt.save_workspace(w).unwrap();
+    set_everything(rt, api.id.into(), !auto_merge, "hidden");
+    set_everything(rt, w.id.into(), auto_merge, "shop");
+    rt.save_credential_set(w.id, None, "of-shop", fields(&["SHOP_KEY"]))
+        .unwrap();
+    (rt.project(api.id).unwrap(), w)
+}
+
+fn new_workspace(projects: &[&Project]) -> Workspace {
+    Workspace {
+        id: WorkspaceId::new(),
+        name: "both".into(),
+        projects: projects.iter().map(|p| p.id).collect(),
+        orchestrator_agent: "claude".into(),
+        created_at: chrono::Utc::now(),
+    }
+}
+
+/// How a shrunk project joins others.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Join {
+    /// "New project".
+    New,
+    /// "Add repository…" on a project with one repository.
+    Grow,
+    /// "Add repository…" on a project with several.
+    Add,
+}
+
+/// The other side of a join: "blog", for [`Join::Add`] already a project with "docs".
+fn target(rt: &Runtime, how: Join, auto_merge: bool) -> (Project, Option<Workspace>) {
+    let blog = add(rt, "blog");
+    rt.set_auto_merge(blog.id, auto_merge).unwrap();
+    let w = (how == Join::Add).then(|| {
+        let docs = add(rt, "docs");
+        rt.grow_project(blog.id, &[docs.id]).unwrap()
+    });
+    (blog, w)
+}
+
+fn join(
+    rt: &Runtime,
+    how: Join,
+    blog: &Project,
+    w: Option<&Workspace>,
+    api: &Project,
+) -> anyhow::Result<Workspace> {
+    match how {
+        Join::New => rt.save_workspace(new_workspace(&[api, blog])),
+        Join::Grow => rt.grow_project(blog.id, &[api.id]),
+        Join::Add => {
+            let mut w = w.unwrap().clone();
+            w.projects.push(api.id);
+            rt.save_workspace(w)
+        }
+    }
+}
+
+#[test]
+fn a_project_left_with_one_repository_joins_others_and_is_dissolved() {
+    for how in [Join::New, Join::Grow, Join::Add] {
+        for (solo_on, blog_on) in [(true, true), (true, false), (false, true)] {
+            let case = format!("{how:?}, {solo_on} {blog_on}");
+            let (rt, _) = setup(three_agents());
+            let (api, solo) = shrunk(&rt, solo_on);
+            assert_eq!(rt.own_scopes(api.id), [Scope::from(solo.id)], "{case}");
+            let t = in_workspace(&rt, api.id, solo.id, "a");
+            let (blog, w) = target(&rt, how, blog_on);
+            let before = w.as_ref().map(|w| stored(&rt, w.id));
+
+            let joined = join(&rt, how, &blog, w.as_ref(), &api).unwrap();
+            assert!(joined.projects.contains(&api.id), "{case}");
+            assert!(rt.workspace(solo.id).is_none(), "{case}");
+            assert!(stored(&rt, solo.id).iter().all(Option::is_none), "{case}");
+            let marker = Scope::from(solo.id).key("settings_taken_over");
+            assert_eq!(rt.setting(&marker), None, "{case}");
+            assert!(rt.credential_sets(solo.id).is_empty(), "{case}");
+            // The task stays and follows the new project, though it names the old one.
+            let t = rt.task(t.id).unwrap();
+            assert_eq!(t.workspace_id, Some(solo.id), "{case}");
+            assert_eq!(rt.settings_scope(&t), joined.id.into(), "{case}");
+            // The values entered for the old project stay, with the repository.
+            let sets = rt.credential_sets(api.id);
+            let of_shop = sets.iter().find(|s| s.name == "of-shop").expect(&case);
+            assert!(of_shop.entered(), "{case}");
+            assert!(sets.iter().any(|s| s.name == "staging"), "{case}");
+
+            let on = match how {
+                Join::New => solo_on && blog_on,
+                // The settings of the project that gains a repository stay.
+                Join::Grow | Join::Add => blog_on,
+            };
+            assert_eq!(rt.auto_merge(joined.id), on, "{case}");
+            assert_eq!(rt.merges_unasked(&t), on, "{case}");
+            if how == Join::New {
+                // Taken over from what applied: the old project's, not the hidden ones.
+                let names: Vec<String> = rt
+                    .credential_sets(joined.id)
+                    .into_iter()
+                    .map(|s| s.name)
+                    .collect();
+                assert_eq!(names, ["of-shop", "staging"], "{case}");
+                assert!(!rt.research(joined.id), "blog is not for research");
+                assert_eq!(rt.workers(joined.id), ["a", "b"], "{case}");
+            } else if let Some(before) = before {
+                assert_eq!(stored(&rt, joined.id), before, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_new_project_takes_over_from_the_one_repository_project_not_its_repository() {
+    let (rt, _) = setup(three_agents());
+    let (api, solo) = shrunk(&rt, true);
+    let blog = add(&rt, "blog");
+    set_everything(&rt, blog.id.into(), true, "blog");
+    // The repository's own hidden ones say no to both.
+    rt.set_research(api.id, false).unwrap();
+    rt.set_fast_forward(api.id, true).unwrap();
+    rt.set_worker(solo.id, "c", true).unwrap();
+    rt.set_worker(solo.id, "a", false).unwrap();
+    let w = rt.save_workspace(new_workspace(&[&api, &blog])).unwrap();
+    assert!(rt.auto_merge(w.id));
+    assert!(rt.research(w.id));
+    assert!(!rt.fast_forward(w.id));
+    assert_eq!(rt.workers(w.id), ["b"]);
+}
+
+#[test]
+fn a_failing_join_leaves_everything_as_it_was() {
+    for how in [Join::New, Join::Grow, Join::Add] {
+        let db = tmpdir("db").join("halyard.db");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let rt = Runtime::new(store, EventBus::default(), three_agents());
+        let (api, solo) = shrunk(&rt, true);
+        let (blog, w) = target(&rt, how, true);
+        let workspaces = rt.workspaces();
+        let (old, hidden) = (stored(&rt, solo.id), stored(&rt, api.id));
+        // Deleting the old project is one of the last writes.
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail BEFORE DELETE ON workspaces
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .unwrap();
+        join(&rt, how, &blog, w.as_ref(), &api).unwrap_err();
+        assert_eq!(rt.workspaces(), workspaces, "{how:?}");
+        assert_eq!(stored(&rt, solo.id), old, "{how:?}");
+        assert_eq!(stored(&rt, api.id), hidden, "{how:?}");
+        assert_eq!(rt.project(blog.id).unwrap().name, "blog", "{how:?}");
+        let sets = rt.credential_sets(solo.id);
+        assert!(
+            sets.iter().any(|s| s.name == "of-shop" && s.entered()),
+            "{how:?}"
+        );
+    }
+}
+
+#[test]
+fn a_project_with_one_repository_in_a_workspace_is_not_grown_as_a_bare_repository() {
+    let (rt, _) = setup(three_agents());
+    let (api, solo) = shrunk(&rt, true);
+    let blog = add(&rt, "blog");
+    let err = rt.grow_project(api.id, &[blog.id]).unwrap_err();
+    assert!(err.to_string().contains("the project shop"), "{err}");
+    assert_eq!(rt.workspaces(), [solo]);
+}
+
+const PNG: &str = r"\211PNG\r\n\032\n";
+
+/// A runtime with a database on disk, so that pictures are kept, and a project that ignores
+/// `Logs/`.
+fn setup_keeping(agents: Vec<AgentSpec>) -> (Arc<Runtime>, Project, PathBuf) {
+    let db = tmpdir("db").join("halyard.db");
+    let store = Arc::new(Store::open(&db).unwrap());
+    let rt = Runtime::new(store, EventBus::default(), agents);
+    let root = repo();
+    fs::write(root.join(".gitignore"), "Logs/\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "ignore"]);
+    let p = rt
+        .add_project(Project {
+            id: ProjectId::new(),
+            name: "demo".into(),
+            root,
+            orchestrator_agent: "claude".into(),
+            created_at: chrono::Utc::now(),
+        })
+        .unwrap();
+    (rt, p, db)
+}
+
+/// Makes screenshots and reports them; a follow-up "again" changes one and adds one.
+fn photographer() -> AgentSpec {
+    let body = r#"
+pic() { mkdir -p "$(dirname "$1")"; printf 'PNG_MAGIC%s' "$2" > "$1"; }
+report() {
+  printf '{"type":"result","subtype":"success","is_error":false,"result":"%s"}\n' "$1"
+  exit 0
+}
+if [ "$PROMPT" = again ]; then
+  pic Logs/Seaplane/compare-old.png second
+  pic Logs/Seaplane/later.png x
+  report "Changed: Logs/Seaplane/compare-old.png and Logs/Seaplane/later.png"
+fi
+for n in compare-old game-flight close-nose close-tail cockpit-seat unnamed; do
+  pic "Logs/Seaplane/$n.png" first
+done
+pic docs/committed.png x
+printf 'text' > Logs/Seaplane/close-notes.png
+report "All are in $PWD/Logs/Seaplane/:\nOld and new: compare-old.png\nIn the game: game-flight.png\nThe rest: the other close-* and cockpit-* pictures\nAlso docs/committed.png"
+"#
+    .replace("PNG_MAGIC", PNG);
+    fake_agent("photographer", &body, true)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pictures_git_does_not_have_outlive_the_worktree() {
+    let (rt, p, db) = setup_keeping(vec![photographer()]);
+    let t = rt
+        .create_task(p.id, new_task("photographer", "shoot", vec![]))
+        .unwrap();
+    rt.start_task(t.id).unwrap();
+    let t = rt.wait_for(&[t.id], WAIT).await.unwrap().remove(0);
+    assert_eq!(t.state, TaskState::Review, "error: {:?}", t.error);
+    let kept = db.with_file_name("kept").join(t.id.to_string());
+    assert_eq!(rt.kept_dir(t.id), Some(kept.clone()));
+    let files = |dir: &Path| {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let first = [
+        "close-nose.png",
+        "close-tail.png",
+        "cockpit-seat.png",
+        "compare-old.png",
+        "game-flight.png",
+    ];
+    // Kept as soon as the task is in review.
+    assert_eq!(files(&kept.join("Logs/Seaplane")), first);
+    assert!(!kept.join("docs").exists(), "git has that one");
+
+    rt.send_message(t.id, "again".into()).unwrap();
+    let t = rt.wait_for(&[t.id], WAIT).await.unwrap().remove(0);
+    assert_eq!(t.state, TaskState::Review, "error: {:?}", t.error);
+    let wt = t.worktree.clone().unwrap();
+    assert!(matches!(
+        rt.merge_task(t.id).unwrap(),
+        MergeOutcome::Merged { .. }
+    ));
+    assert!(!wt.exists());
+    assert!(p.root.join("docs/committed.png").exists());
+    assert_eq!(files(&kept.join("Logs/Seaplane")).len(), 6);
+    let read = |name: &str| fs::read(kept.join("Logs/Seaplane").join(name)).unwrap();
+    assert!(read("compare-old.png").ends_with(b"second"));
+    assert!(read("game-flight.png").ends_with(b"first"));
+
+    // Removing the project removes the copies, also without cleaning up in git.
+    rt.remove_project(p.id, false).unwrap();
+    assert!(!kept.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kept_pictures_stay_after_a_cancel_and_go_with_their_task() {
+    let (rt, p, db) = setup_keeping(vec![photographer()]);
+    let t = rt
+        .create_task(p.id, new_task("photographer", "shoot", vec![]))
+        .unwrap();
+    rt.start_task(t.id).unwrap();
+    rt.wait_for(&[t.id], WAIT).await.unwrap();
+    rt.cancel_task(t.id).unwrap();
+    let base = db.with_file_name("kept");
+    let kept = base.join(t.id.to_string());
+    let orphan = base.join(TaskId::new().to_string());
+    fs::create_dir_all(&orphan).unwrap();
+    // The next start.
+    let store = Arc::new(Store::open(&db).unwrap());
+    let next = Runtime::new(store, EventBus::default(), vec![]);
+    next.recover(&db.with_file_name("run")).unwrap();
+    assert!(kept.join("Logs/Seaplane/compare-old.png").exists());
+    assert!(!orphan.exists());
 }

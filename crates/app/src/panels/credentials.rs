@@ -1,5 +1,5 @@
-//! The "CREDENTIALS" section of a project's or workspace's settings: its credential sets for
-//! logging in to test environments.
+//! The "CREDENTIALS" section of the "Project settings" page: the project's credential sets
+//! for logging in to test environments.
 
 use crate::state::AppModel;
 use gpui_kit::assets::IconName;
@@ -34,12 +34,6 @@ impl Render for CredentialsSection {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let scope = self.scope;
-        let whose = match scope {
-            Scope::Project(_) => "Only tasks of this project on its own can use these sets.",
-            Scope::Workspace(_) => {
-                "Only tasks made in this workspace can use these sets, in all its repositories."
-            }
-        };
         let sets = self.model.read(cx).runtime().credential_sets(scope);
         let mut list = div().flex().flex_col().gap_2();
         for (ix, set) in sets.into_iter().enumerate() {
@@ -134,13 +128,14 @@ impl Render for CredentialsSection {
                         }),
                 ),
             )
-            .child(div().text_sm().text_color(theme.muted_foreground).child(format!(
-                "For logging in to test environments. {whose} The AIs only see the names. A \
+            .child(div().text_sm().text_color(theme.muted_foreground).child(
+                "For logging in to test environments. Only tasks of this project can use these \
+                 sets, in all its repositories. The AIs only see the names. A \
                  worker runs the command that needs them through Halyard, which passes the values \
                  to that command and hides them in its output. Values stay in memory until you \
                  quit. This prevents accidents, not misuse: use test accounts with few rights, and \
-                 never type a password into the chat."
-            )));
+                 never type a password into the chat.",
+            ));
         div()
             .flex()
             .flex_col()

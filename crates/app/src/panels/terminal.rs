@@ -7,16 +7,18 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::dock::Panel;
 use gpui_kit::gpui::{
     App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, Font, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, SharedString,
     Styled as _, Window, canvas, div, font, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_kit::gpui::{ElementInputHandler, EntityInputHandler, UTF16Selection};
 use orch_core::model::ProjectId;
-use orch_pty::{PtyEvent, ScreenPos, ScrollTo, SelectBy, Size, SpawnOptions, TerminalSession};
+use orch_pty::{
+    PtyEvent, ScreenPos, ScrollTo, SelectBy, Size, Snapshot, SpawnOptions, TerminalSession,
+};
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 /// Key context of a focused terminal. Bindings here outrank the app's global
@@ -138,8 +140,18 @@ pub struct TerminalPanel {
     scroll_rest: f32,
     /// Where the pointer is while text is being selected with the mouse.
     selecting: Option<Point<Pixels>>,
+    /// A press that may still be a click for a program that asked for the mouse. Nothing is
+    /// selected while it may, and the program hears of it on release.
+    press: Option<Press>,
     /// Whether the tab shows a close button (the shared shell's does not).
     closable: bool,
+}
+
+/// Where the left button went down, in the session it went down in.
+struct Press {
+    session: Weak<TerminalSession>,
+    /// 0-based column and row.
+    cell: (u16, u16),
 }
 
 impl TerminalPanel {
@@ -159,6 +171,7 @@ impl TerminalPanel {
             marked_text: None,
             scroll_rest: 0.,
             selecting: None,
+            press: None,
             closable: true,
         };
         this.start_polling(cx);
@@ -203,6 +216,7 @@ impl TerminalPanel {
         self.marked_text = None;
         self.scroll_rest = 0.;
         self.selecting = None;
+        self.press = None;
         cx.notify();
     }
 
@@ -367,26 +381,47 @@ impl TerminalPanel {
         cx.notify();
     }
 
-    /// The cell of the screen at `position`; the nearest one if it is outside.
-    fn screen_pos(&self, position: Point<Pixels>, size: Size) -> ScreenPos {
+    /// `position` from the top left cell, and the width of a cell.
+    fn in_grid(&self, position: Point<Pixels>) -> (f32, f32, f32) {
         let origin = self.last_bounds.map(|b| b.origin).unwrap_or_default();
-        screen_pos(
+        (
             f32::from(position.x - origin.x) - padding(),
             f32::from(position.y - origin.y) - padding(),
             f32::from(self.cell_width.map_or(px(8.), |(w, _)| w)),
-            line_height(),
-            size,
         )
     }
 
+    /// The cell of the screen at `position`; the nearest one if it is outside.
+    fn screen_pos(&self, position: Point<Pixels>, size: Size) -> ScreenPos {
+        let (x, y, cell_width) = self.in_grid(position);
+        screen_pos(x, y, cell_width, line_height(), size)
+    }
+
+    /// The cell under `position`, if there is one.
+    fn grid_cell(&self, position: Point<Pixels>, size: Size) -> Option<(u16, u16)> {
+        let (x, y, cell_width) = self.in_grid(position);
+        grid_cell(x, y, cell_width, line_height(), size)
+    }
+
     /// A drag selects text, a double click a word, a triple click a line, and Shift extends
-    /// the selection. Programs never get clicks, so this works in all of them, also in those
-    /// that ask for the mouse (Claude Code's full-screen interface).
+    /// the selection. None of these reach the program, so they work in all of them, also in
+    /// those that ask for the mouse (Claude Code's full-screen interface). Such a program
+    /// hears of a plain click on release (`on_mouse_up`), as only then is it known that it
+    /// was no drag. For it, a drag starts when the pointer leaves the cell, so that a hand
+    /// that shakes does not select a character instead of clicking.
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window, cx);
+        self.press = None;
         let Some(s) = &self.program.session else {
             return;
         };
+        let snap = s.snapshot();
+        if may_be_click(ev.click_count, ev.modifiers, &snap) {
+            self.press = self.grid_cell(ev.position, snap.size).map(|cell| Press {
+                session: Arc::downgrade(s),
+                cell,
+            });
+        }
         let at = self.screen_pos(ev.position, s.size());
         if ev.modifiers.shift {
             s.select_to(at);
@@ -411,10 +446,43 @@ impl TerminalPanel {
         if !ev.dragging() {
             // Released where we were not told.
             self.selecting = None;
+            self.press = None;
             return;
         }
         self.selecting = Some(ev.position);
+        if let (Some(press), Some(s)) = (&self.press, &self.program.session) {
+            if self.grid_cell(ev.position, s.size()) == Some(press.cell) {
+                return;
+            }
+            // It is a drag from here on, also if the pointer comes back. The selection
+            // starts where the button went down.
+            self.press = None;
+        }
         self.select_to_pointer(cx);
+    }
+
+    /// Tell a program that asked for the mouse of a plain click.
+    fn on_mouse_up(&mut self, ev: &MouseUpEvent) {
+        self.selecting = None;
+        let (Some(press), Some(s)) = (self.press.take(), &self.program.session) else {
+            return;
+        };
+        // Not to another program than the one that was clicked, nor to one that is gone.
+        if !std::ptr::eq(press.session.as_ptr(), Arc::as_ptr(s))
+            || self.program.exited.is_some()
+            || s.exit_status().is_some()
+            || ev.modifiers.modified()
+        {
+            return;
+        }
+        let snap = s.snapshot();
+        // The program may have stopped asking, or the view moved, since the press.
+        if self.grid_cell(ev.position, snap.size) == Some(press.cell)
+            && snap.mouse_report
+            && snap.display_offset == 0
+        {
+            s.write(click_report(press.cell, snap.sgr_mouse));
+        }
     }
 
     fn select_to_pointer(&mut self, cx: &mut Context<Self>) {
@@ -469,6 +537,23 @@ fn screen_pos(x: f32, y: f32, cell_width: f32, line_height: f32, size: Size) -> 
         col: (col as usize).min(last_col),
         right_half: col as usize > last_col || col.fract() >= 0.5,
     }
+}
+
+/// The cell at (`x`, `y`) from the top left one as 0-based column and row; `None` outside
+/// the grid.
+fn grid_cell(x: f32, y: f32, cell_width: f32, line_height: f32, size: Size) -> Option<(u16, u16)> {
+    if x < 0. || y < 0. {
+        return None;
+    }
+    let (col, row) = ((x / cell_width) as u16, (y / line_height) as u16);
+    (col < size.cols && row < size.rows).then_some((col, row))
+}
+
+/// Whether a press of the left button may turn out to be a click for the program: it asked
+/// for the mouse and its screen is in view, the press is not the second or third of a double
+/// or triple click, and there is no Shift or other modifier.
+fn may_be_click(click_count: usize, modifiers: Modifiers, snap: &Snapshot) -> bool {
+    snap.mouse_report && snap.display_offset == 0 && click_count <= 1 && !modifiers.modified()
 }
 
 /// Bytes for keys that are not text: named keys, Ctrl and Meta combinations.
@@ -768,7 +853,7 @@ impl Render for TerminalPanel {
                         });
                         window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
                             if phase.capture() && ev.button == MouseButton::Left {
-                                let _ = released.update(cx, |this, _| this.selecting = None);
+                                let _ = released.update(cx, |this, _| this.on_mouse_up(ev));
                             }
                         });
                     },
@@ -834,16 +919,28 @@ fn span_el(
         .child(text.to_string())
 }
 
-/// A mouse-wheel report for one notch at the 1-based cell (`col`, `row`): button 64 up,
-/// 65 down, SGR-encoded or in the legacy X10 form (coordinates capped at 223 there).
-fn wheel_report(up: bool, col: u16, row: u16, sgr: bool) -> Vec<u8> {
-    let button: u16 = if up { 64 } else { 65 };
+/// A mouse report for `button` at the 1-based cell (`col`, `row`), SGR-encoded or in the
+/// legacy X10 form, where a release is button 3 and coordinates are capped at 223.
+fn mouse_report(button: u16, release: bool, col: u16, row: u16, sgr: bool) -> Vec<u8> {
     if sgr {
-        format!("\x1b[<{button};{col};{row}M").into_bytes()
+        let end = if release { 'm' } else { 'M' };
+        format!("\x1b[<{button};{col};{row}{end}").into_bytes()
     } else {
+        let button = if release { 3 } else { button };
         let enc = |v: u16| (32 + v.min(223)) as u8;
         vec![0x1b, b'[', b'M', enc(button), enc(col), enc(row)]
     }
+}
+
+/// A mouse-wheel report for one notch: button 64 up, 65 down.
+fn wheel_report(up: bool, col: u16, row: u16, sgr: bool) -> Vec<u8> {
+    mouse_report(if up { 64 } else { 65 }, false, col, row, sgr)
+}
+
+/// Press and release of the left button at the 0-based `cell`.
+fn click_report((col, row): (u16, u16), sgr: bool) -> Vec<u8> {
+    let report = |release| mouse_report(0, release, col + 1, row + 1, sgr);
+    [report(false), report(true)].concat()
 }
 
 #[cfg(test)]
@@ -954,5 +1051,108 @@ mod wheel_tests {
             vec![0x1b, b'[', b'M', 96, 33, 34]
         );
         assert_eq!(wheel_report(false, 500, 1, false)[4], 255);
+    }
+}
+
+#[cfg(test)]
+mod click_tests {
+    use super::{click_report, grid_cell, may_be_click};
+    use gpui_kit::gpui::Modifiers;
+    use orch_pty::{Size, Snapshot};
+
+    #[test]
+    fn only_a_single_unmodified_press_on_a_program_that_asked_may_be_a_click() {
+        let asked = Snapshot {
+            size: Size { cols: 80, rows: 24 },
+            rows: vec![],
+            cursor: None,
+            background: orch_pty::Rgb { r: 0, g: 0, b: 0 },
+            display_offset: 0,
+            history: 100,
+            alt_screen: false,
+            alternate_scroll: false,
+            app_cursor: false,
+            mouse_report: true,
+            sgr_mouse: true,
+        };
+        let none = Modifiers::default();
+        assert!(may_be_click(1, none, &asked));
+        assert!(!may_be_click(2, none, &asked));
+        assert!(!may_be_click(3, none, &asked));
+        for modifiers in [
+            Modifiers::shift(),
+            Modifiers::control(),
+            Modifiers::alt(),
+            Modifiers::command(),
+            Modifiers::function(),
+        ] {
+            assert!(!may_be_click(1, modifiers, &asked), "{modifiers:?}");
+        }
+        let shell = Snapshot {
+            mouse_report: false,
+            ..asked.clone()
+        };
+        assert!(!may_be_click(1, none, &shell));
+        let scrolled = Snapshot {
+            display_offset: 3,
+            ..asked
+        };
+        assert!(!may_be_click(1, none, &scrolled));
+    }
+
+    #[test]
+    fn a_click_is_in_the_cell_under_the_pointer_or_nowhere() {
+        let size = Size { cols: 10, rows: 3 };
+        let at = |x, y| grid_cell(x, y, 8., 18., size);
+        assert_eq!(at(0., 0.), Some((0, 0)));
+        // The right half of a cell is still that cell.
+        assert_eq!(at(23.9, 35.9), Some((2, 1)));
+        assert_eq!(at(79.9, 53.9), Some((9, 2)));
+        // Padding, right of the last column, below the last row.
+        assert_eq!(at(-0.5, 0.), None);
+        assert_eq!(at(0., -0.5), None);
+        assert_eq!(at(80., 0.), None);
+        assert_eq!(at(0., 54.), None);
+    }
+
+    #[test]
+    fn a_click_is_a_press_and_a_release_of_the_left_button() {
+        assert_eq!(click_report((2, 6), true), b"\x1b[<0;3;7M\x1b[<0;3;7m");
+        assert_eq!(
+            click_report((0, 1), false),
+            b"\x1b[M \x21\x22\x1b[M#\x21\x22"
+        );
+        assert_eq!(click_report((500, 0), false)[4], 255);
+    }
+
+    /// A real program that asks for the mouse and shows what it reads, escape as `^[`.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_asked_for_the_mouse_reads_the_click() {
+        use orch_pty::{SpawnOptions, TerminalSession};
+        use std::time::{Duration, Instant};
+
+        let script = "stty raw -echo; printf '\\033[?1000h\\033[?1006hready '; cat -u -v";
+        let s = TerminalSession::spawn(
+            &SpawnOptions {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                ..Default::default()
+            },
+            Size { cols: 80, rows: 24 },
+        )
+        .unwrap();
+        let wait_for = |text: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !s.text().contains(text) {
+                assert!(Instant::now() < deadline, "no {text:?}:\n{}", s.text());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_for("ready");
+        let snap = s.snapshot();
+        assert!(snap.mouse_report && snap.sgr_mouse);
+        s.write(click_report((5, 1), snap.sgr_mouse));
+        wait_for("ready ^[[<0;6;2M^[[<0;6;2m");
     }
 }

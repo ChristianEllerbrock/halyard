@@ -3,6 +3,22 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
+## Build 22 (2026-12-28)
+
+- **New project:** "+" in Projects now opens "New project", for one repository or several, in place of the two menu entries.
+- **Auto-merge is on for new projects:** the orchestrator merges their finished tasks without asking, unless there is a conflict. Existing projects keep their setting, and you can turn it off in Project settings.
+- **One Project settings page:** a project has one or more repositories, and all have the same settings page, "Project settings". You can change the project's name there.
+- **Status updates on long work:** while tasks run for a long time, the orchestrator tells you about every 15 minutes what is running, what finished and whether something looks stuck.
+- **Add and remove repositories** in Project settings. A repository you add becomes part of the project: its tasks move onto the project's board and the project's settings apply to it. One you remove becomes a project of its own, with a copy of the settings and auto-merge off.
+- **Click to place the cursor:** a click into Claude Code's input field in a terminal puts the cursor there. Dragging, double click and Shift+click select text as before.
+- **One card per project:** a repository that is part of a project with several has no card any more and can't be opened on its own.
+- **Old settings of such a repository have no effect,** auto-merge included. Only the project's settings count.
+- **File names are links:** in an agent's answers a click on a file name opens it in a tab, and pictures (PNG, JPEG, GIF, WebP) are shown as pictures.
+- **Screenshots stay:** pictures that an agent's report names and git doesn't have, such as screenshots in an ignored folder, are kept, so their links still open after the task is merged.
+- **Thinking is shown:** in a task's tab every "Thinking" now shows its text, also earlier ones and those of finished tasks. Click the line to close one.
+- **In review says who has to move:** a card now shows whether the orchestrator is reviewing it, has not got to it, sits idle or is not running. The number on Board and "waiting" count a review only in the last two cases.
+- **Auto-merge without questions:** with auto-merge on, the orchestrator merges work that passed its review instead of asking you in the chat first.
+
 ## Build 21 (2026-12-28)
 
 - **One settings page per workspace:** a workspace's Settings now apply to all its repositories: kind of work, workers, credentials, wrap-up and merging. Inside a workspace the repositories' own settings can't be opened and have no effect; they still apply when you work on a repository on its own.

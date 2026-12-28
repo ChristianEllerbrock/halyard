@@ -5,12 +5,14 @@
 //! show what matters for that tool: an edit's diff, a written file, a command's output.
 //! Runs of reads and searches fold into one line. See docs/ui-design.md.
 
+use crate::file_links::{LinkCache, Places};
 use crate::format::fmt_tokens;
 use crate::panels::code::language_for_path;
+use crate::panels::linked;
 use crate::panels::tool_view::{
     DiffLine, ToolInfo, ToolKind, classify, clean_output, diff_lines, group_summary, head, relative,
 };
-use crate::state::{AppModel, CenterView, ModelEvent, OpenTarget};
+use crate::state::{AppModel, CenterView, ModelEvent};
 use crate::steps;
 use crate::zoom::zpx;
 use gpui_kit::assets::IconName;
@@ -23,16 +25,14 @@ use gpui_kit::component::Theme;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::text::TextView;
 use gpui_kit::gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
     Focusable, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, px,
 };
-use orch_core::model::{AgentEvent, AgentEventKind, ProjectId, Task, TaskId, TaskState};
+use orch_core::model::{AgentEvent, AgentEventKind, Task, TaskId, TaskState};
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
 
 const TOOL_OUTPUT_MAX: usize = 20_000;
 /// Lines shown before "Show all".
@@ -51,11 +51,10 @@ enum Item {
         open: bool,
     },
     Assistant(String),
-    /// `open` is the user's choice; `None` follows the run: the latest thinking of a running
-    /// task shows open, so what the agent is doing now can be read as it streams.
+    /// Shows its text unless the user closed it.
     Thinking {
         text: String,
-        open: Option<bool>,
+        open: bool,
     },
     Tool {
         id: String,
@@ -108,6 +107,10 @@ pub struct ThreadPanel {
     seen: HashSet<u64>,
     /// Groups of reads/searches the user opened, by their first item.
     open_groups: HashSet<usize>,
+    /// The messages with the files they name turned into links, by item.
+    links: LinkCache<usize, TaskState>,
+    /// The line about pictures that were not kept.
+    kept_note: Option<String>,
     scroll: ScrollHandle,
     input: Entity<InputState>,
     send_error: Option<String>,
@@ -157,6 +160,8 @@ impl ThreadPanel {
             parents: Vec::new(),
             seen: Default::default(),
             open_groups: Default::default(),
+            links: Default::default(),
+            kept_note: None,
             scroll: ScrollHandle::new(),
             input: input.clone(),
             send_error: None,
@@ -168,6 +173,8 @@ impl ThreadPanel {
         }
         this.scroll.scroll_to_bottom();
         this.sync_enabled(window, cx);
+        this.relink(cx);
+        this.read_kept_note(cx);
         // While the agent works, the header's time counts up: redraw once a second.
         cx.spawn(async move |this, cx| {
             loop {
@@ -197,12 +204,17 @@ impl ThreadPanel {
                 match ev {
                     ModelEvent::Agent(e) if e.task_id == this.task => {
                         let at_bottom = this.at_bottom();
-                        if this.push_event(e.clone()) && at_bottom {
-                            this.scroll.scroll_to_bottom();
+                        if this.push_event(e.clone()) {
+                            this.relink(cx);
+                            if at_bottom {
+                                this.scroll.scroll_to_bottom();
+                            }
                         }
                     }
                     ModelEvent::TaskChanged(t) if *t == this.task => {
                         this.sync_enabled(window, cx);
+                        this.relink(cx);
+                        this.read_kept_note(cx);
                     }
                     _ => return,
                 }
@@ -218,6 +230,72 @@ impl ThreadPanel {
         })
         .detach();
         this
+    }
+
+    fn places(&self, cx: &App) -> Places {
+        let model = AppModel::global(cx);
+        let model = model.read(cx);
+        let task = model.task(self.task);
+        Places {
+            worktree: task
+                .and_then(|t| t.worktree.as_ref())
+                .map(|w| w.to_string_lossy().into_owned()),
+            root: task.and_then(|t| model.project_root(t.project_id)),
+            project: task.map(|t| t.project_id),
+            task: Some(self.task),
+            kept: model.kept_dir(self.task),
+        }
+    }
+
+    /// Read which pictures of the task were not kept.
+    fn read_kept_note(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = AppModel::global(cx).read(cx).kept_dir(self.task) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let note = cx
+                .background_spawn(async move { orch_runtime::kept::note(&dir) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.kept_note = note;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Find the files named by messages that are complete and new, or were worked out in
+    /// another state of the task (after a merge the project's copies open).
+    fn relink(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = AppModel::global(cx)
+            .read(cx)
+            .task(self.task)
+            .map(|t| t.state)
+        else {
+            return;
+        };
+        let running = state == TaskState::Running;
+        // The last item of the agent, and of each sub-agent, may still be growing.
+        let mut followed = HashSet::new();
+        let mut jobs = Vec::new();
+        for (ix, item) in self.items.iter().enumerate().rev() {
+            let growing = followed.insert(self.parents[ix]) && running;
+            let text = match item {
+                Item::User { text, .. } => text,
+                Item::Assistant(text) if !growing => text,
+                Item::Tool {
+                    info,
+                    output: Some(report),
+                    done: true,
+                    ..
+                } if info.kind == ToolKind::Agent => report,
+                _ => continue,
+            };
+            if self.links.want(ix, text, state) {
+                jobs.push((ix, text.clone()));
+            }
+        }
+        linked::work_out(self.places(cx), jobs, state, |this| &mut this.links, cx);
     }
 
     fn at_bottom(&self) -> bool {
@@ -338,7 +416,7 @@ impl ThreadPanel {
                     }
                     prev.push_str(&text);
                 }
-                _ => self.add(parent, Item::Thinking { text, open: None }),
+                _ => self.add(parent, Item::Thinking { text, open: true }),
             },
             AgentEventKind::ToolStart { id, name, input } => {
                 let info = classify(&name, &input);
@@ -422,22 +500,11 @@ impl ThreadPanel {
             .is_some_and(|t| t.state == TaskState::Running)
     }
 
-    /// Whether the thinking at `ix` shows its text (see `Item::Thinking`).
-    fn thinking_open(&self, ix: usize, open: Option<bool>, cx: &App) -> bool {
-        open.unwrap_or_else(|| self.last_of(self.parents[ix]) == Some(ix) && self.running(cx))
-    }
-
     fn toggle(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if let Some(Item::Thinking { open, .. }) = self.items.get(ix) {
-            let shown = self.thinking_open(ix, *open, cx);
-            if let Some(Item::Thinking { open, .. }) = self.items.get_mut(ix) {
-                *open = Some(!shown);
-            }
-            cx.notify();
-            return;
-        }
         match self.items.get_mut(ix) {
-            Some(Item::Tool { open, .. }) | Some(Item::User { open, .. }) => *open = !*open,
+            Some(Item::Thinking { open, .. })
+            | Some(Item::Tool { open, .. })
+            | Some(Item::User { open, .. }) => *open = !*open,
             _ => return,
         }
         cx.notify();
@@ -519,39 +586,6 @@ impl EventEmitter<PanelEvent> for ThreadPanel {}
 impl Focusable for ThreadPanel {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
-    }
-}
-
-/// Where the task's files are, to show paths short and open them.
-struct Places {
-    worktree: Option<String>,
-    root: Option<PathBuf>,
-    project: Option<ProjectId>,
-}
-
-impl Places {
-    /// The file a tool touched as a project file to open (worktrees lie inside the
-    /// project, under `.halyard/`).
-    fn open_target(&self, path: &str) -> Option<OpenTarget> {
-        let abs = if Path::new(path).is_absolute() {
-            PathBuf::from(path)
-        } else {
-            PathBuf::from(self.worktree.as_ref()?).join(path)
-        };
-        let rel = abs.strip_prefix(self.root.as_ref()?).ok()?;
-        let mut path = rel.to_string_lossy().into_owned();
-        // A merged task's worktree is gone: open the project's copy of the file instead.
-        if !abs.exists() {
-            let short = relative(&path, None);
-            if short != path {
-                path = short.to_string();
-            }
-        }
-        Some(OpenTarget::File {
-            project: self.project?,
-            path,
-            rev: None,
-        })
     }
 }
 
@@ -706,6 +740,7 @@ impl ThreadPanel {
         ix: usize,
         info: &ToolInfo,
         full: bool,
+        places: &Places,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -737,7 +772,7 @@ impl ThreadPanel {
                     .border_1()
                     .border_color(theme.border)
                     .text_sm()
-                    .child(TextView::markdown(("write", ix), md)),
+                    .child(linked::markdown(("write", ix), md, places)),
             )
             .when(total > CONTENT_LINES, |d| {
                 d.child(self.show_all_link(ix, full, total, theme, cx))
@@ -815,7 +850,7 @@ impl ThreadPanel {
                     .into_any_element()
             }
             ToolKind::Write if info.content.is_some() => {
-                let content = self.content_block(ix, info, full, theme, cx);
+                let content = self.content_block(ix, info, full, places, theme, cx);
                 let fail = failure(self, cx);
                 div()
                     .flex()
@@ -921,7 +956,8 @@ impl ThreadPanel {
             if is_error {
                 self.text_block(ix, r, OUTPUT_LINES, true, true, theme, cx)
             } else {
-                TextView::markdown(("report", ix), r.to_string()).into_any_element()
+                let text = self.links.shown(ix, r).to_string();
+                linked::markdown(("report", ix), text, places).into_any_element()
             }
         });
         let list = self.list(&items, places, theme, cx);
@@ -1088,9 +1124,10 @@ impl ThreadPanel {
         let red = theme.danger;
         let el = match &self.items[ix] {
             Item::User { text, open } => {
+                let text = self.links.shown(ix, text);
                 // Long prompts stop after a few lines until opened.
                 let (shown, total) = if *open {
-                    (text.clone(), text.lines().count())
+                    (text.to_string(), text.lines().count())
                 } else {
                     head(text, PROMPT_LINES)
                 };
@@ -1106,7 +1143,7 @@ impl ThreadPanel {
                     .border_color(theme.border)
                     .bg(theme.secondary)
                     .text_color(theme.foreground)
-                    .child(TextView::markdown(("user", ix), shown))
+                    .child(linked::markdown(("user", ix), shown, places))
                     .when(total > PROMPT_LINES, |d| {
                         d.child(
                             div()
@@ -1130,13 +1167,16 @@ impl ThreadPanel {
             Item::Assistant(text) => div()
                 .w_full()
                 .px_1()
-                .child(TextView::markdown(("md", ix), text.clone()))
+                .child(linked::markdown(
+                    ("md", ix),
+                    self.links.shown(ix, text).to_string(),
+                    places,
+                ))
                 .into_any_element(),
             Item::Thinking { text, open } => {
                 if text.trim().is_empty() {
                     return None;
                 }
-                let open = &self.thinking_open(ix, *open, cx);
                 let hover = theme.list_hover;
                 div()
                     .flex()
@@ -1383,16 +1423,7 @@ impl Render for ThreadPanel {
         let model = AppModel::global(cx);
         let task = model.read(cx).task(self.task).cloned();
         let enabled = task.as_ref().is_some_and(|t| t.state == TaskState::Review);
-        let places = Places {
-            worktree: task
-                .as_ref()
-                .and_then(|t| t.worktree.as_ref())
-                .map(|w| w.to_string_lossy().into_owned()),
-            root: task
-                .as_ref()
-                .and_then(|t| model.read(cx).project_root(t.project_id)),
-            project: task.as_ref().map(|t| t.project_id),
-        };
+        let places = self.places(cx);
 
         let own = self.items_of(None);
         let list = div()
@@ -1402,7 +1433,15 @@ impl Render for ThreadPanel {
             .gap_2()
             .px_3()
             .py_3()
-            .children(self.list(&own, &places, &theme, cx));
+            .children(self.list(&own, &places, &theme, cx))
+            .when_some(self.kept_note.clone(), |d, note| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(note),
+                )
+            });
 
         let red = theme.danger;
         let footer = div()

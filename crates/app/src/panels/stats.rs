@@ -25,6 +25,8 @@ pub struct StatsPanel {
     scope: Scope,
     model: Entity<AppModel>,
     focus_handle: FocusHandle,
+    /// Whether it is its group's displayed tab, as it last reported.
+    active: bool,
 }
 
 impl StatsPanel {
@@ -40,6 +42,18 @@ impl StatsPanel {
         }
     }
 
+    /// The project became one with several repositories: the same tab shows its totals.
+    pub fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        if self.active {
+            AppModel::report_view(self.view(), false, cx);
+        }
+        self.scope = scope;
+        if self.active {
+            AppModel::report_view(self.view(), true, cx);
+        }
+        cx.notify();
+    }
+
     pub fn new(scope: Scope, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = AppModel::global(cx);
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
@@ -47,6 +61,7 @@ impl StatsPanel {
             scope,
             model,
             focus_handle: cx.focus_handle(),
+            active: false,
         }
     }
 
@@ -75,10 +90,12 @@ impl gpui_kit::base::dock::Panel for StatsPanel {
     }
 
     fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.active = active;
         AppModel::report_view(self.view(), active, cx);
     }
 
     fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.active = false;
         AppModel::report_view(self.view(), false, cx);
     }
 }
@@ -232,7 +249,7 @@ impl Render for StatsPanel {
             ),
             Scope::Workspace(w) => (
                 m.workspace(w).map(|w| w.name.clone()),
-                "This workspace was removed.",
+                "This project was removed.",
             ),
         };
         let Some(name) = name else {
@@ -248,8 +265,8 @@ impl Render for StatsPanel {
         // All of their tasks, as on the Board.
         let tasks: Vec<_> = projects.iter().flat_map(|p| m.tasks_of(*p)).collect();
         let s = stats::compute(tasks.iter().copied(), |t| m.task_model(t));
-        let in_workspace = matches!(self.scope, Scope::Workspace(_));
-        let by_repository = in_workspace.then(|| {
+        let several = projects.len() > 1;
+        let by_repository = several.then(|| {
             let repositories: Vec<(ProjectId, String)> = projects
                 .iter()
                 .filter_map(|p| Some((*p, m.project(*p)?.name.clone())))
@@ -340,7 +357,7 @@ impl Render for StatsPanel {
             for (i, t) in s.top.iter().enumerate() {
                 let id = t.id;
                 // Which repository it is of, where there are several.
-                let repository = in_workspace
+                let repository = several
                     .then(|| m.task(id).map(|t| m.task_label(t)))
                     .flatten();
                 let model = self.model.clone();

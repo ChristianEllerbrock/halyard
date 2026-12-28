@@ -69,10 +69,12 @@ pub fn ask(scope: Scope, set: Option<String>, window: &mut Window, cx: &mut App)
         return;
     }
     let who = {
-        let name = model.read(cx).scope_name(scope).unwrap_or_default();
-        match scope {
-            Scope::Project(_) => format!("Workers of {name}"),
-            Scope::Workspace(_) => format!("Workers of all repositories in {name}"),
+        let m = model.read(cx);
+        let name = m.scope_name(scope).unwrap_or_default();
+        if m.several(scope) {
+            format!("Workers of all repositories in {name}")
+        } else {
+            format!("Workers of {name}")
         }
     };
     let rows: Vec<Row> = match &old {

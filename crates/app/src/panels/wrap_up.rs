@@ -1,4 +1,4 @@
-//! The "WRAP-UP" section of a project's or workspace's settings: what "Wrap up" asks the
+//! The "WRAP-UP" section of the "Project settings" page: what "Wrap up" asks the
 //! orchestrator, and the last handoff note.
 
 use crate::state::AppModel;

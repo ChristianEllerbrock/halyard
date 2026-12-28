@@ -1,6 +1,6 @@
 //! Talks to the real HTTP MCP server with the rmcp client.
 
-use orch_core::bus::EventBus;
+use orch_core::bus::{BusEvent, EventBus};
 use orch_core::model::*;
 use orch_core::store::Store;
 use orch_mcp::{AutoApprove, McpServer, serve};
@@ -68,8 +68,11 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"all done",
     }
 }
 
-fn repo() -> PathBuf {
-    let root = tmpdir("repo");
+/// A repository in a folder of that name, as a repository of a project with several is
+/// called by its folder.
+fn repo(name: &str) -> PathBuf {
+    let root = tmpdir("repo").join(name);
+    fs::create_dir_all(&root).unwrap();
     git(&root, &["init", "-q", "-b", "main"]);
     git(&root, &["config", "user.email", "t@example.com"]);
     git(&root, &["config", "user.name", "T"]);
@@ -81,7 +84,7 @@ fn repo() -> PathBuf {
 }
 
 pub async fn start() -> (Arc<Runtime>, Project, McpServer) {
-    let root = repo();
+    let root = repo("demo");
     let rt = Runtime::new(
         Arc::new(Store::open_in_memory().unwrap()),
         EventBus::default(),
@@ -540,6 +543,127 @@ async fn wait_for_tasks_reports_a_merge_the_user_approves_later() {
     server.shutdown();
 }
 
+/// An agent that works until the test puts a file `go` into its worktree.
+fn waiting_agent() -> AgentSpec {
+    let agent = fake_agent();
+    let script = fs::read_to_string(&agent.command).unwrap().replacen(
+        "echo \"$PROMPT\" > out.txt",
+        "i=0; while [ ! -f go ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done",
+        1,
+    );
+    fs::write(&agent.command, script).unwrap();
+    agent
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_for_tasks_says_when_a_status_update_is_due() {
+    use std::time::{Duration, Instant};
+    let rt = Runtime::new(
+        Arc::new(Store::open_in_memory().unwrap()),
+        EventBus::default(),
+        vec![waiting_agent()],
+    );
+    let p = rt
+        .add_project(Project {
+            id: ProjectId::new(),
+            name: "demo".into(),
+            root: repo("demo"),
+            orchestrator_agent: "fake".into(),
+            created_at: chrono::Utc::now(),
+        })
+        .unwrap();
+    let interval = Duration::from_secs(3);
+    let server = orch_mcp::serve_with_limits(
+        rt.clone(),
+        p.id,
+        Arc::new(AutoApprove),
+        Duration::from_secs(30),
+        interval,
+    )
+    .await
+    .unwrap();
+    let c = connect(&server).await;
+    let start = |title: &'static str| {
+        let c = &c;
+        async move {
+            let created = call(
+                c,
+                "create_task",
+                serde_json::json!({"title": title, "description": "x", "agent": "fake"}),
+            )
+            .await;
+            let v: serde_json::Value = serde_json::from_str(&text(&created)).unwrap();
+            v["id"].as_str().unwrap().to_string()
+        }
+    };
+    async fn wait(
+        c: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+        id: &str,
+        secs: u64,
+    ) -> serde_json::Value {
+        let a = serde_json::json!({"ids": [id], "timeout_seconds": secs});
+        serde_json::from_str(&text(&call(c, "wait_for_tasks", a).await)).unwrap()
+    }
+    let finish = |id: &str| {
+        let id: TaskId = id.parse().unwrap();
+        let worktree = rt.task(id).unwrap().worktree.unwrap();
+        fs::write(worktree.join("go"), "").unwrap();
+        let rt = rt.clone();
+        async move {
+            for _ in 0..200 {
+                if rt.task(id).unwrap().state == TaskState::Review {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("the task did not finish");
+        }
+    };
+
+    // Due in the middle of a wait: it returns early and names the working task.
+    let id = start("long").await;
+    let began = Instant::now();
+    let v = wait(&c, &id, 30).await;
+    assert!(began.elapsed() < Duration::from_secs(20), "{v}");
+    assert_eq!(v["status_update_due"], true, "{v}");
+    assert_eq!(v["all_settled"], false, "{v}");
+    assert_eq!(v["running"][0]["id"], id.as_str(), "{v}");
+    assert_eq!(v["running"][0]["number"], 1, "{v}");
+    assert_eq!(v["running"][0]["title"], "long", "{v}");
+    assert!(v["running"][0]["running_seconds"].as_u64().is_some(), "{v}");
+    assert!(v["running"][0]["idle_seconds"].as_u64().is_some(), "{v}");
+    assert!(v["running"][0].get("repo").is_none(), "{v}");
+
+    // Reported: the next call has nothing to add.
+    let v = wait(&c, &id, 1).await;
+    assert!(v.get("status_update_due").is_none(), "{v}");
+    assert!(v.get("running").is_none(), "{v}");
+
+    // A new session of the CLI goes on with the same count: already due when it calls.
+    tokio::time::sleep(interval).await;
+    let again = connect(&server).await;
+    let v = wait(&again, &id, 1).await;
+    assert_eq!(v["status_update_due"], true, "{v}");
+
+    // A finished task brings none.
+    finish(&id).await;
+    tokio::time::sleep(interval).await;
+    let v = wait(&c, &id, 1).await;
+    assert_eq!(v["all_settled"], true, "{v}");
+    assert!(v.get("status_update_due").is_none(), "{v}");
+
+    // A break between two calls, in which no one asked, starts the count afresh.
+    let second = start("second").await;
+    wait(&c, &second, 1).await;
+    finish(&second).await;
+    tokio::time::sleep(interval).await;
+    let third = start("third").await;
+    let v = wait(&c, &third, 1).await;
+    assert!(v.get("status_update_due").is_none(), "{v}");
+    finish(&third).await;
+    server.shutdown();
+}
+
 /// Line-based JSON-RPC client over the stdio bridge.
 struct BridgeClient {
     write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
@@ -650,7 +774,7 @@ async fn a_workspace_orchestrator_works_on_all_its_repositories() {
         .add_project(Project {
             id: ProjectId::new(),
             name: "web".into(),
-            root: repo(),
+            root: repo("web"),
             orchestrator_agent: "fake".into(),
             created_at: chrono::Utc::now(),
         })
@@ -659,7 +783,7 @@ async fn a_workspace_orchestrator_works_on_all_its_repositories() {
         .add_project(Project {
             id: ProjectId::new(),
             name: "other".into(),
-            root: repo(),
+            root: repo("other"),
             orchestrator_agent: "fake".into(),
             created_at: chrono::Utc::now(),
         })
@@ -925,5 +1049,73 @@ async fn a_hard_task_needs_a_reason() {
         ("d", Some("medium"))
     );
     c.cancel().await.ok();
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_a_task_in_review_is_published_and_auto_merge_reported() {
+    let (rt, p, server) = start().await;
+    let c = connect(&server).await;
+    // Also held back, so there is a task that is not in review to read.
+    let create = |start: bool| {
+        call(
+            &c,
+            "create_task",
+            serde_json::json!({"title": "t", "description": "x", "agent": "fake", "start": start}),
+        )
+    };
+    let id_of = |r: &CallToolResult| {
+        let v: serde_json::Value = serde_json::from_str(&text(r)).unwrap();
+        v["id"].as_str().unwrap().to_string()
+    };
+    let id = id_of(&create(true).await);
+    let backlog = id_of(&create(false).await);
+
+    let mut events = rt.bus().subscribe();
+    let mut looks = move || {
+        let mut seen = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let BusEvent::TaskLookedAt(id) = event {
+                seen.push(id.to_string());
+            }
+        }
+        seen
+    };
+    let parsed = |r: CallToolResult| serde_json::from_str::<serde_json::Value>(&text(&r)).unwrap();
+
+    let waited = loop {
+        let v = parsed(
+            call(
+                &c,
+                "wait_for_tasks",
+                serde_json::json!({"ids": [id], "timeout_seconds": 20}),
+            )
+            .await,
+        );
+        if v["all_settled"] == true {
+            break v;
+        }
+    };
+    call(&c, "list_tasks", serde_json::json!({})).await;
+    assert_eq!(looks(), Vec::<String>::new(), "waiting and listing");
+
+    // A new project merges unasked; turning it off shows.
+    assert_eq!(waited["tasks"][0]["auto_merge"], true, "{waited}");
+    rt.set_auto_merge(p.id, false).unwrap();
+    for tool in ["get_task", "read_task_output", "get_diff"] {
+        let answer = call(&c, tool, serde_json::json!({"id": id})).await;
+        assert_ne!(answer.is_error, Some(true), "{}", text(&answer));
+        assert_eq!(looks(), std::slice::from_ref(&id), "{tool}");
+        if tool == "get_task" {
+            assert_eq!(parsed(answer)["auto_merge"], false);
+        }
+    }
+
+    // Only tasks that wait for a review.
+    let v = parsed(call(&c, "get_task", serde_json::json!({"id": backlog})).await);
+    assert!(v.get("auto_merge").is_none(), "{v}");
+    call(&c, "read_task_output", serde_json::json!({"id": backlog})).await;
+    assert_eq!(looks(), Vec::<String>::new());
+    assert!(server.idle_for().is_some(), "the calls count as activity");
     server.shutdown();
 }

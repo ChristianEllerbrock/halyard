@@ -1,5 +1,5 @@
-//! The "KIND OF WORK", "WORKERS" and "MERGING" sections of a project's or workspace's
-//! settings. Each is a view of its own, so that the pages can put others between them.
+//! The "KIND OF WORK", "WORKERS" and "MERGING" sections of the "Project settings" page.
+//! Each is a view of its own, so that the page can put others between them.
 
 use crate::state::AppModel;
 use gpui_kit::component::ActiveTheme as _;
@@ -55,35 +55,24 @@ impl ScopeSettings {
 
     fn kind_of_work(&self, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
-        let (label, text) = match self.scope {
-            Scope::Project(_) => (
-                "Research project",
-                "For collecting facts from web sites instead of writing code. The AIs confirm \
-                 the subject, note a source for every figure and check it in a second task. \
-                 Each topic gets a folder with its data (JSON), sources.csv and report.md. An \
-                 orchestrator that is running learns of a change when it is started again.",
-            ),
-            Scope::Workspace(_) => (
-                "Research workspace",
-                "For collecting facts from web sites instead of writing code, in all \
-                 repositories of the workspace. The AIs confirm the subject, note a source for \
-                 every figure and check it in a second task. Each topic gets a folder with its \
-                 data (JSON), sources.csv and report.md, in one of the repositories. An \
-                 orchestrator that is running learns of a change when it is started again.",
-            ),
-        };
         let research = self.model.read(cx).research(self.scope);
         column()
             .child(
                 Checkbox::new("research")
                     .checked(research)
-                    .label(label)
+                    .label("Research project")
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         let on = *checked;
                         this.change(|m, scope, cx| m.set_research(scope, on, cx), cx);
                     })),
             )
-            .child(div().text_sm().text_color(muted).child(text))
+            .child(div().text_sm().text_color(muted).child(
+                "For collecting facts from web sites instead of writing code, in all its \
+                 repositories. The AIs confirm the subject, note a source for every figure and \
+                 check it in a second task. Each topic gets a folder in one of the repositories \
+                 with its data (JSON), sources.csv and report.md. An orchestrator that is running \
+                 learns of a change when it is started again.",
+            ))
     }
 
     fn workers(&self, cx: &mut Context<Self>) -> Div {

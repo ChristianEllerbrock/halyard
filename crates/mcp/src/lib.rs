@@ -3,9 +3,11 @@
 //! One server per orchestrator (of a project or a workspace), on `127.0.0.1:<random port>/mcp`, protected by a random
 //! bearer token (any local process could otherwise start agents with auto-approve).
 
+mod activity;
 pub mod bridge;
 pub mod catalog;
 pub mod launcher;
+mod status;
 mod tools;
 
 pub use tools::futures_shim::BoxFuture;
@@ -30,6 +32,7 @@ pub struct McpServer {
     pub addr: SocketAddr,
     pub token: String,
     cancel: CancellationToken,
+    calls: Arc<activity::CallActivity>,
 }
 
 impl McpServer {
@@ -56,7 +59,14 @@ impl McpServer {
             addr: SocketAddr::from(([127, 0, 0, 1], port)),
             token,
             cancel: CancellationToken::new(),
+            calls: Arc::default(),
         }
+    }
+
+    /// Time since the orchestrator's last tool call ended: zero while it is inside one, `None`
+    /// before its first.
+    pub fn idle_for(&self) -> Option<std::time::Duration> {
+        self.calls.idle_for()
     }
 
     pub fn shutdown(&self) {
@@ -86,6 +96,24 @@ pub async fn serve_with_call_limit(
     approver: Arc<dyn MergeApprover>,
     call_limit: std::time::Duration,
 ) -> Result<McpServer> {
+    serve_with_limits(
+        runtime,
+        scope,
+        approver,
+        call_limit,
+        status::UPDATE_INTERVAL,
+    )
+    .await
+}
+
+/// Like [`serve_with_call_limit`], also with a different time between two status updates.
+pub async fn serve_with_limits(
+    runtime: Arc<Runtime>,
+    scope: impl Into<Scope>,
+    approver: Arc<dyn MergeApprover>,
+    call_limit: std::time::Duration,
+    update_interval: std::time::Duration,
+) -> Result<McpServer> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let addr = listener.local_addr()?;
     let token = uuid::Uuid::new_v4().simple().to_string();
@@ -101,11 +129,17 @@ pub async fn serve_with_call_limit(
         ]);
     let scope = scope.into();
     let merges = tools::PendingMerges::default();
+    let clock = status::shared_clock(update_interval);
+    let calls = Arc::new(activity::CallActivity::default());
+    let session_calls = calls.clone();
+    status::watch(runtime.clone(), scope, clock.clone(), cancel.child_token());
     let service = StreamableHttpService::new(
         move || {
             Ok(
                 OrchestratorTools::new(runtime.clone(), scope, approver.clone())
                     .with_merges(merges.clone())
+                    .with_clock(clock.clone())
+                    .with_calls(session_calls.clone())
                     .with_call_limit(call_limit),
             )
         },
@@ -162,6 +196,7 @@ pub async fn serve_with_call_limit(
         addr,
         token,
         cancel,
+        calls,
     })
 }
 

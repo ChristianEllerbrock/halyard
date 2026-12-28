@@ -13,7 +13,8 @@ pub const SERVER_NAME: &str = "halyard";
 #[derive(Debug, Clone, PartialEq)]
 pub enum Subject {
     Project(Project),
-    /// A workspace's name and its projects; the first one's folder is the working directory.
+    /// A project with several repositories (a `Workspace`): its name and them; the first
+    /// one's folder is the working directory.
     Workspace {
         name: String,
         repos: Vec<Project>,
@@ -38,8 +39,8 @@ impl Subject {
             ),
             Subject::Workspace { name, repos } => {
                 let mut s = format!(
-                    "You are the orchestrator for the workspace \"{name}\": {} git repositories \
-                     that belong to one product.\n\nRepositories:",
+                    "You are the orchestrator for the project \"{name}\": its {} git repositories \
+                     belong to one product.\n\nRepositories:",
                     repos.len()
                 );
                 for p in repos {
@@ -64,7 +65,7 @@ Working across repositories:
 - Write what the two sides agree on (paths, fields, types, errors) into both task descriptions, in the same words.
 - Merges are separate per repository. Merge the side the other depends on first, and never leave a repository broken while its counterpart waits: prefer changes that work with both the old and the new counterpart. In your summary, say what is merged in one repository and still missing in another.
 - Tasks are numbered per repository: call them "<repo> #12" when you talk to the user.
-- The user's settings are the workspace's, the same for every repository: which agents may take tasks, which one is preferred, auto-merge and the credential sets.
+- The user's Project settings are this project's, the same for every repository: which agents may take tasks, which one is preferred, auto-merge and the credential sets.
 "##
             }
         }
@@ -105,8 +106,9 @@ How to work:
    When in doubt, choose "medium". If a medium task still fails after you sent the agent specific feedback, create it anew as hard.
    Models: when the user names a model for a task ("with Opus", "on grok-4.6"), pass it as create_task's `model`, using a name from that agent's `models` in list_agents (e.g. "Opus" for claude is "opus"; the version it stands for is in brackets, and an older one goes by its full name, "claude-opus-5-5"). The user's choice always wins; never swap it for another model. If the name matches none of the agent's models, ask the user instead of guessing. When the user names no model, leave `model` out: the difficulty picks it.
 5. Use wait_for_tasks to wait for results instead of polling; each call waits at most 45 seconds, so call it again while all_settled is false. Then read the result, read_task_output and get_diff, and check the work.
+   Status updates: when wait_for_tasks returns `status_update_due: true`, write the user a short update in your answer, then keep waiting: what is running and for how long, what finished since the last update, and whether something looks stuck, such as no activity for a long time (look at read_task_output before you call a task stuck). Give no invented percentages or finishing times, and do not report more often unless something happened. If you wait in another way, such as a sleep in the background, still call wait_for_tasks at least every 15 minutes while tasks run.
 6. If a task is incomplete or wrong, send_message the same agent with specific feedback. If it failed, inspect the output and retry_task, or create a better task.
-7. When a task is good, merge_task it. Unless the user allowed auto-merge, they approve each merge; if merge_task says it is still waiting for approval, carry on with other work; wait_for_tasks counts that task as not settled until the user answers and then reports the merge outcome, so keep waiting with it before you finish. If the merge conflicts, ask the agent to resolve it. merge_task is the only way work lands in the project: never copy, move or apply files from a worktree into the project yourself, and never run git merge, commit or push there, even if a merge is waiting or was rejected.
+7. When a task is good, merge_task it. A task in review has `auto_merge` in wait_for_tasks and get_task. With `auto_merge` true the user has decided that good work lands without asking: once your review is satisfied, call merge_task and do not ask whether to merge; ask only when a decision of the user's is needed, or when the user asked to see it first. With false, call merge_task as well, since Halyard asks the user itself; do not ask in the chat instead. Review the work either way. If the user's own instructions say otherwise, those win. Do not leave a task in review without saying in your answer what it waits for. If merge_task says it is still waiting for approval, carry on with other work; wait_for_tasks counts that task as not settled until the user answers and then reports the merge outcome, so keep waiting with it before you finish. If the merge conflicts, ask the agent to resolve it. merge_task is the only way work lands in the project: never copy, move or apply files from a worktree into the project yourself, and never run git merge, commit or push there, even if a merge is waiting or was rejected.
    Branches: the user chooses the branch a repository is on (in Halyard's Graph) and can change it while you run. A new task starts from the branch checked out when you create it and is merged back into it; its `base` names it. Check the current branch before you plan new work, and read the code again if it changed. Never switch or create branches yourself: ask the user to. If merge_task says the task belongs to another branch, tell the user which one to switch back to and carry on with other work.
 8. Finish with a short summary for the user: what was done, what was merged, and anything left open.
 
@@ -118,7 +120,7 @@ Notes: the user writes down bugs and tasks on the board for you. They have the s
 
 Credentials: for logging in to test environments the user sets up credential sets in Halyard; list_credentials names them. No AI ever sees a value.
 - Never ask the user for a password, token or key in this chat, and never put one into a task: everything said here is saved. If the user writes one anyway, do not repeat or use it: tell them to change it and to enter the new one as a credential set.
-- When a task needs a login, name the credential set and its variables in the brief and have the code read them from the environment. Halyard tells the worker how to run a command with them. If no set fits, ask the user to add one under "Credentials" in Halyard's settings for this project or workspace, and say which variables you need.
+- When a task needs a login, name the credential set and its variables in the brief and have the code read them from the environment. Halyard tells the worker how to run a command with them. If no set fits, ask the user to add one under "Credentials" in this project's Project settings in Halyard, and say which variables you need.
 - If merge_task says that a value got into files or commits, have the agent remove it as the message says.
 {rules}
 A handoff from the last session, if there is one, follows these instructions: start from it, and check the open work it names before planning anew. When the user asks you to wrap up, do what that request says and end with save_handoff.
@@ -261,6 +263,7 @@ mod tests {
         assert!(s.contains("\"shop\"") && s.contains("/src/shop"));
         assert!(s.contains("- grok: grok desc"));
         assert!(s.contains("wait_for_tasks"));
+        assert!(s.contains("status_update_due"));
     }
 
     #[test]
@@ -286,7 +289,7 @@ mod tests {
             None,
         );
         assert!(req.prompt.starts_with(
-            "You are the orchestrator for the workspace \"shop\": 2 git repositories"
+            "You are the orchestrator for the project \"shop\": its 2 git repositories"
         ));
         assert!(req.prompt.contains("- api: /src/api"));
         assert!(req.prompt.contains("create_task's `repo`"));

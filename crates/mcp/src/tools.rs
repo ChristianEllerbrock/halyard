@@ -3,12 +3,18 @@
 //! Every tool returns `Result<String, String>`: Ok is JSON or text for the model, Err becomes an
 //! MCP tool error (is_error = true) with a message the model can act on.
 
+use crate::activity::CallActivity;
+use crate::status::{self, SharedClock, UPDATE_INTERVAL, shared_clock};
+use orch_core::bus::BusEvent;
 use orch_core::model::{
     AgentEventKind, AgentMode, Difficulty, Note, Project, Scope, Task, TaskId, TaskState,
 };
 use orch_runtime::{NewTask, Runtime};
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
+use rmcp::model::{CallToolRequestParams, CallToolResponse};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData, RoleServer, ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -45,13 +51,17 @@ impl MergeApprover for NeverApprove {
 #[derive(Clone)]
 pub struct OrchestratorTools {
     pub(crate) rt: Arc<Runtime>,
-    /// What this orchestrator works on: one project, or a workspace of several.
+    /// What this orchestrator works on: a project with one repository, or with several.
     pub(crate) scope: Scope,
     pub(crate) approver: Arc<dyn MergeApprover>,
     /// Merges waiting for the user or running, shared by all sessions of a server.
     pub(crate) merges: PendingMerges,
     /// Longest a single call may block (see [`MAX_CALL_SECS`]).
     pub(crate) call_limit: Duration,
+    /// When the next status update is due, shared by all sessions of a server.
+    pub(crate) clock: SharedClock,
+    /// The tool calls in progress, shared by all sessions of a server.
+    pub(crate) calls: Arc<CallActivity>,
 }
 
 /// The outcome of a merge request once the user answered and git ran; `None` while waiting.
@@ -74,6 +84,8 @@ impl OrchestratorTools {
             approver,
             merges: PendingMerges::default(),
             call_limit: Duration::from_secs(MAX_CALL_SECS),
+            clock: shared_clock(UPDATE_INTERVAL),
+            calls: Arc::default(),
         }
     }
 
@@ -86,6 +98,52 @@ impl OrchestratorTools {
     pub(crate) fn with_merges(mut self, merges: PendingMerges) -> Self {
         self.merges = merges;
         self
+    }
+
+    /// Share the status update clock with the other sessions of the same server.
+    pub(crate) fn with_clock(mut self, clock: SharedClock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Share the record of tool calls with the other sessions of the same server.
+    pub(crate) fn with_calls(mut self, calls: Arc<CallActivity>) -> Self {
+        self.calls = calls;
+        self
+    }
+
+    /// Tell the app that the orchestrator read a task that waits for its review.
+    fn looked_at(&self, task: &Task) {
+        if task.state == TaskState::Review {
+            self.rt.bus().publish(BusEvent::TaskLookedAt(task.id));
+        }
+    }
+
+    /// A task as `get_task` and `wait_for_tasks` return it: one in review says whether it
+    /// merges without asking the user.
+    fn detail(&self, t: &Task) -> TaskView {
+        let mut view = self.view(t);
+        view.auto_merge = (t.state == TaskState::Review).then(|| self.rt.merges_unasked(t));
+        view
+    }
+
+    /// A working task as a status update names it.
+    fn running_view(&self, t: &Task) -> RunningView {
+        let now = chrono::Utc::now();
+        let seconds_since = |at: chrono::DateTime<chrono::Utc>| {
+            u64::try_from((now - at).num_seconds()).unwrap_or(0)
+        };
+        // A running task was last changed when it started (or resumed).
+        let running_seconds = seconds_since(t.updated_at);
+        let last = self.rt.store().last_event_at(t.id).ok().flatten();
+        RunningView {
+            id: t.id.to_string(),
+            number: t.number,
+            repo: self.view(t).repo,
+            title: t.title.clone(),
+            running_seconds,
+            idle_seconds: last.map_or(running_seconds, |at| seconds_since(at).min(running_seconds)),
+        }
     }
 
     /// For the given tasks: the outcomes of merges the user answered (each reported once, then
@@ -117,7 +175,7 @@ impl OrchestratorTools {
         (done, waiting)
     }
 
-    /// The projects this orchestrator works on, read fresh (the user can change a workspace).
+    /// The repositories this orchestrator works on, read fresh (the user can change them).
     fn projects(&self) -> Vec<Project> {
         self.rt.projects_in(self.scope)
     }
@@ -136,14 +194,20 @@ impl OrchestratorTools {
         let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
             return match projects.len() {
                 1 => Ok(projects.remove(0)),
-                0 => Err("this project or workspace was removed from Halyard".to_string()),
+                0 => Err("this project was removed from Halyard".to_string()),
                 _ => Err(format!(
                     "say which repository the task is for (`repo`): {}",
                     known()
                 )),
             };
         };
-        projects.retain(|p| p.name.eq_ignore_ascii_case(name) || p.root.as_os_str() == name);
+        let matches = |p: &Project| p.name.eq_ignore_ascii_case(name) || p.root.as_os_str() == name;
+        if projects.iter().any(matches) {
+            projects.retain(matches);
+        } else {
+            // The user can rename a project of one repository; its folder keeps its name.
+            projects.retain(|p| orch_runtime::folder_name(&p.root).eq_ignore_ascii_case(name));
+        }
         match projects.len() {
             1 => Ok(projects.remove(0)),
             0 => Err(format!(
@@ -157,7 +221,8 @@ impl OrchestratorTools {
         }
     }
 
-    /// The task as the model sees it; in a workspace with its repository's name.
+    /// The task as the model sees it; in a project of several repositories with its
+    /// repository's name.
     fn view(&self, t: &Task) -> TaskView {
         let mut view = TaskView::from(t);
         if matches!(self.scope, Scope::Workspace(_)) {
@@ -170,7 +235,7 @@ impl OrchestratorTools {
         view
     }
 
-    /// Parse an id and check the task belongs to this server's project or workspace.
+    /// Parse an id and check the task belongs to this server's project.
     pub(crate) fn own_task(&self, id: &str) -> Result<Task, String> {
         let id: TaskId = id
             .trim()
@@ -198,7 +263,7 @@ pub(crate) struct TaskView {
     id: String,
     /// The task's number in the project, as the user sees it ("#12").
     number: u32,
-    /// The repository's name, in a workspace (numbers are counted per repository).
+    /// The repository's name, in a project with several (numbers are counted per repository).
     #[serde(skip_serializing_if = "Option::is_none")]
     repo: Option<String>,
     title: String,
@@ -220,6 +285,10 @@ pub(crate) struct TaskView {
     /// What the user wrote, for a note (state "note") and in get_task for a task made from one.
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<Note>,
+    /// For a task in review, from get_task and wait_for_tasks: whether the user lets it merge
+    /// without being asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_merge: Option<bool>,
 }
 
 impl From<&Task> for TaskView {
@@ -244,8 +313,23 @@ impl From<&Task> for TaskView {
             error: t.error.clone(),
             cost_usd: t.cost_usd,
             tokens: t.tokens,
+            auto_merge: None,
         }
     }
+}
+
+/// One entry of a status update's `running`.
+#[derive(Serialize)]
+struct RunningView {
+    id: String,
+    number: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
+    title: String,
+    /// Since the task started, or resumed with a follow-up.
+    running_seconds: u64,
+    /// Since its agent was last heard from.
+    idle_seconds: u64,
 }
 
 // ----- parameters -----
@@ -261,12 +345,12 @@ pub struct CreateTaskParams {
     /// Agent name from list_agents: one with `allowed: true`. Use the `preferred` agent unless
     /// the user named another.
     pub agent: String,
-    /// The repository the task works in, by name. Needed in a workspace with several
+    /// The repository the task works in, by name. Needed in a project with several
     /// repositories; a task changes only this one.
     #[serde(default)]
     pub repo: Option<String>,
     /// Ids of tasks that must reach review/done before this one starts. One in another
-    /// repository of the workspace must be merged first.
+    /// repository of the project must be merged first.
     #[serde(default)]
     pub depends_on: Vec<String>,
     /// Start right away when dependencies allow (default true).
@@ -348,8 +432,8 @@ pub struct DiffParams {
 impl OrchestratorTools {
     #[tool(
         description = "List the worker agents with their strengths, the models each accepts \
-        (for create_task's `model`), which ones the user allows for the tasks of this project or \
-        workspace and which one is preferred."
+        (for create_task's `model`), which ones the user allows for the tasks of this project \
+        and which one is preferred."
     )]
     async fn list_agents(&self) -> Result<String, String> {
         #[derive(Serialize)]
@@ -370,8 +454,8 @@ impl OrchestratorTools {
             medium_model: Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
             easy_model: Option<String>,
-            /// Whether the user lets this agent take tasks here: in this project, or in any
-            /// repository of the workspace.
+            /// Whether the user lets this agent take tasks here, in any repository of this
+            /// project.
             allowed: bool,
             /// The agent to use unless the user names another.
             #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -380,6 +464,7 @@ impl OrchestratorTools {
         let rt = self.rt.clone();
         let scope = self.scope;
         let agents = tokio::task::spawn_blocking(move || {
+            let scope = rt.home_scope(scope);
             let workers = rt.workers(scope);
             let preferred = rt.preferred_worker(scope);
             rt.agents()
@@ -509,8 +594,12 @@ impl OrchestratorTools {
         description = "Block until all given tasks have stopped working (state review, done, \
         failed or cancelled) and none of them has a merge waiting for the user's approval, or \
         at most 45 seconds. Returns their current state and the outcome of merges the user \
-        answered since, and the user's notes not planned yet (`open_notes`); if all_settled is false, call it again to keep waiting. Prefer this \
-        over polling get_task."
+        answered since, and the user's notes not planned yet (`open_notes`). A task in review \
+        has `auto_merge`: true if the user lets it merge without being asked; if all_settled is false, call it again to keep waiting. About every 15 minutes while tasks are working it returns \
+        at once with `status_update_due: true` and `running`, every working task of the project \
+        (also ones you did not ask for) with `running_seconds` and `idle_seconds` (since its \
+        agent's last activity): then tell the user how things stand. Prefer this over polling \
+        get_task."
     )]
     async fn wait_for_tasks(
         &self,
@@ -531,6 +620,7 @@ impl OrchestratorTools {
         let limit = self.call_limit.as_secs().max(1);
         let secs = p.timeout_seconds.unwrap_or(limit).clamp(1, limit);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+        status::observe(&self.rt, self.scope, &self.clock);
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             // Short slices so a merge the user answers is noticed within a second.
@@ -539,15 +629,22 @@ impl OrchestratorTools {
             let tasks = self.rt.wait_for(&ids, slice).await.map_err(err)?;
             let (merges, waiting) = self.take_merge_outcomes(&ids);
             let all_settled = tasks.iter().all(|t| t.state.is_settled()) && waiting.is_empty();
-            if all_settled || !merges.is_empty() || remaining.is_zero() {
+            let update = status::take_update(&self.rt, self.scope, &self.clock);
+            if all_settled || !merges.is_empty() || remaining.is_zero() || update.is_some() {
                 let notes = self.rt.open_notes(self.scope);
-                return to_json(&serde_json::json!({
+                let mut answer = serde_json::json!({
                     "open_notes": notes.iter().map(|t| self.view(t)).collect::<Vec<_>>(),
                     "all_settled": all_settled,
-                    "tasks": tasks.iter().map(|t| self.view(t)).collect::<Vec<_>>(),
+                    "tasks": tasks.iter().map(|t| self.detail(t)).collect::<Vec<_>>(),
                     "merges": merges,
                     "merges_awaiting_approval": waiting,
-                }));
+                });
+                if let Some(running) = update {
+                    let running: Vec<_> = running.iter().map(|t| self.running_view(t)).collect();
+                    answer["status_update_due"] = true.into();
+                    answer["running"] = serde_json::to_value(running).map_err(err)?;
+                }
+                return to_json(&answer);
             }
             // wait_for returns at once when every task is settled; only merges are pending.
             let spent = started.elapsed();
@@ -558,7 +655,7 @@ impl OrchestratorTools {
     }
 
     #[tool(
-        description = "List every task of this project, or of every repository in the workspace \
+        description = "List every task of this project, in all its repositories \
         (oldest first), with its state, agent and result. State \"note\" is a bug or task the \
         user wrote down that you have not planned yet."
     )]
@@ -572,10 +669,14 @@ impl OrchestratorTools {
         to_json(&views)
     }
 
-    #[tool(description = "Get the current state, result and error of one task.")]
+    #[tool(
+        description = "Get the current state, result and error of one task. A task in review \
+        has `auto_merge`: true if the user lets it merge without being asked."
+    )]
     async fn get_task(&self, Parameters(p): Parameters<TaskIdParams>) -> Result<String, String> {
         let task = self.own_task(&p.id)?;
-        let mut view = self.view(&task);
+        let mut view = self.detail(&task);
+        self.looked_at(&task);
         view.note = task.note;
         to_json(&view)
     }
@@ -645,6 +746,7 @@ impl OrchestratorTools {
             None => p.after_seq.map_or(0, |s| s + 1),
         };
         out.push_str(&format!("\nnext_seq: {next_seq}"));
+        self.looked_at(&task);
         Ok(out)
     }
 
@@ -655,6 +757,7 @@ impl OrchestratorTools {
     async fn get_diff(&self, Parameters(p): Parameters<DiffParams>) -> Result<String, String> {
         let task = self.own_task(&p.id)?;
         let diff = self.rt.diff(task.id).map_err(err)?;
+        self.looked_at(&task);
         if diff.is_empty() {
             return Ok("(no changes)".to_string());
         }
@@ -712,11 +815,11 @@ impl OrchestratorTools {
             variables: Vec<String>,
             entered: bool,
         }
-        // The sets of the workspace, for all its repositories, or those of the project.
+        // The project's sets, for all its repositories.
         let repos: Vec<String> = self.projects().into_iter().map(|p| p.name).collect();
         let sets: Vec<SetView> = self
             .rt
-            .credential_sets(self.scope)
+            .credential_sets(self.rt.home_scope(self.scope))
             .into_iter()
             .map(|s| SetView {
                 entered: s.entered(),
@@ -730,7 +833,7 @@ impl OrchestratorTools {
 
     #[tool(
         description = "Save a handoff note for the next orchestrator session of this project \
-        or workspace (replaces the last one). The next session gets it in its first message. Call it at the \
+        (replaces the last one). The next session gets it in its first message. Call it at the \
         end of a wrap-up."
     )]
     async fn save_handoff(
@@ -747,7 +850,7 @@ impl OrchestratorTools {
     #[tool(
         description = "Merge a reviewed task's branch into the project branch it started from \
         (`base`). Only works for tasks in review, while that branch is checked out. Asks the user for approval first, unless they allowed \
-        auto-merge for this project or workspace; then it merges at once. A merge that conflicts is never made."
+        auto-merge in this project's Project settings; then it merges at once. A merge that conflicts is never made."
     )]
     async fn merge_task(&self, Parameters(p): Parameters<TaskIdParams>) -> Result<String, String> {
         let task = self.own_task(&p.id)?;
@@ -848,6 +951,18 @@ fn tail_chars(s: &str, max: usize) -> String {
     name = "halyard",
     instructions = "Tools to delegate coding work to worker AI agents and track it. Plan the work, \
         create tasks with complete instructions, wait_for_tasks, review results and diffs, send \
-        follow-ups, and merge finished tasks (merges need the user's approval)."
+        follow-ups, and merge finished tasks (merges need the user's approval unless they \
+        allowed auto-merge)."
 )]
-impl ServerHandler for OrchestratorTools {}
+impl ServerHandler for OrchestratorTools {
+    /// As `tool_handler` writes it, but the call counts as activity while it runs.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let _call = self.calls.begin();
+        let call = ToolCallContext::new(self, request, context);
+        Self::tool_router().call(call).await
+    }
+}

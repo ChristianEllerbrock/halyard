@@ -36,6 +36,8 @@ pub struct Run {
 
 pub struct Store {
     conn: Mutex<rusqlite::Connection>,
+    /// The database's file; `None` in memory.
+    path: Option<PathBuf>,
 }
 
 /// Ordered migrations; entry `i` brings the schema to `user_version = i + 1`.
@@ -158,6 +160,83 @@ fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
+/// Several writes that belong together (see [`Store::apply`]).
+#[derive(Default)]
+pub struct Change<'a> {
+    pub projects: &'a [Project],
+    /// Created or replaced, with its projects in the given order.
+    pub workspace: Option<&'a Workspace>,
+    /// Removed; its projects stay.
+    pub deleted: &'a [WorkspaceId],
+    /// Settings to set, or with `None` to remove.
+    pub settings: &'a [(String, Option<String>)],
+}
+
+fn write_project(conn: &rusqlite::Connection, project: &Project) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO projects (id, name, root, orchestrator_agent, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            root = excluded.root,
+            orchestrator_agent = excluded.orchestrator_agent,
+            created_at = excluded.created_at",
+        params![
+            project.id.to_string(),
+            project.name,
+            path_str(&project.root),
+            project.orchestrator_agent,
+            ts(&project.created_at),
+        ],
+    )?;
+    Ok(())
+}
+
+fn write_workspace(conn: &rusqlite::Connection, w: &Workspace) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO workspaces (id, name, orchestrator_agent, created_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            orchestrator_agent = excluded.orchestrator_agent",
+        params![
+            w.id.to_string(),
+            w.name,
+            w.orchestrator_agent,
+            ts(&w.created_at)
+        ],
+    )?;
+    conn.execute(
+        "DELETE FROM workspace_projects WHERE workspace_id = ?1",
+        params![w.id.to_string()],
+    )?;
+    for (ix, p) in w.projects.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO workspace_projects (workspace_id, project_id, position)
+             VALUES (?1, ?2, ?3)",
+            params![w.id.to_string(), p.to_string(), ix as i64],
+        )?;
+    }
+    Ok(())
+}
+
+fn write_settings(
+    conn: &rusqlite::Connection,
+    values: &[(String, Option<String>)],
+) -> StoreResult<()> {
+    for (key, value) in values {
+        match value {
+            Some(v) => conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, v],
+            )?,
+            None => conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?,
+        };
+    }
+    Ok(())
+}
+
 fn project_from_row(r: &Row<'_>) -> rusqlite::Result<Project> {
     let id: String = r.get(0)?;
     let root: String = r.get(2)?;
@@ -242,7 +321,15 @@ impl Store {
         }
         let conn = rusqlite::Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        Self::init(conn)
+        let mut store = Self::init(conn)?;
+        store.path = Some(std::path::absolute(path)?);
+        Ok(store)
+    }
+
+    /// The folder next to the database for the files Halyard keeps of tasks; `None` for a
+    /// database in memory.
+    pub fn kept_dir(&self) -> Option<PathBuf> {
+        Some(self.path.as_ref()?.with_file_name("kept"))
     }
 
     pub fn open_in_memory() -> StoreResult<Self> {
@@ -255,6 +342,7 @@ impl Store {
         Self::migrate(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            path: None,
         })
     }
 
@@ -302,40 +390,35 @@ impl Store {
 
     /// Set (or with `None` remove) several settings at once: all of them or none.
     pub fn set_settings(&self, values: &[(String, Option<String>)]) -> StoreResult<()> {
+        self.apply(&Change {
+            settings: values,
+            ..Change::default()
+        })
+    }
+
+    /// Write everything in `change`, or nothing when any part of it fails.
+    pub fn apply(&self, change: &Change<'_>) -> StoreResult<()> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        for (key, value) in values {
-            match value {
-                Some(v) => tx.execute(
-                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    params![key, v],
-                )?,
-                None => tx.execute("DELETE FROM settings WHERE key = ?1", params![key])?,
-            };
+        for project in change.projects {
+            write_project(&tx, project)?;
         }
+        if let Some(w) = change.workspace {
+            write_workspace(&tx, w)?;
+        }
+        for id in change.deleted {
+            tx.execute(
+                "DELETE FROM workspaces WHERE id = ?1",
+                params![id.to_string()],
+            )?;
+        }
+        write_settings(&tx, change.settings)?;
         tx.commit()?;
         Ok(())
     }
 
     pub fn upsert_project(&self, project: &Project) -> StoreResult<()> {
-        self.lock().execute(
-            "INSERT INTO projects (id, name, root, orchestrator_agent, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                root = excluded.root,
-                orchestrator_agent = excluded.orchestrator_agent,
-                created_at = excluded.created_at",
-            params![
-                project.id.to_string(),
-                project.name,
-                path_str(&project.root),
-                project.orchestrator_agent,
-                ts(&project.created_at),
-            ],
-        )?;
-        Ok(())
+        write_project(&self.lock(), project)
     }
 
     pub fn get_project(&self, id: ProjectId) -> StoreResult<Option<Project>> {
@@ -371,34 +454,10 @@ impl Store {
 
     /// Create a workspace or replace it, with its projects in the given order.
     pub fn upsert_workspace(&self, w: &Workspace) -> StoreResult<()> {
-        let mut conn = self.lock();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO workspaces (id, name, orchestrator_agent, created_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                orchestrator_agent = excluded.orchestrator_agent",
-            params![
-                w.id.to_string(),
-                w.name,
-                w.orchestrator_agent,
-                ts(&w.created_at)
-            ],
-        )?;
-        tx.execute(
-            "DELETE FROM workspace_projects WHERE workspace_id = ?1",
-            params![w.id.to_string()],
-        )?;
-        for (ix, p) in w.projects.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO workspace_projects (workspace_id, project_id, position)
-                 VALUES (?1, ?2, ?3)",
-                params![w.id.to_string(), p.to_string(), ix as i64],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+        self.apply(&Change {
+            workspace: Some(w),
+            ..Change::default()
+        })
     }
 
     /// Ordered by created_at ascending.
@@ -637,6 +696,19 @@ impl Store {
         )?;
         let rows = stmt.query_map(params![task.to_string(), after], event_from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// When the task's latest event was recorded.
+    pub fn last_event_at(&self, task: TaskId) -> StoreResult<Option<DateTime<Utc>>> {
+        let at = self
+            .lock()
+            .query_row(
+                "SELECT at FROM events WHERE task_id = ?1 ORDER BY seq DESC LIMIT 1",
+                params![task.to_string()],
+                |r| parse_ts(0, &r.get::<_, String>(0)?),
+            )
+            .optional()?;
+        Ok(at)
     }
 
     pub fn last_seq(&self, task: TaskId) -> StoreResult<Option<u64>> {

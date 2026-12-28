@@ -10,7 +10,9 @@ use crate::Runtime;
 use anyhow::{Context as _, Result, anyhow, bail};
 use base64::Engine as _;
 use orch_core::bus::BusEvent;
-use orch_core::model::{ProjectId, Scope, Task, TaskId, TaskState, Workspace, WorkspaceId};
+use orch_core::model::{
+    Project, ProjectId, Scope, Task, TaskId, TaskState, Workspace, WorkspaceId,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
@@ -335,7 +337,7 @@ impl Runtime {
     /// Tells a worker which credential sets there are and how to use them.
     pub(crate) fn credentials_note(&self, task: &Task) -> Option<String> {
         self.credentials.addr.get()?;
-        // Those of the workspace the task was made in, else of its project.
+        // Those of the project the task's settings come from.
         let sets = self.credential_sets(self.settings_scope(task));
         if sets.is_empty() {
             return None;
@@ -373,7 +375,11 @@ impl Runtime {
     /// The saved sets of a new workspace: its own, plus those of its repositories. Sets with
     /// the same name and variables become one; one whose name is taken by other variables gets
     /// the repository's name added. Values are not copied. `None`: there are none.
-    pub(crate) fn sets_taken_over(&self, w: &Workspace) -> Result<Option<String>> {
+    pub(crate) fn sets_taken_over(
+        &self,
+        w: &Workspace,
+        sources: &[(Project, Scope)],
+    ) -> Result<Option<String>> {
         let variables = |s: &SavedSet| -> BTreeSet<String> {
             s.fields.iter().map(|f| f.name.clone()).collect()
         };
@@ -382,9 +388,9 @@ impl Runtime {
         // Where each set went: the name it had in its repository, and its place in `sets`.
         let mut placed: Vec<(String, usize)> =
             sets.iter().map(|s| s.name.clone()).zip(0..).collect();
-        for project in &w.projects {
-            let repo = self.project(*project)?.name;
-            for set in self.saved_sets((*project).into()) {
+        for (project, scope) in sources {
+            let repo = &project.name;
+            for set in self.saved_sets(*scope) {
                 let vars = variables(&set);
                 let same = placed
                     .iter()
@@ -393,7 +399,7 @@ impl Runtime {
                 let name = set.name.clone();
                 let at = match same {
                     Some(at) => at,
-                    None => match place_for(&sets, &set, &repo) {
+                    None => match place_for(&sets, &set, repo) {
                         Place::Same(at) => at,
                         Place::New(free) => {
                             sets.push(SavedSet {
@@ -419,6 +425,37 @@ impl Runtime {
         } else {
             Some(serde_json::to_string(&sets)?)
         })
+    }
+
+    /// The saved sets of a repository when the workspaces that held it alone are deleted:
+    /// its own and theirs, so that their values are still masked. `None`: they had none.
+    pub(crate) fn sets_left_to(
+        &self,
+        project: ProjectId,
+        from: &[WorkspaceId],
+    ) -> Result<Option<String>> {
+        let theirs: Vec<SavedSet> = from
+            .iter()
+            .flat_map(|w| self.saved_sets((*w).into()))
+            .collect();
+        if theirs.is_empty() {
+            return Ok(None);
+        }
+        let mut sets = self.saved_sets(project.into());
+        for set in theirs {
+            let Some(own) = sets.iter_mut().find(|s| s.name == set.name) else {
+                sets.push(set);
+                continue;
+            };
+            for field in set.fields {
+                match own.fields.iter_mut().find(|f| f.name == field.name) {
+                    Some(f) => f.hidden |= field.hidden,
+                    None => own.fields.push(field),
+                }
+            }
+        }
+        sets.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(Some(serde_json::to_string(&sets)?))
     }
 
     fn workspaces_with(&self, project: ProjectId) -> Vec<WorkspaceId> {
@@ -538,7 +575,18 @@ impl Runtime {
         self.credentials_changed();
     }
 
-    fn drop_values(&self, scope: Scope, set: Option<&str>) {
+    /// The values entered for `from` are `to`'s now.
+    pub(crate) fn move_values(&self, from: Scope, to: Scope) {
+        let mut values = self.credentials.values.lock().expect("values lock");
+        let keys: Vec<FieldKey> = values.keys().filter(|k| k.0 == from).cloned().collect();
+        for key in keys {
+            if let Some(v) = values.remove(&key) {
+                values.insert((to, key.1, key.2), v);
+            }
+        }
+    }
+
+    pub(crate) fn drop_values(&self, scope: Scope, set: Option<&str>) {
         let mut values = self.credentials.values.lock().expect("values lock");
         values.retain(|(p, s, _), _| *p != scope || set.is_some_and(|set| s != set));
     }
@@ -550,7 +598,11 @@ impl Runtime {
             .requests
             .lock()
             .expect("requests lock")
-            .retain(|_, (scope, set)| {
+            .retain(|task, (scope, set)| {
+                // Its repository may have joined or left a project.
+                if let Ok(task) = self.task(*task) {
+                    *scope = self.settings_scope(&task);
+                }
                 self.credential_sets(*scope)
                     .iter()
                     .any(|s| s.name == *set && !s.entered())
