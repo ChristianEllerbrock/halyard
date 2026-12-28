@@ -3,24 +3,29 @@
 use super::commit_details::CommitDetailsView;
 use super::linked;
 use crate::file_links::{LinkCache, Places};
-use crate::format::fmt_tokens;
+use crate::format::{fmt_tokens, state_label};
 use crate::state::{AppModel, ModelEvent, OpenTarget};
 use chrono::{DateTime, Utc};
+use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
+use gpui_kit::component::Theme;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::Panel;
 use gpui_kit::gpui::{
-    App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    App, AppContext as _, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
+    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use orch_core::model::{AgentMode, TaskId, TaskState};
-use orch_git::MergeOutcome;
+use orch_git::{DiffStat, MergeOutcome};
 
 const MAX_RESULT: usize = 1000;
-const MAX_DIFF_LINES: usize = 2000;
+
+/// A task as it was when its diff was measured: it is measured again when this changes.
+type SizeKey = (TaskId, DateTime<Utc>);
 
 #[derive(Clone)]
 struct Msg {
@@ -33,10 +38,11 @@ pub struct InspectorPanel {
     model: Entity<AppModel>,
     shown: Option<TaskId>,
     message: Option<Msg>,
-    show_diff: bool,
-    /// The shown task's diff, loaded once when "Show diff" is clicked.
-    diff: Option<Result<String, String>>,
-    diff_loading: bool,
+    /// The size line of the shown task's diff, `None` while it loads or if it cannot be read.
+    size: Option<(SizeKey, Option<String>)>,
+    /// The folded sections the user opened; kept for every task while Halyard runs.
+    details_open: bool,
+    result_open: bool,
     merging: bool,
     /// Task results with the files they name turned into links.
     links: LinkCache<TaskId, TaskState>,
@@ -57,9 +63,9 @@ impl InspectorPanel {
             model,
             shown: None,
             message: None,
-            show_diff: false,
-            diff: None,
-            diff_loading: false,
+            size: None,
+            details_open: false,
+            result_open: false,
             merging: false,
             links: Default::default(),
             commit_details: cx.new(CommitDetailsView::new),
@@ -130,19 +136,21 @@ impl InspectorPanel {
         .detach();
     }
 
-    /// Load the shown task's diff off the UI thread.
-    fn load_diff(&mut self, id: TaskId, cx: &mut Context<Self>) {
-        if self.diff_loading {
+    /// Measure the diff off the UI thread, unless that was done for the task as it is now.
+    fn want_size(&mut self, key: SizeKey, cx: &mut Context<Self>) {
+        if self.size.as_ref().is_some_and(|(k, _)| *k == key) {
             return;
         }
-        self.diff_loading = true;
-        let job = self.model.read(cx).diff_async(id);
+        self.size = Some((key, None));
+        let job = self.model.read(cx).diff_stat_async(key.0);
         cx.spawn(async move |this, cx| {
-            let res = job.await.map_err(|e| format!("{e:#}"));
+            let line = job.await.ok().map(|stat| size_line(&stat));
             let _ = this.update(cx, |this, cx| {
-                this.diff_loading = false;
-                if this.shown == Some(id) {
-                    this.diff = Some(res);
+                // An answer for another task, or for this one as it was, is dropped.
+                if let Some((k, shown)) = &mut this.size
+                    && *k == key
+                {
+                    *shown = line;
                     cx.notify();
                 }
             });
@@ -161,34 +169,51 @@ fn relative_time(t: DateTime<Utc>) -> String {
     }
 }
 
-fn state_label(s: TaskState) -> &'static str {
-    match s {
-        TaskState::Note => "note, not planned yet",
-        TaskState::Backlog => "backlog",
-        TaskState::Running => "running",
-        TaskState::Review => "review",
-        TaskState::Done => "done",
-        TaskState::Failed => "failed",
-        TaskState::Cancelled => "cancelled",
+/// The state as the Inspector says it: a held task in the queue says that too.
+fn status_words(state: TaskState, held: bool) -> &'static str {
+    if held && state == TaskState::Backlog {
+        "Queued, held back"
+    } else {
+        state_label(state)
     }
 }
 
-/// (files, added, removed) from unified diff text.
-fn diff_summary(diff: &str) -> (usize, usize, usize) {
-    let mut files = 0;
-    let mut added = 0;
-    let mut removed = 0;
-    for l in diff.lines() {
-        if l.starts_with("+++ b/") {
-            files += 1;
-        }
-        if l.starts_with('+') && !l.starts_with("+++") {
-            added += 1;
-        } else if l.starts_with('-') && !l.starts_with("---") {
-            removed += 1;
-        }
+/// "3 files, +14 −4". Binary files count as files and have no lines.
+fn size_line(stat: &[DiffStat]) -> String {
+    let sum = |lines: fn(&DiffStat) -> Option<u32>| -> u64 {
+        stat.iter().filter_map(lines).map(u64::from).sum()
+    };
+    match stat.len() {
+        0 => "No changes".into(),
+        n => format!(
+            "{n} {}, +{} −{}",
+            if n == 1 { "file" } else { "files" },
+            sum(|f| f.added),
+            sum(|f| f.removed)
+        ),
     }
-    (files, added, removed)
+}
+
+/// The clickable line over a folded section.
+fn fold_header(id: &'static str, label: &'static str, open: bool, theme: &Theme) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .text_sm()
+        .cursor_pointer()
+        .child(
+            Icon::new(if open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .xsmall()
+            .text_color(theme.muted_foreground),
+        )
+        .child(label)
 }
 
 fn field(label: &'static str, value: impl IntoElement, muted: Hsla) -> gpui_kit::gpui::Div {
@@ -251,8 +276,7 @@ impl InspectorPanel {
         if selected != self.shown {
             self.shown = selected;
             self.message = None;
-            self.show_diff = false;
-            self.diff = None;
+            self.size = None;
         }
         let (Some(id), Some(task)) = (selected, task) else {
             return div()
@@ -298,33 +322,6 @@ impl InspectorPanel {
                             .child(task.title.clone()),
                     ),
             );
-        if let Some((scope, set)) = self.model.read(cx).credential_request(id) {
-            col = col.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .text_sm()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_color(theme.warning)
-                            .child(format!("Needs credentials: {set}")),
-                    )
-                    .child(
-                        Button::new("enter-credentials")
-                            .small()
-                            .primary()
-                            .label("Enter\u{2026}")
-                            .on_click(move |_, window, cx| {
-                                let set = Some(set.clone());
-                                crate::credentials_dialog::ask(scope, set, window, cx)
-                            }),
-                    ),
-            );
-        }
         let places = Places {
             worktree: task
                 .worktree
@@ -353,7 +350,7 @@ impl InspectorPanel {
                             move |_, window, cx| crate::note_dialog::ask_edit(id, window, cx),
                         )),
                 )
-                .child(field("State", state_label(task.state), muted))
+                .child(field("State", "note, not planned yet", muted))
                 .child(field("Kind", orch_runtime::note_kind(&task), muted))
                 .child(field("Created", relative_time(task.created_at), muted))
                 .child(linked::markdown(
@@ -363,117 +360,50 @@ impl InspectorPanel {
                 ))
                 .into_any_element();
         }
-        let mut details = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(field(
-                "State",
-                if task.held {
-                    "backlog, held back"
-                } else {
-                    state_label(task.state)
-                },
-                muted,
-            ))
-            .child(field("Agent", task.agent.clone(), muted))
-            .child(field(
-                "Model",
-                self.model
-                    .read(cx)
-                    .task_model(&task)
-                    .unwrap_or_else(|| "default".into()),
-                muted,
-            ))
-            .child(field(
-                "Difficulty",
-                task.difficulty.map_or("not set", |d| d.as_str()),
-                muted,
-            ))
-            .child(field("Mode", mode, muted));
-        if let Some(b) = &task.branch {
-            details = details.child(field(
-                "Branch",
-                div().font_family(mono.clone()).child(b.clone()),
-                muted,
-            ));
-        }
-        if let Some(b) = &task.base {
-            details = details.child(field(
-                "Merges into",
-                div().font_family(mono.clone()).child(b.clone()),
-                muted,
-            ));
-        }
-        if let Some(w) = &task.worktree {
-            details = details.child(field(
-                "Worktree",
-                div()
-                    .font_family(mono.clone())
-                    .text_ellipsis_start()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(w.display().to_string()),
-                muted,
-            ));
-        }
-        if let Some(s) = &task.session_id {
-            details = details.child(field(
-                "Session",
-                s.chars().take(8).collect::<String>(),
-                muted,
-            ));
-        }
-        if let Some(c) = task.cost_usd {
-            col = col.child(field("Cost", format!("${c:.4}"), muted));
-        }
-        if let Some(t) = task.tokens {
-            col = col.child(field("Tokens", fmt_tokens(t), muted));
-        }
-        details = details
-            .child(field("Created", relative_time(task.created_at), muted))
-            .child(field("Updated", relative_time(task.updated_at), muted))
-            .child(field(
-                "Depends on",
-                if task.depends_on.is_empty() {
-                    "none".to_string()
-                } else {
-                    task.depends_on.len().to_string()
-                },
-                muted,
-            ));
-        if let Some(n) = &task.note {
-            let text = match n.text.as_str() {
-                "" => n.title.clone(),
-                text => format!("**{}**\n\n{text}", n.title),
-            };
-            details = details.child(field(
-                "Your note",
-                linked::markdown("inspector-note", text, &places),
-                muted,
-            ));
-        }
+        col = col.child(
+            div()
+                .text_sm()
+                .font_weight(gpui_kit::gpui::FontWeight::MEDIUM)
+                .child(status_words(task.state, task.held)),
+        );
+        // Also on a queued task that could not start, not only on a failed one.
         if let Some(e) = &task.error {
-            details = details.child(field(
-                "Error",
-                div().text_color(theme.red).child(e.clone()),
-                muted,
-            ));
+            col = col.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(theme.red)
+                    .child(e.clone()),
+            );
         }
-        if let Some(r) = &task.result {
-            let r: String = r.chars().take(MAX_RESULT).collect();
-            if self.links.want(id, &r, task.state) {
-                let jobs = vec![(id, r.clone())];
-                linked::work_out(places.clone(), jobs, task.state, Self::links_mut, cx);
-            }
-            let shown = self.links.shown(id, &r).to_string();
-            details = details.child(field(
-                "Result",
-                linked::markdown("inspector-result", shown, &places),
-                muted,
-            ));
+        if let Some((scope, set)) = self.model.read(cx).credential_request(id) {
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(theme.warning)
+                            .child(format!("Needs credentials: {set}")),
+                    )
+                    .child(
+                        Button::new("enter-credentials")
+                            .small()
+                            .primary()
+                            .label("Enter\u{2026}")
+                            .on_click(move |_, window, cx| {
+                                let set = Some(set.clone());
+                                crate::credentials_dialog::ask(scope, set, window, cx)
+                            }),
+                    ),
+            );
         }
-
         if pending {
             col = col.child(
                 div()
@@ -554,22 +484,6 @@ impl InspectorPanel {
             );
         }
         if can_diff {
-            let label = if self.show_diff {
-                "Hide diff"
-            } else {
-                "Show diff"
-            };
-            actions = actions.child(Button::new("act-diff").label(label).on_click(cx.listener(
-                move |this, _: &ClickEvent, _, cx| {
-                    this.show_diff = !this.show_diff;
-                    if this.show_diff && this.diff.is_none() {
-                        this.load_diff(id, cx);
-                    }
-                    cx.notify();
-                },
-            )));
-        }
-        if can_diff {
             actions = actions.child(Button::new("act-open-diff").label("Open diff").on_click(
                 cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.model
@@ -589,55 +503,128 @@ impl InspectorPanel {
             col = col.child(div().text_sm().text_color(color).child(msg.text.clone()));
         }
 
-        if can_diff && self.show_diff {
-            col = col.child(match self.diff.clone() {
-                None => div().text_sm().text_color(muted).child("Loading diff…"),
-                Some(Err(e)) => div().text_sm().text_color(theme.red).child(e),
-                Some(Ok(text)) if text.trim().is_empty() => {
-                    div().text_sm().text_color(muted).child("(no changes)")
-                }
-                Some(Ok(text)) => {
-                    let (files, added, removed) = diff_summary(&text);
-                    let mut lines = div()
-                        .id("diff-lines")
-                        .max_h_96()
-                        .overflow_scroll()
-                        .p_1()
-                        .rounded_md()
-                        .bg(theme.muted.opacity(0.4))
-                        .font_family(mono)
-                        .text_xs();
-                    for (i, l) in text.lines().take(MAX_DIFF_LINES).enumerate() {
-                        let color = if l.starts_with("@@") {
-                            theme.accent_foreground.opacity(0.8)
-                        } else if l.starts_with('+') && !l.starts_with("+++") {
-                            theme.green
-                        } else if l.starts_with('-') && !l.starts_with("---") {
-                            theme.red
-                        } else {
-                            theme.foreground
-                        };
-                        lines = lines.child(
-                            div()
-                                .id(i)
-                                .whitespace_nowrap()
-                                .text_color(color)
-                                .child(l.to_string()),
-                        );
-                    }
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(div().text_xs().text_color(muted).child(format!(
-                            "{files} {}, +{added} −{removed}",
-                            if files == 1 { "file" } else { "files" }
-                        )))
-                        .child(lines)
-                }
-            });
+        if can_diff {
+            self.want_size((id, task.updated_at), cx);
+        } else {
+            self.size = None;
         }
-        col.child(details).into_any_element()
+        if let Some((_, Some(line))) = &self.size {
+            col = col.child(div().text_xs().text_color(muted).child(line.clone()));
+        }
+
+        col = col
+            .child(field("Agent", task.agent.clone(), muted))
+            .child(field(
+                "Model",
+                self.model
+                    .read(cx)
+                    .task_model(&task)
+                    .unwrap_or_else(|| "default".into()),
+                muted,
+            ))
+            .child(field(
+                "Difficulty",
+                task.difficulty.map_or("not set", |d| d.as_str()),
+                muted,
+            ));
+        if let Some(b) = &task.base {
+            col = col.child(field(
+                "Merges into",
+                div().font_family(mono.clone()).child(b.clone()),
+                muted,
+            ));
+        }
+        col = col.child(field(
+            "Depends on",
+            if task.depends_on.is_empty() {
+                "none".to_string()
+            } else {
+                task.depends_on.len().to_string()
+            },
+            muted,
+        ));
+        if let Some(c) = task.cost_usd {
+            col = col.child(field("Cost", format!("${c:.4}"), muted));
+        }
+        if let Some(t) = task.tokens {
+            col = col.child(field("Tokens", fmt_tokens(t), muted));
+        }
+        col = col.child(field("Updated", relative_time(task.updated_at), muted));
+        if let Some(n) = &task.note {
+            let text = match n.text.as_str() {
+                "" => n.title.clone(),
+                text => format!("**{}**\n\n{text}", n.title),
+            };
+            col = col.child(field(
+                "Your note",
+                linked::markdown("inspector-note", text, &places),
+                muted,
+            ));
+        }
+
+        col = col.child(
+            fold_header("inspector-details", "Details", self.details_open, &theme).on_click(
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.details_open = !this.details_open;
+                    cx.notify();
+                }),
+            ),
+        );
+        if self.details_open {
+            col = col.child(field("Mode", mode, muted));
+            if let Some(b) = &task.branch {
+                col = col.child(field(
+                    "Branch",
+                    div().font_family(mono.clone()).child(b.clone()),
+                    muted,
+                ));
+            }
+            if let Some(w) = &task.worktree {
+                col = col.child(field(
+                    "Worktree",
+                    div()
+                        .font_family(mono.clone())
+                        .text_ellipsis_start()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(w.display().to_string()),
+                    muted,
+                ));
+            }
+            if let Some(s) = &task.session_id {
+                col = col.child(field(
+                    "Session",
+                    s.chars().take(8).collect::<String>(),
+                    muted,
+                ));
+            }
+            col = col.child(field("Created", relative_time(task.created_at), muted));
+        }
+
+        if let Some(r) = &task.result {
+            col = col.child(
+                fold_header("inspector-result-fold", "Result", self.result_open, &theme).on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.result_open = !this.result_open;
+                        cx.notify();
+                    }),
+                ),
+            );
+            if self.result_open {
+                let r: String = r.chars().take(MAX_RESULT).collect();
+                if self.links.want(id, &r, task.state) {
+                    let jobs = vec![(id, r.clone())];
+                    linked::work_out(places.clone(), jobs, task.state, Self::links_mut, cx);
+                }
+                let shown = self.links.shown(id, &r).to_string();
+                col = col.child(div().min_w_0().text_sm().child(linked::markdown(
+                    "inspector-result",
+                    shown,
+                    &places,
+                )));
+            }
+        }
+        col.into_any_element()
     }
 }
 
@@ -654,5 +641,39 @@ impl Render for InspectorPanel {
         }
         let body = self.render_body(cx);
         div().size_full().bg(bg).child(body).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{size_line, status_words};
+    use orch_core::model::TaskState;
+    use orch_git::DiffStat;
+
+    fn file(added: Option<u32>, removed: Option<u32>) -> DiffStat {
+        DiffStat {
+            path: "a".into(),
+            added,
+            removed,
+        }
+    }
+
+    #[test]
+    fn says_how_big_a_diff_is() {
+        assert_eq!(size_line(&[]), "No changes");
+        assert_eq!(size_line(&[file(Some(2), Some(0))]), "1 file, +2 −0");
+        let three = [
+            file(Some(10), Some(1)),
+            file(Some(4), Some(3)),
+            file(None, None),
+        ];
+        assert_eq!(size_line(&three), "3 files, +14 −4");
+    }
+
+    #[test]
+    fn says_that_a_queued_task_is_held() {
+        assert_eq!(status_words(TaskState::Backlog, true), "Queued, held back");
+        assert_eq!(status_words(TaskState::Backlog, false), "Queued");
+        assert_eq!(status_words(TaskState::Cancelled, true), "Cancelled");
     }
 }

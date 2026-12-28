@@ -578,17 +578,6 @@ fn state_dot(s: TaskState) -> &'static str {
     }
 }
 
-fn state_label(s: TaskState) -> String {
-    match s {
-        TaskState::Backlog => "Queued".into(),
-        TaskState::Running => "Working".into(),
-        TaskState::Review => "In review".into(),
-        TaskState::Done => "Done".into(),
-        TaskState::Failed => "Failed".into(),
-        other => format!("{other:?}"),
-    }
-}
-
 impl gpui_kit::base::dock::Panel for ThreadPanel {
     fn panel_name(&self) -> &'static str {
         "thread"
@@ -1361,7 +1350,7 @@ impl ThreadPanel {
             meta.push(m);
         }
         meta.push(t.branch.clone().unwrap_or_else(|| "no branch".into()));
-        meta.push(state_label(t.state));
+        meta.push(crate::format::state_label(t.state).into());
         // Totals over all runs (the first one and each follow-up). The time is the same
         // clock as in the Projects view, counting up while the agent works.
         let (mut tokens, mut cost) = (None::<u64>, None::<f64>);

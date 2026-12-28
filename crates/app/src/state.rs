@@ -2203,13 +2203,13 @@ impl AppModel {
         cx.emit(ModelEvent::BranchSwitch);
     }
 
-    /// [`Self::diff`] on a worker thread.
-    pub fn diff_async(
+    /// The files a task changes and how much ([`Runtime::diff_stat`]), on a worker thread.
+    pub fn diff_stat_async(
         &self,
         id: TaskId,
-    ) -> impl std::future::Future<Output = Result<String>> + 'static {
+    ) -> impl std::future::Future<Output = Result<Vec<orch_git::DiffStat>>> + 'static {
         let rt = self.rt.clone();
-        let job = self.tokio.spawn_blocking(move || rt.diff(id));
+        let job = self.tokio.spawn_blocking(move || rt.diff_stat(id));
         async move { job.await.map_err(|e| anyhow!("diff failed: {e}"))? }
     }
 
