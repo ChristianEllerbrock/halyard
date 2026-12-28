@@ -6,6 +6,7 @@ mod branch_dialog;
 mod credentials_dialog;
 mod explain;
 mod fetch;
+mod file_links;
 mod format;
 mod graph;
 mod graph_columns;
