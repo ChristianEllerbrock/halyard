@@ -7,6 +7,7 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::dock::Panel;
+use gpui_kit::component::h_flex;
 use gpui_kit::gpui::{
     App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, Font, FontWeight,
     InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
@@ -772,32 +773,40 @@ impl Panel for TerminalPanel {
         Some(self.title.clone())
     }
 
-    /// "Wrap up" at the right end of the tab bar, while this tab is the active one.
+    /// "Status" and "Wrap up" at the right end of the tab bar, while this tab is the active
+    /// one.
     fn title_suffix(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         // This runs inside an update of the panel, so only its own session is asked:
         // `AppModel::orchestrator_alive` reads the panel and would panic.
-        let scope = wrap_up_scope(self.orchestrator, self.program.session.as_deref())?;
-        Some(
-            Button::new("wrap-up")
-                .xsmall()
-                .outline()
-                .tab_stop(false)
-                .label("Wrap up")
-                .tooltip(
-                    "Ask the orchestrator to update the docs and save a handoff note for the \
-                     next session",
-                )
-                // Sent as an event: the workspace reads this panel to type the request, which
-                // it can only do once this click is done with it.
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    AppModel::global(cx).update(cx, |_, cx| cx.emit(ModelEvent::WrapUp(scope)));
-                })),
-        )
+        let scope = running_orchestrator(self.orchestrator, self.program.session.as_deref())?;
+        let button = |id: &'static str| Button::new(id).xsmall().outline().tab_stop(false);
+        // Sent as events: the workspace reads this panel to type the request, which it can
+        // only do once the click is done with it.
+        let status = button("orchestrator-status")
+            .label("Status")
+            .tooltip("Ask the orchestrator what is running, what is done and what waits for you")
+            .on_click(cx.listener(move |_, _, _, cx| {
+                AppModel::global(cx).update(cx, |_, cx| cx.emit(ModelEvent::AskStatus(scope)));
+            }));
+        let wrap_up = button("wrap-up")
+            .label("Wrap up")
+            .tooltip(
+                "Ask the orchestrator to update the docs and save a handoff note for the next \
+                 session",
+            )
+            .on_click(cx.listener(move |_, _, _, cx| {
+                AppModel::global(cx).update(cx, |_, cx| cx.emit(ModelEvent::WrapUp(scope)));
+            }));
+        Some(h_flex().gap_1().child(status).child(wrap_up))
     }
 }
 
-/// The scope whose "Wrap up" a terminal offers: an orchestrator's, while its CLI runs.
-fn wrap_up_scope(orchestrator: Option<Scope>, session: Option<&TerminalSession>) -> Option<Scope> {
+/// The scope whose "Status" and "Wrap up" a terminal offers: an orchestrator's, while its
+/// CLI runs.
+fn running_orchestrator(
+    orchestrator: Option<Scope>,
+    session: Option<&TerminalSession>,
+) -> Option<Scope> {
     orchestrator.filter(|_| session.is_some_and(|s| s.exit_status().is_none()))
 }
 
@@ -1069,15 +1078,15 @@ mod tests {
 }
 
 #[cfg(all(test, unix))]
-mod wrap_up_tests {
-    use super::wrap_up_scope;
+mod tab_button_tests {
+    use super::running_orchestrator;
     use orch_core::model::ProjectId;
     use orch_core::model::Scope;
     use orch_pty::{Size, SpawnOptions, TerminalSession};
     use std::time::{Duration, Instant};
 
     #[test]
-    fn only_a_running_orchestrator_offers_wrap_up() {
+    fn only_a_running_orchestrator_offers_tab_buttons() {
         let session = TerminalSession::spawn(
             &SpawnOptions {
                 program: "/bin/sh".into(),
@@ -1089,16 +1098,20 @@ mod wrap_up_tests {
         .unwrap();
         let scope = Scope::Project(ProjectId::default());
         assert_eq!(
-            wrap_up_scope(Some(scope), Some(&session)),
+            running_orchestrator(Some(scope), Some(&session)),
             Some(scope),
             "a running orchestrator"
         );
         assert_eq!(
-            wrap_up_scope(None, Some(&session)),
+            running_orchestrator(None, Some(&session)),
             None,
             "another terminal"
         );
-        assert_eq!(wrap_up_scope(Some(scope), None), None, "did not start");
+        assert_eq!(
+            running_orchestrator(Some(scope), None),
+            None,
+            "did not start"
+        );
 
         session.write(b"\r".to_vec());
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1106,7 +1119,11 @@ mod wrap_up_tests {
             assert!(Instant::now() < deadline, "the shell did not exit");
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(wrap_up_scope(Some(scope), Some(&session)), None, "exited");
+        assert_eq!(
+            running_orchestrator(Some(scope), Some(&session)),
+            None,
+            "exited"
+        );
     }
 }
 

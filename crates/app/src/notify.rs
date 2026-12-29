@@ -10,6 +10,7 @@ use gpui_kit::gpui::{
 use orch_core::model::{Scope, TaskId};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+use tokio::sync::mpsc;
 
 /// Settings: "off" turns it off; unset is on.
 const NOTIFY_KEY: &str = "notify.system";
@@ -202,8 +203,94 @@ fn set_dock_badge(count: usize) {
 #[cfg(not(target_os = "macos"))]
 fn set_dock_badge(_count: usize) {}
 
+/// Whether macOS was asked to let us notify and badge, which is done once per run. GPUI asks
+/// too, when it first posts, but not for the badge; so ours has to come first, and nothing is
+/// posted before the answer, which also keeps the first notification from being lost.
+#[derive(Default)]
+enum Permission {
+    #[default]
+    NotAsked,
+    /// With what is to be posted once the user has answered.
+    Asking(Vec<(Scope, String)>),
+    Answered,
+}
+
+impl Permission {
+    /// Takes over what `changes` would post while there is no answer. True: ask now, as
+    /// this is the first time it is needed.
+    fn hold(&mut self, changes: &mut Changes) -> bool {
+        let needed = !changes.show.is_empty() || changes.badge.is_some_and(|n| n > 0);
+        let ask = needed && matches!(self, Permission::NotAsked);
+        if ask {
+            *self = Permission::Asking(Vec::new());
+        }
+        if let Permission::Asking(held) = self {
+            held.retain(|(scope, _)| !changes.dismiss.contains(scope));
+            for (scope, body) in changes.show.drain(..) {
+                held.retain(|(s, _)| *s != scope);
+                held.push((scope, body));
+            }
+        }
+        ask
+    }
+
+    /// The user answered, or there is nobody to ask: what to post now.
+    fn answered(&mut self) -> Vec<(Scope, String)> {
+        match std::mem::replace(self, Permission::Answered) {
+            Permission::Asking(held) => held,
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Ask macOS for alerts, sounds and the badge. The receiver hears of the answer; `None` if
+/// there is nobody to ask.
+#[cfg(target_os = "macos")]
+fn ask_permission() -> Option<mpsc::UnboundedReceiver<()>> {
+    use block2::RcBlock;
+    use objc2::runtime::Bool;
+    use objc2_foundation::{NSBundle, NSError};
+    use objc2_user_notifications::{UNAuthorizationOptions, UNUserNotificationCenter};
+    // The framework aborts outside an app bundle.
+    NSBundle::mainBundle().bundleIdentifier()?;
+    let (answer, answered) = mpsc::unbounded_channel();
+    // Called on a thread of the system's, so it only sends.
+    let completion = RcBlock::new(move |granted: Bool, _: *mut NSError| {
+        if !granted.as_bool() {
+            tracing::info!("notifications are not allowed");
+        }
+        let _ = answer.send(());
+    });
+    UNUserNotificationCenter::currentNotificationCenter()
+        .requestAuthorizationWithOptions_completionHandler(
+            UNAuthorizationOptions::Alert
+                | UNAuthorizationOptions::Sound
+                | UNAuthorizationOptions::Badge,
+            &completion,
+        );
+    Some(answered)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ask_permission() -> Option<mpsc::UnboundedReceiver<()>> {
+    None
+}
+
+fn post(scope: Scope, body: String, cx: &App) {
+    let Some(name) = AppModel::global(cx).read(cx).scope_name(scope) else {
+        return;
+    };
+    cx.show_system_notification(SystemNotification {
+        tag: tag(scope).into(),
+        title: name.into(),
+        body: plain(body).into(),
+        actions: Vec::new(),
+    });
+}
+
 pub struct Notifier {
     tracker: Tracker,
+    permission: Permission,
     window: Option<AnyWindowHandle>,
     active: bool,
     /// A look that waits for more changes.
@@ -234,6 +321,7 @@ pub fn init(cx: &mut App) {
         .detach();
         Notifier {
             tracker: Tracker::default(),
+            permission: Permission::default(),
             window: None,
             active: true,
             pending: None,
@@ -347,22 +435,45 @@ impl Notifier {
         };
         let model = AppModel::global(cx);
         let standing = model.read(cx).standing(cx);
-        let changes = self.tracker.update(&standing, self.active, wanted);
+        let mut changes = self.tracker.update(&standing, self.active, wanted);
+        let ask = self.permission.hold(&mut changes);
         for scope in changes.dismiss {
             cx.dismiss_system_notification(&tag(scope)).detach();
         }
         for (scope, body) in changes.show {
-            let Some(name) = model.read(cx).scope_name(scope) else {
-                continue;
-            };
-            cx.show_system_notification(SystemNotification {
-                tag: tag(scope).into(),
-                title: name.into(),
-                body: plain(body).into(),
-                actions: Vec::new(),
-            });
+            post(scope, body, cx);
         }
         if let Some(count) = changes.badge {
+            set_dock_badge(count);
+        }
+        if ask {
+            self.ask(cx);
+        }
+    }
+
+    fn ask(&mut self, cx: &mut Context<Self>) {
+        let Some(mut answer) = ask_permission() else {
+            self.go_ahead(cx);
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            if answer.recv().await.is_some() {
+                let _ = this.update(cx, |this, cx| this.go_ahead(cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Post what waited for the answer, and put the count up again, which macOS may not
+    /// have shown before it was allowed.
+    fn go_ahead(&mut self, cx: &mut Context<Self>) {
+        for (scope, body) in self.permission.answered() {
+            post(scope, body, cx);
+        }
+        let count = self.tracker.badge;
+        if count > 0 {
+            // Cleared first, in case setting the same label again does nothing.
+            set_dock_badge(0);
             set_dock_badge(count);
         }
     }
@@ -545,6 +656,33 @@ mod tests {
         let changes = t.update(&more, false, ON);
         assert!(changes.show.is_empty());
         assert_eq!(changes.badge, Some(2));
+    }
+
+    #[test]
+    fn permission_is_asked_once_and_the_first_news_waits_for_it() {
+        let (a, b) = (project(), project());
+        let changes = |show: &[(Scope, &str)], dismiss: &[Scope], badge| Changes {
+            show: show
+                .iter()
+                .map(|(s, body)| (*s, body.to_string()))
+                .collect(),
+            dismiss: dismiss.to_vec(),
+            badge,
+        };
+        let mut p = Permission::default();
+        // Nothing to show or count, as with both switches off.
+        assert!(!p.hold(&mut changes(&[], &[a], Some(0))));
+        let mut first = changes(&[(a, "one"), (b, "other")], &[], None);
+        assert!(p.hold(&mut first));
+        assert!(first.show.is_empty());
+        // A newer one replaces the held one; a dismissed one is not posted.
+        assert!(!p.hold(&mut changes(&[(a, "two")], &[b], Some(2))));
+        assert_eq!(p.answered(), [(a, "two".to_string())]);
+        let mut later = changes(&[(b, "three")], &[], Some(3));
+        assert!(!p.hold(&mut later));
+        assert_eq!(later.show.len(), 1);
+        // A count alone is reason to ask, too.
+        assert!(Permission::default().hold(&mut changes(&[], &[], Some(1))));
     }
 
     #[test]

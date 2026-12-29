@@ -3,6 +3,14 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
+## Next build
+
+- **The Board tab stays in view.** With many tabs open, the others now scroll under it, so the Board is always one click away.
+- **Clicking a tab that is already in front selects its task.** With tabs side by side, the Inspector, the Board and the Projects view now follow the tab you click.
+- **Halyard tells you when a task needs you:** while you are in another app, you get a notification when a task fails, needs credentials, is ready to merge or waits for your review; click it to go there. On macOS the Dock icon also shows how many tasks are waiting. Both can be turned off in Settings > Notifications.
+- **Ask for a status:** a new "Status" button next to "Wrap up" at the Orchestrator tab asks the orchestrator what is running, what is done, what waits for you and whether something looks stuck.
+- **One list of projects:** the Projects view no longer splits your projects into "Active" and "Other", so a project stays where it is when you select it or work starts in it.
+
 ## Build 25 (2026-12-28)
 
 - **A clearer Board:** empty lanes are narrow, so the others have more room; card titles take up to three lines, and a failed card shows why. Hover a title or an error to read all of it.

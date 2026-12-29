@@ -46,7 +46,10 @@ impl Render for NotificationsPanel {
             rows.push(ui::row(
                 ui::label(
                     "Count on the Dock icon",
-                    Some("How many tasks wait for you, in all projects."),
+                    Some(
+                        "How many tasks wait for you, in all projects. Halyard must be allowed \
+                         in System Settings > Notifications, with badges on.",
+                    ),
                     &theme,
                 ),
                 Switch::new("notify-badge")

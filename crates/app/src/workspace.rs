@@ -28,7 +28,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::dock::{DockSkin, Panel, panel_handle};
+use gpui_kit::component::dock::{Panel, panel_handle};
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render,
@@ -149,7 +149,7 @@ fn splits_with(area: &DockArea, panes: &[PanelId]) -> Vec<(NodeId, usize)> {
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = AppModel::global(cx);
-        let (dock, skin) = DockSkin::dock_area("halyard", Some(1), window, cx);
+        let (dock, skin) = crate::pinned_tab::dock_area("halyard", Some(1), window, cx);
         skin.set_close_button_visible(true, cx);
         // Placeholders until the layout is built or restored.
         let placeholder = PanelId::from(cx.entity_id());
@@ -268,7 +268,9 @@ impl Workspace {
                     this.schedule_save(cx)
                 }
                 ModelEvent::CloseTabs(panel, which) => this.close_tabs(*panel, *which, window, cx),
+                ModelEvent::TabClicked(panel) => this.report_clicked(*panel, window, cx),
                 ModelEvent::WrapUp(s) => this.wrap_up(*s, window, cx),
+                ModelEvent::AskStatus(s) => this.ask_status(*s, window, cx),
                 ModelEvent::HandoffSaved(p) => this.wrap_up_done(*p, cx),
                 ModelEvent::Agent(_) => return,
                 _ => {}
@@ -802,6 +804,14 @@ impl Workspace {
             entered |= p.update(cx, |p, cx| p.set_in_center(center, cx));
         }
         entered
+    }
+
+    /// A click on a tab that is in front of its pane already: the dock does nothing, so
+    /// have its panel report as if it had just been displayed.
+    fn report_clicked(&self, panel: PanelId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = crate::tab_menu::front_in_center(self.dock.read(cx), panel) {
+            AppModel::report_anew(cx, |cx| view.set_active(true, window, cx));
+        }
     }
 
     /// Have the center's displayed tabs report their view again.
@@ -1864,6 +1874,14 @@ impl Workspace {
         self.run_orchestrator(scope, Some(prompt), window, cx);
     }
 
+    /// Ask the scope's running orchestrator for a status update. Unlike a wrap-up, one
+    /// that has exited is not started anew for this.
+    fn ask_status(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.read(cx).orchestrator_alive(scope, cx) {
+            self.run_orchestrator(scope, Some(STATUS_PROMPT.into()), window, cx);
+        }
+    }
+
     /// Quit, but first say so when agents are working, and offer a wrap-up when an
     /// orchestrator did work since its last one. A second Quit while wrap-ups run quits at
     /// once.
@@ -2321,6 +2339,11 @@ pub fn init_menu(cx: &mut gpui_kit::gpui::App) {
         disabled: false,
     }]);
 }
+
+/// What "Status" asks the orchestrator.
+const STATUS_PROMPT: &str = "Give me a short status update now: check the tasks with \
+    list_tasks, then say what is running and for how long, what finished since your last \
+    update, what waits for me, and whether something looks stuck. Then carry on with your work.";
 
 /// Type one line into a terminal and press Return, as the user would: line breaks become
 /// spaces (a TUI would send at the first one), and Return follows after a moment so the

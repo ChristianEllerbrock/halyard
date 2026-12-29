@@ -56,6 +56,8 @@ pub enum ModelEvent {
     ShowInspector,
     /// The orchestrator asked to merge this task; the user must approve or decline.
     MergeRequested(TaskId),
+    /// A tab's title was clicked: the workspace has a tab in front report its view again.
+    TabClicked(PanelId),
     /// Show something in a center tab (the workspace opens it, or selects it if open).
     Open(OpenTarget),
     /// The tab with this file shows it to be read: Markdown rendered, data as a table.
@@ -107,6 +109,8 @@ pub enum ModelEvent {
     TabStateChanged,
     /// "Wrap up" was clicked at the Orchestrator tab: the workspace sends the request.
     WrapUp(Scope),
+    /// "Status" was clicked there: the workspace asks for a status update.
+    AskStatus(Scope),
     /// The orchestrator of a project or workspace saved its handoff note: a wrap-up is done.
     HandoffSaved(Scope),
 }
@@ -444,6 +448,20 @@ impl AppModel {
 
     pub fn global(cx: &App) -> Entity<AppModel> {
         cx.global::<GlobalModel>().0.clone()
+    }
+
+    /// Have `report` report a center view as if it had just been displayed: also the view
+    /// that is the reported one already then selects its task. A `report` that reports
+    /// nothing leaves things as they were.
+    pub fn report_anew(cx: &mut App, report: impl FnOnce(&mut App)) {
+        let model = Self::global(cx);
+        let before = model.update(cx, |m, _| m.center_view.take());
+        report(cx);
+        model.update(cx, |m, _| {
+            if m.center_view.is_none() {
+                m.center_view = before;
+            }
+        });
     }
 
     /// For a center panel's `set_active` / `on_removed`: report what it shows.
@@ -1506,6 +1524,11 @@ impl AppModel {
     /// Ask the workspace to close tabs around `panel` (from a tab's right-click menu).
     pub fn close_tabs(&mut self, panel: PanelId, which: CloseTabs, cx: &mut Context<Self>) {
         cx.emit(ModelEvent::CloseTabs(panel, which));
+    }
+
+    /// A tab's title was clicked.
+    pub fn click_tab(&mut self, panel: PanelId, cx: &mut Context<Self>) {
+        cx.emit(ModelEvent::TabClicked(panel));
     }
 
     /// Ask the workspace to show `target` in a center tab.
