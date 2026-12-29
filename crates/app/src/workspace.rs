@@ -1761,7 +1761,9 @@ impl Workspace {
                 } else {
                     "Orchestrator".to_string()
                 };
-                let term = cx.new(|cx| TerminalPanel::orchestrator(scope, title, spawn, cx));
+                let prompt = m.orchestrator_prompt(scope);
+                let term =
+                    cx.new(|cx| TerminalPanel::orchestrator(scope, title, spawn, prompt, cx));
                 self.orchestrator_terms.insert(scope, term.clone());
                 self.model.update(cx, |m, _| m.set_terminal(scope, &term));
                 self.add_tab(term.clone(), Some(scope), DockPlacement::Bottom, window, cx);
@@ -2349,16 +2351,14 @@ const STATUS_PROMPT: &str = "Give me a short status update now: check the tasks 
 /// spaces (a TUI would send at the first one), and Return follows after a moment so the
 /// program does not take it as part of a paste.
 fn type_line(term: &Entity<TerminalPanel>, text: &str, cx: &mut Context<Workspace>) {
-    let Some(session) = term.read(cx).session().cloned() else {
-        return;
-    };
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    session.write(line.into_bytes());
+    term.read(cx).type_bytes(line.as_bytes());
+    let term = term.clone();
     cx.spawn(async move |_, cx| {
         cx.background_executor()
             .timer(std::time::Duration::from_millis(400))
             .await;
-        session.write(b"\r".to_vec());
+        term.update(cx, |term, _| term.type_bytes(b"\r"));
     })
     .detach();
 }

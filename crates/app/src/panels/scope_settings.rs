@@ -31,6 +31,7 @@ enum Setting {
     Preferred,
     AutoMerge,
     FastForward,
+    TellOrchestrator,
 }
 
 pub struct ScopeSettings {
@@ -197,6 +198,7 @@ impl ScopeSettings {
         let m = self.model.read(cx);
         let auto = m.auto_merge(self.scope);
         let fast_forward = m.fast_forward(self.scope);
+        let tell = m.tell_orchestrator(self.scope);
         let auto_merge = ui::row(
             ui::label(
                 "Allow auto-merge when no conflicts",
@@ -242,6 +244,30 @@ impl ScopeSettings {
                     );
                 })),
         );
+        let tell = ui::row(
+            ui::label(
+                "Tell the orchestrator when a task finishes",
+                Some(
+                    "When a task is ready for review or failed while the orchestrator is idle, \
+                     Halyard types a short message into its terminal, so that it looks at the \
+                     task. Never while it works, asks you something, or has text of yours that \
+                     is not sent. Works with claude and copilot; grok and agy cannot tell \
+                     Halyard that they are idle, so they get no messages.",
+                ),
+                &theme,
+            ),
+            Switch::new("tell-orchestrator")
+                .checked(tell)
+                .accessibility_label("Tell the orchestrator when a task finishes")
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    let on = *checked;
+                    this.change(
+                        Setting::TellOrchestrator,
+                        |m, scope, cx| m.set_tell_orchestrator(scope, on, cx),
+                        cx,
+                    );
+                })),
+        );
         let tools = ui::block().items_start().child(
             Button::new("orchestrator-tools")
                 .small()
@@ -258,6 +284,7 @@ impl ScopeSettings {
         vec![
             self.with_error(auto_merge, Setting::AutoMerge, cx),
             self.with_error(forward, Setting::FastForward, cx),
+            self.with_error(tell, Setting::TellOrchestrator, cx),
             tools,
         ]
     }

@@ -7,6 +7,7 @@ mod activity;
 pub mod bridge;
 pub mod catalog;
 pub mod launcher;
+pub mod prompt;
 mod status;
 mod tools;
 
@@ -15,7 +16,7 @@ pub use tools::{AutoApprove, MAX_CALL_SECS, MergeApprover, NeverApprove, Orchest
 
 use anyhow::Result;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
 use orch_core::model::Scope;
 use orch_runtime::Runtime;
 use rmcp::transport::streamable_http_server::{
@@ -33,7 +34,13 @@ pub struct McpServer {
     pub token: String,
     cancel: CancellationToken,
     calls: Arc<activity::CallActivity>,
+    prompt: Arc<prompt::Prompt>,
 }
+
+/// Where the hooks of the orchestrator's CLI report (see [`prompt`]).
+const SIGNAL_PATH: &str = "/signal/";
+/// A longer report, of a tool that returned very much, is not read.
+const MAX_REPORT: usize = 16 * 1024 * 1024;
 
 impl McpServer {
     pub fn url(&self) -> String {
@@ -60,7 +67,19 @@ impl McpServer {
             token,
             cancel: CancellationToken::new(),
             calls: Arc::default(),
+            prompt: Arc::default(),
         }
+    }
+
+    /// The address for the hook that reports `word` for the CLI session `session`.
+    pub(crate) fn signal_url(&self, session: u32, word: &str) -> String {
+        let port = self.addr.port();
+        format!("http://127.0.0.1:{port}{SIGNAL_PATH}{session}/{word}")
+    }
+
+    /// The prompt of the orchestrator's CLI.
+    pub fn prompt(&self) -> &Arc<prompt::Prompt> {
+        &self.prompt
     }
 
     /// Time since the orchestrator's last tool call ended: zero while it is inside one, `None`
@@ -147,6 +166,8 @@ pub async fn serve_with_limits(
         config,
     );
 
+    let prompt = Arc::new(prompt::Prompt::default());
+    let heard = prompt.clone();
     let expected = format!("Bearer {token}");
     let stop = cancel.clone();
     tokio::spawn(async move {
@@ -162,12 +183,14 @@ pub async fn serve_with_limits(
                 },
             };
             let service = service.clone();
+            let heard = heard.clone();
             let expected = expected.clone();
             let stop = stop.clone();
             tokio::spawn(async move {
                 let svc =
                     hyper::service::service_fn(move |req: http::Request<hyper::body::Incoming>| {
                         let mut service = service.clone();
+                        let heard = heard.clone();
                         let authorized = req
                             .headers()
                             .get(http::header::AUTHORIZATION)
@@ -176,6 +199,9 @@ pub async fn serve_with_limits(
                         async move {
                             if !authorized {
                                 return Ok::<_, Infallible>(unauthorized());
+                            }
+                            if req.uri().path().starts_with(SIGNAL_PATH) {
+                                return Ok(hear(req, &heard).await);
                             }
                             tower_service::Service::call(&mut service, req).await
                         }
@@ -197,7 +223,27 @@ pub async fn serve_with_limits(
         token,
         cancel,
         calls,
+        prompt,
     })
+}
+
+/// Take in what a hook reports. The answer is empty in any case: whatever a hook answers can
+/// change what the CLI does.
+async fn hear(
+    req: http::Request<hyper::body::Incoming>,
+    prompt: &prompt::Prompt,
+) -> http::Response<BoxBody<Bytes, Infallible>> {
+    let address = req.uri().path()[SIGNAL_PATH.len()..].to_string();
+    let body = Limited::new(req.into_body(), MAX_REPORT).collect().await;
+    let report = body
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b.to_bytes()).ok());
+    if let (Some((session, word)), Some(report)) = (address.split_once('/'), report)
+        && let (Ok(session), Some(signal)) = (session.parse(), prompt::Signal::parse(word, &report))
+    {
+        prompt.signal(session, signal);
+    }
+    http::Response::new(Full::new(Bytes::new()).boxed())
 }
 
 fn unauthorized() -> http::Response<BoxBody<Bytes, Infallible>> {

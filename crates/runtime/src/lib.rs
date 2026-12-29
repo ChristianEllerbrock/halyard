@@ -127,13 +127,14 @@ fn difficulty_model_key(agent: &str, d: Difficulty) -> String {
 
 /// Settings names (see [`Scope::key`]) of what a project or workspace can set: the AIs that may
 /// take its tasks (comma separated; unset: all), the AI they go to unless the user names
-/// another, "Allow auto-merge when no conflicts", "Research project" and "Fast-forward when
-/// possible" (unset: on).
+/// another, "Allow auto-merge when no conflicts", "Research project", "Fast-forward when
+/// possible" (unset: on) and "Tell the orchestrator when a task finishes" (unset: on).
 const WORKERS: &str = "workers";
 const PREFERRED_WORKER: &str = "preferred_worker";
 const AUTO_MERGE: &str = "auto_merge";
 const RESEARCH: &str = "research";
 const FAST_FORWARD: &str = "fast_forward";
+const TELL_ORCHESTRATOR: &str = "tell_orchestrator";
 
 /// Settings names (see [`Scope::key`]) of the handoff note, when it was saved (RFC 3339) and
 /// the scope's own wrap-up request (unset: [`default_wrap_up`]).
@@ -639,6 +640,21 @@ impl Runtime {
 
     pub fn set_fast_forward(&self, scope: impl Into<Scope>, on: bool) -> Result<()> {
         self.set_setting(&scope.into().key(FAST_FORWARD), (!on).then_some("false"))
+    }
+
+    /// Whether Halyard types a message to the scope's idle orchestrator when a task settles
+    /// (the default).
+    pub fn tell_orchestrator(&self, scope: impl Into<Scope>) -> bool {
+        self.setting(&scope.into().key(TELL_ORCHESTRATOR))
+            .as_deref()
+            != Some("false")
+    }
+
+    pub fn set_tell_orchestrator(&self, scope: impl Into<Scope>, on: bool) -> Result<()> {
+        self.set_setting(
+            &scope.into().key(TELL_ORCHESTRATOR),
+            (!on).then_some("false"),
+        )
     }
 
     /// The models an agent's CLI accepts. The first call may run the CLI's list command

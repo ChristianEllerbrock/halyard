@@ -7,8 +7,8 @@
 
 use crate::credentials::SETS;
 use crate::{
-    AUTO_MERGE, FAST_FORWARD, HANDOFF, HANDOFF_AT, PREFERRED_WORKER, RESEARCH, Runtime, WORKERS,
-    WRAP_UP, takeover::TAKEN_OVER,
+    AUTO_MERGE, FAST_FORWARD, HANDOFF, HANDOFF_AT, PREFERRED_WORKER, RESEARCH, Runtime,
+    TELL_ORCHESTRATOR, WORKERS, WRAP_UP, takeover::TAKEN_OVER,
 };
 use anyhow::{Result, anyhow, bail};
 use orch_core::bus::BusEvent;
@@ -18,12 +18,13 @@ use std::path::Path;
 
 /// Everything saved under a scope's keys: what goes along when a repository joins or leaves
 /// (credential sets: names only, values are handled apart), and what is removed with the scope.
-const COPIED: [&str; 9] = [
+const COPIED: [&str; 10] = [
     WORKERS,
     PREFERRED_WORKER,
     AUTO_MERGE,
     RESEARCH,
     FAST_FORWARD,
+    TELL_ORCHESTRATOR,
     HANDOFF,
     HANDOFF_AT,
     WRAP_UP,

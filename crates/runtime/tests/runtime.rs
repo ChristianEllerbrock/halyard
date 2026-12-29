@@ -1211,6 +1211,7 @@ fn stored(rt: &Runtime, scope: impl Into<Scope>) -> Vec<Option<String>> {
         "auto_merge",
         "research",
         "fast_forward",
+        "tell_orchestrator",
         "handoff",
         "handoff_at",
         "wrap_up",
@@ -1228,6 +1229,7 @@ fn set_everything(rt: &Runtime, scope: Scope, auto_merge: bool, note: &str) {
     rt.set_auto_merge(scope, auto_merge).unwrap();
     rt.set_research(scope, true).unwrap();
     rt.set_fast_forward(scope, false).unwrap();
+    rt.set_tell_orchestrator(scope, false).unwrap();
     rt.save_handoff(scope, note).unwrap();
     rt.set_wrap_up_prompt(scope, Some(note)).unwrap();
     rt.save_credential_set(scope, None, "staging", fields(&["TOKEN"]))
@@ -1880,6 +1882,7 @@ fn settings_are_taken_over_once_and_later_changes_stay() {
     // Deleting it removes all of its settings.
     rt.set_research(w.id, true).unwrap();
     rt.set_fast_forward(w.id, false).unwrap();
+    rt.set_tell_orchestrator(w.id, false).unwrap();
     rt.set_preferred_worker(w.id, Some("a")).unwrap();
     rt.set_auto_merge(w.id, true).unwrap();
     rt.remove_workspace(w.id).unwrap();
@@ -1887,6 +1890,7 @@ fn settings_are_taken_over_once_and_later_changes_stay() {
         "auto_merge",
         "research",
         "fast_forward",
+        "tell_orchestrator",
         "workers",
         "preferred_worker",
         "settings_taken_over",

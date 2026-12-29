@@ -137,6 +137,8 @@ pub async fn run(
         None,
         model,
         context,
+        // Nobody types into this session.
+        false,
     );
     let adapter = adapter_for(orchestrator_spec(&agent));
     let spec = adapter.headless_command(&req);
