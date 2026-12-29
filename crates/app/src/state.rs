@@ -106,6 +106,8 @@ pub enum ModelEvent {
     TabStateChanged,
     /// "Wrap up" was clicked at the Orchestrator tab: the workspace sends the request.
     WrapUp(Scope),
+    /// "Status" was clicked there: the workspace asks for a status update.
+    AskStatus(Scope),
     /// The orchestrator of a project or workspace saved its handoff note: a wrap-up is done.
     HandoffSaved(Scope),
 }

@@ -269,6 +269,7 @@ impl Workspace {
                 }
                 ModelEvent::CloseTabs(panel, which) => this.close_tabs(*panel, *which, window, cx),
                 ModelEvent::WrapUp(s) => this.wrap_up(*s, window, cx),
+                ModelEvent::AskStatus(s) => this.ask_status(*s, window, cx),
                 ModelEvent::HandoffSaved(p) => this.wrap_up_done(*p, cx),
                 ModelEvent::Agent(_) => return,
                 _ => {}
@@ -1864,6 +1865,14 @@ impl Workspace {
         self.run_orchestrator(scope, Some(prompt), window, cx);
     }
 
+    /// Ask the scope's running orchestrator for a status update. Unlike a wrap-up, one
+    /// that has exited is not started anew for this.
+    fn ask_status(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.read(cx).orchestrator_alive(scope, cx) {
+            self.run_orchestrator(scope, Some(STATUS_PROMPT.into()), window, cx);
+        }
+    }
+
     /// Quit, but first say so when agents are working, and offer a wrap-up when an
     /// orchestrator did work since its last one. A second Quit while wrap-ups run quits at
     /// once.
@@ -2321,6 +2330,11 @@ pub fn init_menu(cx: &mut gpui_kit::gpui::App) {
         disabled: false,
     }]);
 }
+
+/// What "Status" asks the orchestrator.
+const STATUS_PROMPT: &str = "Give me a short status update now: check the tasks with \
+    list_tasks, then say what is running and for how long, what finished since your last \
+    update, what waits for me, and whether something looks stuck. Then carry on with your work.";
 
 /// Type one line into a terminal and press Return, as the user would: line breaks become
 /// spaces (a TUI would send at the first one), and Return follows after a moment so the
