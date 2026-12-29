@@ -6,6 +6,7 @@
 //! and are forwarded onto the GPUI thread.
 
 use crate::graph_columns::GraphColumns;
+use crate::notify::{Reason, Standing};
 use crate::panels::TerminalPanel;
 use crate::review::Review;
 use crate::run_clock::RunClock;
@@ -544,6 +545,53 @@ impl AppModel {
     pub fn waiting_tasks(&self, cx: &App) -> usize {
         let tasks = self.visible_tasks().into_iter();
         waiting(tasks.map(|t| (Lane::of(t, self), self.review(t, cx))))
+    }
+
+    /// As [`AppModel::waiting_tasks`], but of all projects: every task that waits for the
+    /// user, with why, and those in review that may come to. Oldest first.
+    pub fn standing(&self, cx: &App) -> Vec<Standing> {
+        let mut tasks: Vec<&Task> = self.tasks.values().collect();
+        tasks.sort_by_key(|t| t.created_at);
+        tasks
+            .into_iter()
+            .filter_map(|t| {
+                let in_review = t.state == TaskState::Review;
+                let reason =
+                    waits(Lane::of(t, self), self.review(t, cx)).then(|| self.reason_to_wait(t));
+                if reason.is_none() && !in_review {
+                    return None;
+                }
+                let scope = self.task_scope(t);
+                let repo = self
+                    .project(t.project_id)
+                    .filter(|_| self.several(scope))
+                    .map(|p| p.name.clone());
+                Some(Standing {
+                    task: t.id,
+                    scope,
+                    reason,
+                    in_review,
+                    label: numbered(t.number, repo),
+                    title: t.title.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Why a task that waits for the user does, as [`Lane::of`] ranks it.
+    fn reason_to_wait(&self, task: &Task) -> Reason {
+        let asks = self.credential_request(task.id).is_some();
+        if asks && task.state == TaskState::Running {
+            Reason::Credentials
+        } else if self.merge_pending(task.id) {
+            Reason::Merge
+        } else if task.state == TaskState::Failed {
+            Reason::Failed
+        } else if asks {
+            Reason::Credentials
+        } else {
+            Reason::Review
+        }
     }
 
     /// How a task in review stands with its orchestrator; `None` for any other task, and for
