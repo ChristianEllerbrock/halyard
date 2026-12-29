@@ -5,6 +5,7 @@ What changed for the people who use Halyard, newest build first. New entries go 
 
 ## Next build
 
+- **The orchestrator notices finished tasks:** when a task is ready for review or failed while the orchestrator is idle, Halyard types a short message into its terminal, so it carries on without you. Never while it works, asks you something or has text of yours that is not sent. Works with claude and copilot; turn it off in Project settings > Merging.
 - **The Board tab stays in view.** With many tabs open, the others now scroll under it, so the Board is always one click away.
 - **Clicking a tab that is already in front selects its task.** With tabs side by side, the Inspector, the Board and the Projects view now follow the tab you click.
 - **Halyard tells you when a task needs you:** while you are in another app, you get a notification when a task fails, needs credentials, is ready to merge or waits for your review; click it to go there. On macOS the Dock icon also shows how many tasks are waiting. Both can be turned off in Settings > Notifications.

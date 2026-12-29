@@ -14,6 +14,7 @@ mod layout;
 mod links;
 mod note_dialog;
 mod notify;
+mod nudge;
 mod panels;
 mod pdf;
 mod pinned_tab;

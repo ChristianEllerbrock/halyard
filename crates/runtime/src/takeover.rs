@@ -6,7 +6,9 @@
 
 use crate::credentials::SETS;
 use crate::projects::SettingsWrites;
-use crate::{AUTO_MERGE, FAST_FORWARD, PREFERRED_WORKER, RESEARCH, Runtime, WORKERS};
+use crate::{
+    AUTO_MERGE, FAST_FORWARD, PREFERRED_WORKER, RESEARCH, Runtime, TELL_ORCHESTRATOR, WORKERS,
+};
 use anyhow::Result;
 use orch_core::model::{Project, Scope, Workspace};
 
@@ -63,6 +65,7 @@ impl Runtime {
         let auto_merge = from().all(|s| self.auto_merge(s));
         let research = from().all(|s| self.research(s));
         let fast_forward = from().all(|s| self.fast_forward(s));
+        let tell = from().all(|s| self.tell_orchestrator(s));
 
         // The AIs every repository allows, else those of the first one.
         let mut workers = self.workers(first);
@@ -82,6 +85,10 @@ impl Runtime {
             (
                 scope.key(FAST_FORWARD),
                 (!fast_forward).then(|| "false".into()),
+            ),
+            (
+                scope.key(TELL_ORCHESTRATOR),
+                (!tell).then(|| "false".into()),
             ),
             (scope.key(WORKERS), narrowed.then(|| workers.join(","))),
             (scope.key(PREFERRED_WORKER), preferred),

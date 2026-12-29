@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 /// Decides whether the orchestrator may merge a task. The UI implements this with a dialog.
 pub trait MergeApprover: Send + Sync {
@@ -116,6 +117,14 @@ impl OrchestratorTools {
     fn looked_at(&self, task: &Task) {
         if task.state == TaskState::Review {
             self.rt.bus().publish(BusEvent::TaskLookedAt(task.id));
+        }
+        self.seen(task);
+    }
+
+    /// Tell the app that the orchestrator knows how a task ended.
+    fn seen(&self, task: &Task) {
+        if matches!(task.state, TaskState::Review | TaskState::Failed) {
+            self.rt.bus().publish(BusEvent::TaskSeen(task.id));
         }
     }
 
@@ -610,6 +619,7 @@ impl OrchestratorTools {
     async fn wait_for_tasks(
         &self,
         Parameters(p): Parameters<WaitParams>,
+        given_up: CancellationToken,
     ) -> Result<String, String> {
         let ids = p
             .ids
@@ -649,6 +659,10 @@ impl OrchestratorTools {
                     let running: Vec<_> = running.iter().map(|t| self.running_view(t)).collect();
                     answer["status_update_due"] = true.into();
                     answer["running"] = serde_json::to_value(running).map_err(err)?;
+                }
+                // An interrupted call goes on here, but nobody reads its answer.
+                if !given_up.is_cancelled() {
+                    tasks.iter().for_each(|t| self.seen(t));
                 }
                 return to_json(&answer);
             }
@@ -871,6 +885,7 @@ impl OrchestratorTools {
     )]
     async fn merge_task(&self, Parameters(p): Parameters<TaskIdParams>) -> Result<String, String> {
         let task = self.own_task(&p.id)?;
+        self.seen(&task);
         let existing = self
             .merges
             .lock()

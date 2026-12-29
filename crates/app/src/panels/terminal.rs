@@ -1,5 +1,6 @@
 //! A terminal panel: draws an `orch_pty::TerminalSession` and forwards keyboard input.
 
+use crate::nudge::PromptBox;
 use crate::state::{AppModel, ModelEvent};
 use crate::zoom::{self, zpx};
 use gpui_kit::base::dock::PanelEvent;
@@ -17,6 +18,7 @@ use gpui_kit::gpui::{
 use gpui_kit::gpui::{ElementInputHandler, EntityInputHandler, UTF16Selection};
 use orch_core::model::ProjectId;
 use orch_core::model::Scope;
+use orch_mcp::prompt::Prompt;
 use orch_pty::{
     PtyEvent, ScreenPos, ScrollTo, SelectBy, Size, Snapshot, SpawnOptions, TerminalSession,
 };
@@ -132,6 +134,8 @@ pub struct TerminalPanel {
     program: Program,
     /// Whose orchestrator runs here; `None` in any other terminal.
     orchestrator: Option<Scope>,
+    /// The orchestrator's prompt, which is to know what is typed into it.
+    prompt: Option<Arc<Prompt>>,
     /// The Shell tab only: the project whose shell is shown, and the shells of the other
     /// projects, which keep running.
     project: Option<ProjectId>,
@@ -166,10 +170,12 @@ impl TerminalPanel {
         scope: Scope,
         title: impl Into<SharedString>,
         opts: SpawnOptions,
+        prompt: Option<Arc<Prompt>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut this = Self::with(title.into(), Program::start(&opts), cx);
         this.orchestrator = Some(scope);
+        this.prompt = prompt;
         this
     }
 
@@ -178,6 +184,7 @@ impl TerminalPanel {
             title,
             program,
             orchestrator: None,
+            prompt: None,
             project: None,
             hidden: HashMap::new(),
             focus_handle: cx.focus_handle(),
@@ -318,8 +325,31 @@ impl TerminalPanel {
     fn send(&mut self, bytes: &[u8]) {
         if let Some(s) = &self.program.session {
             s.clear_selection();
+        }
+        self.type_bytes(bytes);
+    }
+
+    /// Send input to the program: keys and text of the user's, or of a button that types for
+    /// them. All of it goes through here (a paste through `paste`), so that an orchestrator's
+    /// prompt with unsent text is known. Mouse reports do not count: they write nothing.
+    pub fn type_bytes(&self, bytes: &[u8]) {
+        if let Some(s) = &self.program.session {
+            self.note_typed(s, bytes);
             s.write(bytes.to_vec());
         }
+    }
+
+    fn note_typed(&self, session: &TerminalSession, bytes: &[u8]) {
+        if let Some(prompt) = &self.prompt {
+            prompt.typed(bytes, PromptBox::find(&session.snapshot()).is_some());
+        }
+    }
+
+    /// The prompt an orchestrator's screen shows; `None` also while an input method composes
+    /// text for it.
+    pub fn prompt_box(&self) -> Option<PromptBox> {
+        let session = self.program.session.as_ref()?;
+        PromptBox::find(&session.snapshot()).filter(|_| self.marked_text.is_none())
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -345,7 +375,7 @@ impl TerminalPanel {
         if let Some(bytes) = key_to_bytes(ev, app_cursor) {
             s.clear_selection();
             s.scroll(ScrollTo::Bottom);
-            s.write(bytes);
+            self.type_bytes(&bytes);
             cx.stop_propagation();
         }
     }
@@ -387,7 +417,7 @@ impl TerminalPanel {
                     (false, true) => b"\x1bOB",
                     (false, false) => b"\x1b[B",
                 };
-                s.write(key.repeat(lines.unsigned_abs() as usize));
+                self.type_bytes(&key.repeat(lines.unsigned_abs() as usize));
             }
         } else {
             s.scroll(ScrollTo::Lines(lines));
@@ -530,6 +560,7 @@ impl TerminalPanel {
         if let (Some(text), Some(s)) = (text.filter(|t| !t.is_empty()), &self.program.session) {
             s.clear_selection();
             s.scroll(ScrollTo::Bottom);
+            self.note_typed(s, b"paste");
             s.paste(&text);
             cx.notify();
         }
@@ -693,7 +724,7 @@ impl EntityInputHandler for TerminalPanel {
         {
             s.clear_selection();
             s.scroll(ScrollTo::Bottom);
-            s.write(text.as_bytes().to_vec());
+            self.type_bytes(text.as_bytes());
         }
         cx.notify();
     }

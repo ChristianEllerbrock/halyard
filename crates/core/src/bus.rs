@@ -19,6 +19,9 @@ pub enum BusEvent {
     NoteDeleted(TaskId),
     /// The orchestrator read a task that is in review (its state, output or diff).
     TaskLookedAt(TaskId),
+    /// The orchestrator learned that a task is in review or failed: it read the task, asked to
+    /// merge it, or was told by `wait_for_tasks`, which does not count as looking at it.
+    TaskSeen(TaskId),
     Agent(AgentEvent),
     /// The orchestrator asked to merge a task; the UI must call `approve_merge`/`reject_merge`.
     MergeRequested {
