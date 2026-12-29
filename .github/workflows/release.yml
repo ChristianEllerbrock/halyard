@@ -15,6 +15,9 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       number: ${{ github.run_number }}
+    secrets:
+      MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+      MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
 
   release:
     needs: build

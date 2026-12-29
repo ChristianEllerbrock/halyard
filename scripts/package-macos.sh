@@ -4,10 +4,10 @@
 #   scripts/package-macos.sh              # this Mac's architecture
 #   scripts/package-macos.sh --universal  # arm64 + x86_64 in one binary
 #
-# Signing: ad-hoc by default (runs on this Mac; other Macs block it
-# until it is allowed once in System Settings → Privacy & Security).
-# With a Developer ID it is signed with the hardened runtime, and notarized too when a
-# notarytool keychain profile is given:
+# Signing (scripts/sign-macos.sh chooses, see there): the "Halyard Self-Signed" certificate if a
+# keychain has it, else ad-hoc. Either way other Macs block the app until it is allowed once in
+# System Settings → Privacy & Security. With a Developer ID it is signed with the hardened
+# runtime, and notarized too when a notarytool keychain profile is given:
 #   SIGN_IDENTITY="Developer ID Application: …" NOTARY_PROFILE=halyard scripts/package-macos.sh
 set -euo pipefail
 
@@ -25,6 +25,8 @@ done
 number="${HALYARD_BUILD_NUMBER:-}"
 name="${number:+build-$number}"
 name="${name:-dev}"
+# Asked before the long build, so that a broken signing setup fails at once.
+signing=$(scripts/sign-macos.sh --kind)
 bundle_id="dev.halyard.app"
 dist="dist"
 app="$dist/Halyard.app"
@@ -78,13 +80,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-identity="${SIGN_IDENTITY:--}"
-if [ "$identity" = "-" ]; then
-  codesign --force --deep --sign - "$app"
-else
-  codesign --force --deep --options runtime --timestamp --sign "$identity" "$app"
-fi
-codesign --verify --deep --strict "$app"
+scripts/sign-macos.sh "$app"
 
 dmg="$dist/Halyard-$name-macos-$arch.dmg"
 staging=$(mktemp -d)
@@ -93,11 +89,12 @@ ln -s /Applications "$staging/Applications"
 rm -f "$dmg"
 hdiutil create -quiet -volname "Halyard" -srcfolder "$staging" -ov -format UDZO "$dmg"
 rm -rf "$staging"
-if [ "$identity" != "-" ]; then
-  codesign --force --sign "$identity" "$dmg"
+# A signature on the .dmg itself only counts with a Developer ID.
+if [ "$signing" = developer-id ]; then
+  scripts/sign-macos.sh "$dmg"
 fi
 
-if [ -n "${NOTARY_PROFILE:-}" ] && [ "$identity" != "-" ]; then
+if [ -n "${NOTARY_PROFILE:-}" ] && [ "$signing" = developer-id ]; then
   xcrun notarytool submit "$dmg" --keychain-profile "$NOTARY_PROFILE" --wait
   xcrun stapler staple "$dmg"
 fi
