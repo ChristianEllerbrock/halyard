@@ -24,3 +24,7 @@ serde_json = { workspace = true }
 chrono = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+# Lays real tab bars out in a test window.
+gpui-kit = { workspace = true, features = ["test-support"] }

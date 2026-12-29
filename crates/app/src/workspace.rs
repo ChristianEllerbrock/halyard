@@ -28,7 +28,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::dock::{DockSkin, Panel, panel_handle};
+use gpui_kit::component::dock::{Panel, panel_handle};
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render,
@@ -149,7 +149,7 @@ fn splits_with(area: &DockArea, panes: &[PanelId]) -> Vec<(NodeId, usize)> {
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = AppModel::global(cx);
-        let (dock, skin) = DockSkin::dock_area("halyard", Some(1), window, cx);
+        let (dock, skin) = crate::pinned_tab::dock_area("halyard", Some(1), window, cx);
         skin.set_close_button_visible(true, cx);
         // Placeholders until the layout is built or restored.
         let placeholder = PanelId::from(cx.entity_id());
@@ -268,6 +268,7 @@ impl Workspace {
                     this.schedule_save(cx)
                 }
                 ModelEvent::CloseTabs(panel, which) => this.close_tabs(*panel, *which, window, cx),
+                ModelEvent::TabClicked(panel) => this.report_clicked(*panel, window, cx),
                 ModelEvent::WrapUp(s) => this.wrap_up(*s, window, cx),
                 ModelEvent::HandoffSaved(p) => this.wrap_up_done(*p, cx),
                 ModelEvent::Agent(_) => return,
@@ -802,6 +803,14 @@ impl Workspace {
             entered |= p.update(cx, |p, cx| p.set_in_center(center, cx));
         }
         entered
+    }
+
+    /// A click on a tab that is in front of its pane already: the dock does nothing, so
+    /// have its panel report as if it had just been displayed.
+    fn report_clicked(&self, panel: PanelId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = crate::tab_menu::front_in_center(self.dock.read(cx), panel) {
+            AppModel::report_anew(cx, |cx| view.set_active(true, window, cx));
+        }
     }
 
     /// Have the center's displayed tabs report their view again.

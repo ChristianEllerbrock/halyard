@@ -15,6 +15,7 @@ mod links;
 mod note_dialog;
 mod panels;
 mod pdf;
+mod pinned_tab;
 mod projects_view;
 mod rail;
 mod rebase;
