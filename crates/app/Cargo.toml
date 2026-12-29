@@ -24,3 +24,16 @@ serde_json = { workspace = true }
 chrono = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The count on the Dock icon, which GPUI has no call for, and the permission it needs, which
+# GPUI does not ask for.
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSResponder"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSString", "NSThread"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter"] }
+
+[dev-dependencies]
+# Lays real tab bars out in a test window.
+gpui-kit = { workspace = true, features = ["test-support"] }

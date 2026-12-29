@@ -3,6 +3,17 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
+## Build 26 (2026-12-29)
+
+- **The orchestrator notices finished tasks:** when a task is ready for review or failed while the orchestrator is idle, Halyard types a short message into its terminal, so it carries on without you. Never while it works, asks you something or has text of yours that is not sent. Works with claude and copilot; turn it off in Project settings > Merging.
+- **The Board tab stays in view.** With many tabs open, the others now scroll under it, so the Board is always one click away.
+- **Clicking a tab that is already in front selects its task.** With tabs side by side, the Inspector, the Board and the Projects view now follow the tab you click.
+- **Halyard tells you when a task needs you:** while you are in another app, you get a notification when a task fails, needs credentials, is ready to merge or waits for your review; click it to go there. On macOS the Dock icon also shows how many tasks are waiting. Both can be turned off in Settings > Notifications.
+- **Ask for a status:** a new "Status" button next to "Wrap up" at the Orchestrator tab asks the orchestrator what is running, what is done, what waits for you and whether something looks stuck.
+- **One list of projects:** the Projects view no longer splits your projects into "Active" and "Other", so a project stays where it is when you select it or work starts in it.
+- **"Status" and "Wrap up" no longer answer for you:** if the orchestrator is asking you something, has a menu open or has text of yours that is not sent, they type nothing and tell you what to do first. "Wrap up, then quit" names the project it could not wrap up and lets you try again. Works with claude and copilot.
+- **Permissions survive updates on macOS.** Halyard keeps its Accessibility and Screen Recording access from one update to the next. Once, after this update: in System Settings, remove Halyard from both lists with "-", add it again and restart it.
+
 ## Build 25 (2026-12-28)
 
 - **A clearer Board:** empty lanes are narrow, so the others have more room; card titles take up to three lines, and a failed card shows why. Hover a title or an error to read all of it.

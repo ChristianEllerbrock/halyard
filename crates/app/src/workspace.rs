@@ -5,6 +5,7 @@
 use crate::arrange::{self, Beside};
 use crate::format::fmt_tokens;
 use crate::layout;
+use crate::nudge;
 use crate::panels::{
     BoardPanel, CodePanel, DiffPanel, HistoryPanel, InspectorPanel, ProjectSettingsPanel,
     RebasePanel, StatsPanel, TerminalPanel, ThreadPanel,
@@ -28,15 +29,16 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::dock::{DockSkin, Panel, panel_handle};
+use gpui_kit::component::dock::{Panel, panel_handle};
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::gpui::{
-    AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render,
-    Styled as _, Task, Window, div, prelude::FluentBuilder as _, px,
+    AppContext as _, Context, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use orch_core::model::{ProjectId, Scope, TaskId, TaskState, WorkspaceId};
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -86,9 +88,11 @@ pub struct Workspace {
     inspector: PanelId,
     shell: PanelId,
     orchestrator_terms: HashMap<Scope, Entity<TerminalPanel>>,
-    /// "Wrap up, then quit": what is still wrapping up. Halyard quits when the last one
-    /// saves its handoff.
-    quit_after: Option<BTreeSet<Scope>>,
+    /// "Wrap up, then quit": what is still to save its handoff; Halyard quits when the last
+    /// one has. With it, why it could not be asked to, which the user has to settle.
+    quit_after: Option<BTreeMap<Scope, Option<String>>>,
+    /// The lines that are being typed into orchestrators now.
+    asking: Vec<(Scope, Ask)>,
     /// The question asked before quitting or updating; asking again replaces it.
     quit_dialog: Option<gpui_kit::component::dialog::DialogId>,
     /// Whether that quit is the restart into a new build.
@@ -149,7 +153,7 @@ fn splits_with(area: &DockArea, panes: &[PanelId]) -> Vec<(NodeId, usize)> {
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = AppModel::global(cx);
-        let (dock, skin) = DockSkin::dock_area("halyard", Some(1), window, cx);
+        let (dock, skin) = crate::pinned_tab::dock_area("halyard", Some(1), window, cx);
         skin.set_close_button_visible(true, cx);
         // Placeholders until the layout is built or restored.
         let placeholder = PanelId::from(cx.entity_id());
@@ -171,6 +175,7 @@ impl Workspace {
             shell: placeholder,
             orchestrator_terms: HashMap::new(),
             quit_after: None,
+            asking: Vec::new(),
             quit_dialog: None,
             quit_to_update: false,
             error: None,
@@ -268,7 +273,9 @@ impl Workspace {
                     this.schedule_save(cx)
                 }
                 ModelEvent::CloseTabs(panel, which) => this.close_tabs(*panel, *which, window, cx),
+                ModelEvent::TabClicked(panel) => this.report_clicked(*panel, window, cx),
                 ModelEvent::WrapUp(s) => this.wrap_up(*s, window, cx),
+                ModelEvent::AskStatus(s) => this.ask_status(*s, window, cx),
                 ModelEvent::HandoffSaved(p) => this.wrap_up_done(*p, cx),
                 ModelEvent::Agent(_) => return,
                 _ => {}
@@ -802,6 +809,14 @@ impl Workspace {
             entered |= p.update(cx, |p, cx| p.set_in_center(center, cx));
         }
         entered
+    }
+
+    /// A click on a tab that is in front of its pane already: the dock does nothing, so
+    /// have its panel report as if it had just been displayed.
+    fn report_clicked(&self, panel: PanelId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = crate::tab_menu::front_in_center(self.dock.read(cx), panel) {
+            AppModel::report_anew(cx, |cx| view.set_active(true, window, cx));
+        }
     }
 
     /// Have the center's displayed tabs report their view again.
@@ -1693,7 +1708,7 @@ impl Workspace {
     }
 
     /// Show the scope's orchestrator, starting a new session if none is running. A `goal`
-    /// goes with the new session's instructions, or is typed into the running one.
+    /// goes with the new session's instructions; a running one is asked with [`Self::ask`].
     fn run_orchestrator(
         &mut self,
         scope: Scope,
@@ -1709,9 +1724,6 @@ impl Workspace {
                     self.add_tab(term.clone(), Some(scope), DockPlacement::Bottom, window, cx);
                 }
                 term.read(cx).focus_handle_clone().focus(window, cx);
-                if let Some(goal) = goal {
-                    type_line(&term, &goal, cx);
-                }
                 cx.notify();
                 return;
             }
@@ -1751,7 +1763,9 @@ impl Workspace {
                 } else {
                     "Orchestrator".to_string()
                 };
-                let term = cx.new(|cx| TerminalPanel::orchestrator(scope, title, spawn, cx));
+                let prompt = m.orchestrator_prompt(scope);
+                let term =
+                    cx.new(|cx| TerminalPanel::orchestrator(scope, title, spawn, prompt, cx));
                 self.orchestrator_terms.insert(scope, term.clone());
                 self.model.update(cx, |m, _| m.set_terminal(scope, &term));
                 self.add_tab(term.clone(), Some(scope), DockPlacement::Bottom, window, cx);
@@ -1852,16 +1866,127 @@ impl Workspace {
             );
             (scope, text)
         };
-        self.run_orchestrator(scope, Some(text), window, cx);
-        if self.error.is_none() {
-            self.model.update(cx, |m, cx| m.set_handed_over(note, cx));
+        self.ask(scope, Ask::Note(note), text, window, cx);
+    }
+
+    /// Ask the scope's orchestrator something: a new session if none runs, else as a line in
+    /// its terminal. That is refused when Return could do something else there; the user is
+    /// told, at once or when it turns out before Return.
+    fn ask(
+        &mut self,
+        scope: Scope,
+        ask: Ask,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.model.read(cx).orchestrator_alive(scope, cx) {
+            self.run_orchestrator(scope, Some(text), window, cx);
+            let failed = self.error.take();
+            self.asked(scope, ask, failed, cx);
+            return;
         }
+        if self.asking.contains(&(scope, ask)) {
+            // A double click.
+            return;
+        }
+        // A wrap-up before quitting can be for a project that is not shown.
+        if self.shows(scope) {
+            self.run_orchestrator(scope, None, window, cx);
+        }
+        match self.model.update(cx, |m, cx| m.send_line(scope, &text, cx)) {
+            Ok(sending) => {
+                self.asking.push((scope, ask));
+                cx.spawn_in(window, async move |this, cx| {
+                    let sent = sending.await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.asking.retain(|a| *a != (scope, ask));
+                        let failed = sent.err().map(|b| nudge::left_standing(b).to_string());
+                        this.answer(scope, ask, failed, window, cx);
+                    });
+                })
+                .detach();
+            }
+            Err(blocked) => {
+                let quitting = self
+                    .quit_after
+                    .as_ref()
+                    .is_some_and(|q| q.contains_key(&scope));
+                let why = nudge::refusal(blocked, ask.again(quitting));
+                self.answer(scope, ask, Some(why), window, cx);
+            }
+        }
+    }
+
+    /// A line for a running orchestrator was sent, or why not. Then its tab is shown, unless
+    /// the user is still at another project that could not wrap up.
+    fn answer(
+        &mut self,
+        scope: Scope,
+        ask: Ask,
+        failed: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let others = self.quit_after.iter().flatten();
+        let busy = others
+            .filter(|(s, _)| **s != scope)
+            .any(|(_, why)| why.is_some());
+        if failed.is_some() && !busy && self.model.read(cx).orchestrator_alive(scope, cx) {
+            self.model.update(cx, |m, cx| m.select_scope(scope, cx));
+            self.sync_project(window, cx);
+            self.run_orchestrator(scope, None, window, cx);
+        }
+        self.asked(scope, ask, failed, cx);
+    }
+
+    /// Note what came of [`Self::ask`]: an error is shown in the title bar, that of a wrap-up
+    /// before quitting next to its buttons.
+    fn asked(&mut self, scope: Scope, ask: Ask, failed: Option<String>, cx: &mut Context<Self>) {
+        let quitting = self.quit_after.as_mut().and_then(|q| q.get_mut(&scope));
+        match (ask, quitting) {
+            (Ask::WrapUp, Some(why)) => *why = failed,
+            (Ask::Note(note), _) if failed.is_none() => {
+                self.model.update(cx, |m, cx| m.set_handed_over(note, cx));
+            }
+            _ if failed.is_some() => self.error = failed,
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// Whether the scope's own tabs are among those shown now.
+    fn shows(&self, scope: Scope) -> bool {
+        self.shown
+            .as_ref()
+            .is_some_and(|(shown, projects)| tab_visible(scope, false, *shown, projects))
     }
 
     /// Send the scope's wrap-up request to its orchestrator (a new session if none runs).
     fn wrap_up(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
         let prompt = self.model.read(cx).wrap_up_prompt(scope);
-        self.run_orchestrator(scope, Some(prompt), window, cx);
+        self.ask(scope, Ask::WrapUp, prompt, window, cx);
+    }
+
+    /// Ask those for their wrap-up before quitting that have not been, or could not be.
+    fn wrap_up_before_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut scopes = Vec::new();
+        for (scope, why) in self.quit_after.iter_mut().flatten() {
+            if why.take().is_some() {
+                scopes.push(*scope);
+            }
+        }
+        for scope in scopes {
+            self.wrap_up(scope, window, cx);
+        }
+    }
+
+    /// Ask the scope's running orchestrator for a status update. Unlike a wrap-up, one
+    /// that has exited is not started anew for this.
+    fn ask_status(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.read(cx).orchestrator_alive(scope, cx) {
+            self.ask(scope, Ask::Status, STATUS_PROMPT.into(), window, cx);
+        }
     }
 
     /// Quit, but first say so when agents are working, and offer a wrap-up when an
@@ -2049,10 +2174,9 @@ impl Workspace {
                                 let due = due.clone();
                                 let _ = wrap.update(cx, |this, cx| {
                                     this.quit_to_update = update;
-                                    this.quit_after = Some(due.iter().map(|(p, _)| *p).collect());
-                                    for (p, _) in &due {
-                                        this.wrap_up(*p, window, cx);
-                                    }
+                                    let due = due.iter().map(|(p, _)| (*p, Some(String::new())));
+                                    this.quit_after = Some(due.collect());
+                                    this.wrap_up_before_quit(window, cx);
                                     cx.notify();
                                 });
                             },
@@ -2112,12 +2236,18 @@ impl Workspace {
         let started = scope
             .as_ref()
             .is_some_and(|(s, ..)| model.orchestrator_alive(*s, cx));
-        let waiting: Vec<String> = self
+        let quitting = |stuck: bool| -> Vec<String> {
+            let all = self.quit_after.iter().flatten();
+            all.filter(|(_, why)| why.is_some() == stuck)
+                .filter_map(|(s, _)| model.scope_name(*s))
+                .collect()
+        };
+        let (waiting, stuck) = (quitting(false), quitting(true));
+        let why_stuck = self
             .quit_after
             .iter()
             .flatten()
-            .filter_map(|s| model.scope_name(*s))
-            .collect();
+            .find_map(|(_, w)| w.clone());
         // A started orchestrator whose tab was closed keeps running; offer to show it.
         let shown = term.is_some_and(|t| {
             self.dock
@@ -2145,10 +2275,10 @@ impl Workspace {
             })
             .child(div().flex_1())
             .when_some(self.error.clone(), |el, e| {
-                el.child(div().text_sm().text_color(theme.danger).child(e))
+                el.child(bar_text("title-error", e, theme.danger))
             })
             .when(!waiting.is_empty(), |el| {
-                el.child(div().text_sm().text_color(theme.warning).child(format!(
+                let text = format!(
                     "Wrapping up {}\u{2026} Halyard {} when it is done",
                     waiting.join(", "),
                     if self.quit_to_update {
@@ -2156,8 +2286,24 @@ impl Workspace {
                     } else {
                         "quits"
                     }
-                )))
-                .child(
+                );
+                el.child(bar_text("quit-waiting", text, theme.warning))
+            })
+            .when_some(why_stuck, |el, why| {
+                let text = format!("Not wrapped up: {}. {why}", stuck.join(", "));
+                el.child(bar_text("quit-stuck", text, theme.danger)).child(
+                    Button::new("quit-retry-bar")
+                        .primary()
+                        .small()
+                        .label("Try again")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.wrap_up_before_quit(window, cx);
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(self.quit_after.is_some(), |el| {
+                el.child(
                     Button::new("quit-now-bar")
                         .small()
                         .label("Quit now")
@@ -2322,22 +2468,42 @@ pub fn init_menu(cx: &mut gpui_kit::gpui::App) {
     }]);
 }
 
-/// Type one line into a terminal and press Return, as the user would: line breaks become
-/// spaces (a TUI would send at the first one), and Return follows after a moment so the
-/// program does not take it as part of a paste.
-fn type_line(term: &Entity<TerminalPanel>, text: &str, cx: &mut Context<Workspace>) {
-    let Some(session) = term.read(cx).session().cloned() else {
-        return;
-    };
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    session.write(line.into_bytes());
-    cx.spawn(async move |_, cx| {
-        cx.background_executor()
-            .timer(std::time::Duration::from_millis(400))
-            .await;
-        session.write(b"\r".to_vec());
-    })
-    .detach();
+/// What "Status" asks the orchestrator.
+const STATUS_PROMPT: &str = "Give me a short status update now: check the tasks with \
+    list_tasks, then say what is running and for how long, what finished since your last \
+    update, what waits for me, and whether something looks stuck. Then carry on with your work.";
+
+/// What the user asks an orchestrator for with a button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    Status,
+    WrapUp,
+    /// To pick up this note.
+    Note(TaskId),
+}
+
+impl Ask {
+    /// How to ask once more. `quitting`: from the title bar, which waits for the wrap-up.
+    fn again(self, quitting: bool) -> &'static str {
+        match self {
+            Ask::Status => "click Status again",
+            Ask::WrapUp if quitting => "click Try again",
+            Ask::WrapUp => "click Wrap up again",
+            Ask::Note(_) => "hand over the note again",
+        }
+    }
+}
+
+/// A message in the title bar. It gives way to the buttons; a tooltip has all of it.
+fn bar_text(id: &'static str, text: String, color: Hsla) -> impl IntoElement {
+    div()
+        .id(id)
+        .min_w_0()
+        .truncate()
+        .text_sm()
+        .text_color(color)
+        .tooltip(crate::panels::full_text(text.clone().into()))
+        .child(text)
 }
 
 /// What the removal dialog says of a project with one repository.
@@ -2415,6 +2581,9 @@ fn removal_blockers(
     }
     blockers
 }
+
+#[cfg(test)]
+mod asking;
 
 #[cfg(test)]
 mod tests {

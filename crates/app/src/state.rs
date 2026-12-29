@@ -6,15 +6,19 @@
 //! and are forwarded onto the GPUI thread.
 
 use crate::graph_columns::GraphColumns;
+use crate::notify::{Reason, Standing};
+use crate::nudge::{self, Due, Ledger, Orchestrator};
 use crate::panels::TerminalPanel;
-use crate::review::Review;
+use crate::review::{ACTIVE_WITHIN, Review};
 use crate::run_clock::RunClock;
 use crate::steps::{Progress, Steps};
 use crate::subagents::Subagents;
 use crate::tab_menu::CloseTabs;
 use anyhow::{Context as _, Result, anyhow};
 use gpui_kit::base::dock::PanelId;
-use gpui_kit::gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global, WeakEntity};
+use gpui_kit::gpui::{
+    App, AppContext as _, Context, Entity, EventEmitter, Global, Task as Job, WeakEntity,
+};
 use orch_agents::adapter_for;
 use orch_agents::mcp_link::{self, McpLink};
 use orch_agents::models::{CLAUDE_ALIASES, claude_name};
@@ -26,10 +30,11 @@ use orch_core::model::{
 use orch_core::store::Store;
 use orch_git::ResetUndo;
 use orch_mcp::launcher::{
-    Subject, orchestrator_request, orchestrator_spec, write_claude_mcp_config,
+    Subject, orchestrator_request, orchestrator_spec, signal_setup, write_claude_mcp_config,
 };
+use orch_mcp::prompt::{Blocked, Prompt};
 use orch_mcp::{McpServer, MergeApprover};
-use orch_pty::SpawnOptions;
+use orch_pty::{ScrollTo, SpawnOptions};
 use orch_runtime::{Runtime, default_db_path, migrate_legacy_data};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -40,6 +45,13 @@ use tokio::sync::{mpsc, oneshot};
 
 /// How often the reviews are looked at again while nothing else happens.
 const REVIEW_LOOK: Duration = Duration::from_secs(2);
+/// How often to look whether an orchestrator is to be told of a settled task.
+const TELL_LOOK: Duration = Duration::from_secs(1);
+/// From a message's text to its Return, so that the CLI does not take it for a paste.
+const BEFORE_RETURN: Duration = Duration::from_millis(400);
+/// Then the text has to show on the screen; it is looked for this many times.
+const RETURN_LOOKS: u32 = 20;
+const RETURN_LOOK: Duration = Duration::from_millis(100);
 /// Settings key; "false" when the Projects view is closed, else unset.
 const PROJECTS_VIEW_KEY: &str = "view.projects";
 
@@ -55,6 +67,8 @@ pub enum ModelEvent {
     ShowInspector,
     /// The orchestrator asked to merge this task; the user must approve or decline.
     MergeRequested(TaskId),
+    /// A tab's title was clicked: the workspace has a tab in front report its view again.
+    TabClicked(PanelId),
     /// Show something in a center tab (the workspace opens it, or selects it if open).
     Open(OpenTarget),
     /// The tab with this file shows it to be read: Markdown rendered, data as a table.
@@ -106,6 +120,8 @@ pub enum ModelEvent {
     TabStateChanged,
     /// "Wrap up" was clicked at the Orchestrator tab: the workspace sends the request.
     WrapUp(Scope),
+    /// "Status" was clicked there: the workspace asks for a status update.
+    AskStatus(Scope),
     /// The orchestrator of a project or workspace saved its handoff note: a wrap-up is done.
     HandoffSaved(Scope),
 }
@@ -226,6 +242,8 @@ pub struct OrchestratorSession {
     pub server: McpServer,
     /// When the server was started (the first orchestrator start in this run of Halyard).
     pub started: chrono::DateTime<chrono::Utc>,
+    /// Whether the CLI started last reports how its prompt stands.
+    signals: bool,
 }
 
 pub struct AppModel {
@@ -245,6 +263,8 @@ pub struct AppModel {
     handed: HashSet<TaskId>,
     /// The tasks in review that their orchestrator has read since they got there.
     looked: HashSet<TaskId>,
+    /// The settled tasks that their orchestrator is to be told of, or was.
+    settled: Ledger,
     approvals: mpsc::UnboundedSender<MergeRequest>,
     orchestrators: HashMap<Scope, OrchestratorSession>,
     /// The orchestrators' terminals (owned by the main window).
@@ -360,6 +380,7 @@ impl AppModel {
             pending_merges: HashMap::new(),
             handed: HashSet::new(),
             looked: HashSet::new(),
+            settled: Ledger::default(),
             approvals,
             orchestrators: HashMap::new(),
             terminals: HashMap::new(),
@@ -422,6 +443,17 @@ impl AppModel {
         })
         .detach();
 
+        let weak = model.downgrade();
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(TELL_LOOK).await;
+                if weak.update(cx, |m, cx| m.tell_orchestrators(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         // Learn what claude calls its models, for the tasks that name one by its alias.
         for agent in model.read(cx).agents() {
             if agent.kind != AgentKind::Claude {
@@ -443,6 +475,20 @@ impl AppModel {
 
     pub fn global(cx: &App) -> Entity<AppModel> {
         cx.global::<GlobalModel>().0.clone()
+    }
+
+    /// Have `report` report a center view as if it had just been displayed: also the view
+    /// that is the reported one already then selects its task. A `report` that reports
+    /// nothing leaves things as they were.
+    pub fn report_anew(cx: &mut App, report: impl FnOnce(&mut App)) {
+        let model = Self::global(cx);
+        let before = model.update(cx, |m, _| m.center_view.take());
+        report(cx);
+        model.update(cx, |m, _| {
+            if m.center_view.is_none() {
+                m.center_view = before;
+            }
+        });
     }
 
     /// For a center panel's `set_active` / `on_removed`: report what it shows.
@@ -473,6 +519,8 @@ impl AppModel {
                 if t.state != TaskState::Review {
                     self.looked.remove(&id);
                 }
+                let before = self.tasks.get(&id).map(|t| t.state);
+                self.settled.changed(id, before, t.state);
                 self.tasks.insert(id, t);
                 cx.emit(ModelEvent::TaskChanged(id));
             }
@@ -490,6 +538,7 @@ impl AppModel {
                     cx.emit(ModelEvent::ReviewChanged);
                 }
             }
+            BusEvent::TaskSeen(id) => self.settled.seen(id),
             BusEvent::Agent(e) => {
                 self.clocks.entry(e.task_id).or_default().push(&e);
                 self.steps.entry(e.task_id).or_default().push(&e.kind);
@@ -546,17 +595,94 @@ impl AppModel {
         waiting(tasks.map(|t| (Lane::of(t, self), self.review(t, cx))))
     }
 
+    /// As [`AppModel::waiting_tasks`], but of all projects: every task that waits for the
+    /// user, with why, and those in review that may come to. Oldest first.
+    pub fn standing(&self, cx: &App) -> Vec<Standing> {
+        let mut tasks: Vec<&Task> = self.tasks.values().collect();
+        tasks.sort_by_key(|t| t.created_at);
+        tasks
+            .into_iter()
+            .filter_map(|t| {
+                let in_review = t.state == TaskState::Review;
+                let reason =
+                    waits(Lane::of(t, self), self.review(t, cx)).then(|| self.reason_to_wait(t));
+                if reason.is_none() && !in_review {
+                    return None;
+                }
+                let scope = self.task_scope(t);
+                Some(Standing {
+                    task: t.id,
+                    scope,
+                    reason,
+                    in_review,
+                    label: self.label_in(t, scope),
+                    title: t.title.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Why a task that waits for the user does, as [`Lane::of`] ranks it.
+    fn reason_to_wait(&self, task: &Task) -> Reason {
+        let asks = self.credential_request(task.id).is_some();
+        if asks && task.state == TaskState::Running {
+            Reason::Credentials
+        } else if self.merge_pending(task.id) {
+            Reason::Merge
+        } else if task.state == TaskState::Failed {
+            Reason::Failed
+        } else if asks {
+            Reason::Credentials
+        } else {
+            Reason::Review
+        }
+    }
+
     /// How a task in review stands with its orchestrator; `None` for any other task, and for
-    /// one that needs the user anyway, for credentials.
+    /// one that needs the user anyway, for credentials. A failed task has one only while its
+    /// orchestrator is being told of it, or was and is active.
     pub fn review(&self, task: &Task, cx: &App) -> Option<Review> {
-        if task.state != TaskState::Review || self.credential_request(task.id).is_some() {
+        if self.credential_request(task.id).is_some() {
             return None;
         }
         let scope = self.task_scope(task);
-        Some(Review::of(
-            self.orchestrator_quiet(scope, cx),
-            self.looked.contains(&task.id),
-        ))
+        match task.state {
+            TaskState::Review => {
+                let review = Review::of(
+                    self.orchestrator_quiet(scope, cx),
+                    self.looked.contains(&task.id),
+                );
+                let told_soon = review == Review::Idle && self.is_to_be_told(task, scope, cx);
+                Some(if told_soon { Review::Queued } else { review })
+            }
+            TaskState::Failed => {
+                let sees_to_it = || {
+                    self.settled.was_told(task.id)
+                        && self
+                            .orchestrator_quiet(scope, cx)
+                            .is_some_and(|quiet| quiet < ACTIVE_WITHIN)
+                };
+                (self.is_to_be_told(task, scope, cx) || sees_to_it()).then_some(Review::Queued)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the orchestrator gets a message about the task in a moment.
+    fn is_to_be_told(&self, task: &Task, scope: Scope, cx: &App) -> bool {
+        self.settled.due(task.id).is_some()
+            && self
+                .orchestrator(scope, cx)
+                .is_some_and(|o| o.can_be_told())
+    }
+
+    /// "#12", in a scope with several repositories "backend #12".
+    fn label_in(&self, task: &Task, scope: Scope) -> String {
+        let repo = self
+            .project(task.project_id)
+            .filter(|_| self.several(scope))
+            .map(|p| p.name.clone());
+        numbered(task.number, repo)
     }
 
     fn reviews(&self, cx: &App) -> HashMap<TaskId, Review> {
@@ -1039,6 +1165,12 @@ impl AppModel {
                 .get(id)
                 .is_some_and(|t| !projects.contains(&t.project_id))
         });
+        // It starts with a list of the open tasks.
+        self.settled.retain(|id| {
+            tasks
+                .get(&id)
+                .is_some_and(|t| !projects.contains(&t.project_id))
+        });
     }
 
     /// Whether the scope's orchestrator CLI is still running.
@@ -1062,6 +1194,161 @@ impl AppModel {
         let server = self.orchestrators.get(&scope).map(|o| &o.server);
         let calls = server.and_then(|s| s.idle_for());
         Some(calls.map_or(silent, |c| c.min(silent)))
+    }
+
+    /// What the scope's orchestrator CLI reports about its prompt, and Halyard sees typed.
+    pub fn orchestrator_prompt(&self, scope: Scope) -> Option<Arc<Prompt>> {
+        let session = self.orchestrators.get(&scope)?;
+        Some(session.server.prompt().clone())
+    }
+
+    /// How the scope's orchestrator stands for a message about settled tasks; `None` if none
+    /// runs.
+    fn orchestrator(&self, scope: Scope, cx: &App) -> Option<Orchestrator> {
+        let terminal = self.terminals.get(&scope)?.upgrade()?;
+        let terminal = terminal.read(cx);
+        let session = terminal.session()?;
+        if session.exit_status().is_some() {
+            return None;
+        }
+        let server = &self.orchestrators.get(&scope)?.server;
+        let at_prompt = server.prompt().ready();
+        Some(Orchestrator {
+            wanted: self.rt.tell_orchestrator(scope),
+            at_prompt,
+            may_go_on: server.prompt().may_go_on(),
+            // Only looked at if it matters.
+            on_screen: at_prompt.is_some() && terminal.prompt_box().is_some_and(|p| p.is_empty()),
+            in_tool_call: server.idle_for() == Some(Duration::ZERO),
+            silent: session.idle_for(),
+        })
+    }
+
+    /// Tell the orchestrators that stand idle at their prompt of the tasks that settled and
+    /// that they have not heard of. This neither starts one nor shows its tab.
+    fn tell_orchestrators(&mut self, cx: &mut Context<Self>) {
+        let mut due: HashMap<Scope, Vec<(&Task, Duration)>> = HashMap::new();
+        for task in self.tasks.values() {
+            if let Some(settled_for) = self.settled.due(task.id) {
+                let tasks = due.entry(self.task_scope(task)).or_default();
+                tasks.push((task, settled_for));
+            }
+        }
+        let mut messages = Vec::new();
+        for (scope, mut tasks) in due {
+            tasks.sort_by_key(|(t, _)| t.created_at);
+            let named: Vec<Due> = tasks
+                .iter()
+                .map(|(t, settled_for)| Due {
+                    label: self.label_in(t, scope),
+                    failed: t.state == TaskState::Failed,
+                    settled_for: *settled_for,
+                })
+                .collect();
+            let orchestrator = self.orchestrator(scope, cx);
+            if let Some(text) = orchestrator.and_then(|o| nudge::message(&named, &o)) {
+                let ids: Vec<TaskId> = tasks.iter().map(|(t, _)| t.id).collect();
+                messages.push((scope, text, ids));
+            }
+        }
+        for (scope, text, ids) in messages {
+            if let Ok(sending) = self.type_message(scope, text, false, cx) {
+                sending.detach();
+                // Also if it is not sent in the end: it is not said twice.
+                ids.into_iter().for_each(|id| self.settled.told(id));
+                cx.emit(ModelEvent::ReviewChanged);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Type a line that the user asked for with a button into the scope's running orchestrator
+    /// and send it. Refused at once if it must not be typed now; the job ends with whether it
+    /// was sent. A CLI that reports nothing about its prompt gets it in any case.
+    pub fn send_line(
+        &self,
+        scope: Scope,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<Job<Result<(), Blocked>>, Blocked> {
+        // A TUI would send at the first line break.
+        let line = nudge::one_line(text);
+        if self.orchestrators.get(&scope).is_some_and(|o| o.signals) {
+            return self.type_message(scope, line, true, cx);
+        }
+        let terminal = self.terminals.get(&scope).and_then(WeakEntity::upgrade);
+        let terminal = terminal.ok_or(Blocked::NoPrompt)?;
+        terminal.read(cx).type_bytes(line.as_bytes());
+        Ok(cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(BEFORE_RETURN).await;
+            terminal.update(cx, |terminal, _| terminal.type_bytes(b"\r"));
+            Ok(())
+        }))
+    }
+
+    /// Type `text` into the scope's orchestrator and, if nothing came between and it stands
+    /// there alone, press Return. `asked`: the user wants it now, also during a turn; else it
+    /// is a message of Halyard's own, which needs an idle orchestrator. Refused if it must not
+    /// be typed now; the job ends with whether it was sent.
+    fn type_message(
+        &self,
+        scope: Scope,
+        text: String,
+        asked: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<Job<Result<(), Blocked>>, Blocked> {
+        let terminal = self.terminals.get(&scope).and_then(WeakEntity::upgrade);
+        let session = terminal
+            .as_ref()
+            .and_then(|t| t.read(cx).session().cloned());
+        let prompt = self.orchestrator_prompt(scope);
+        let (Some(terminal), Some(session), Some(prompt)) = (terminal, session, prompt) else {
+            return Err(Blocked::NoPrompt);
+        };
+        if asked {
+            // As a key does: what is looked at is the end.
+            session.scroll(ScrollTo::Bottom);
+            prompt.begin_asked(nudge::shown(terminal.read(cx).prompt_box().as_ref()))?;
+        } else if !prompt.begin() {
+            return Err(Blocked::Busy);
+        }
+        // Not through the panel, which would take it for the user's.
+        session.write(text.as_bytes().to_vec());
+        Ok(cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(BEFORE_RETURN).await;
+            let mut before = None;
+            for _ in 0..RETURN_LOOKS {
+                // One step on this thread, where the user's keys arrive, too.
+                let over = terminal.update(cx, |terminal, _| {
+                    if session.exit_status().is_some() {
+                        return Some(Err(Blocked::NoPrompt));
+                    }
+                    if let Err(blocked) = prompt.may_send() {
+                        return Some(Err(blocked));
+                    }
+                    let shown = terminal.prompt_box();
+                    let stands = shown.as_ref().is_some_and(|p| match asked {
+                        false => p.holds(&text),
+                        // It may show in part only: all of it has arrived when it stays so.
+                        true => p.shows(&text) && before == shown,
+                    });
+                    before = shown;
+                    stands.then(|| {
+                        prompt.end(true);
+                        session.write(b"\r".to_vec());
+                        Ok(())
+                    })
+                });
+                if let Some(over) = over {
+                    // Does nothing if it was sent.
+                    prompt.end(false);
+                    return over;
+                }
+                cx.background_executor().timer(RETURN_LOOK).await;
+            }
+            prompt.end(false);
+            Err(Blocked::NoPrompt)
+        }))
     }
 
     /// The name of another scope whose running orchestrator works on one of `projects`. Two
@@ -1239,6 +1526,7 @@ impl AppModel {
         for t in &gone {
             self.tasks.remove(t);
             self.looked.remove(t);
+            self.settled.retain(|id| id != *t);
             self.clocks.remove(t);
             self.steps.remove(t);
             self.subagents.remove(t);
@@ -1460,6 +1748,11 @@ impl AppModel {
         cx.emit(ModelEvent::CloseTabs(panel, which));
     }
 
+    /// A tab's title was clicked.
+    pub fn click_tab(&mut self, panel: PanelId, cx: &mut Context<Self>) {
+        cx.emit(ModelEvent::TabClicked(panel));
+    }
+
     /// Ask the workspace to show `target` in a center tab.
     pub fn open(&mut self, target: OpenTarget, cx: &mut Context<Self>) {
         cx.emit(ModelEvent::Open(target));
@@ -1582,6 +1875,7 @@ impl AppModel {
                 OrchestratorSession {
                     server,
                     started: chrono::Utc::now(),
+                    signals: false,
                 },
             );
         }
@@ -1594,13 +1888,28 @@ impl AppModel {
         // The orchestrator runs on its AI's default model from Settings, if one is set.
         let model = self.rt.default_model(&agent.name);
         let context = self.rt.session_context(scope);
-        let req = orchestrator_request(&subject, &agents, cfg, goal, None, model, context);
-        let cmd = adapter_for(orchestrator_spec(&agent)).interactive_command(&req);
+        let session = server.prompt().new_session();
+        let signal = signal_setup(server, &agent, session, &run_dir)?;
+        let signals = signal.is_some();
+        let messages = signals && self.rt.tell_orchestrator(scope);
+        let mut spec = orchestrator_spec(&agent);
+        let mut signal_env = Vec::new();
+        if let Some(signal) = signal {
+            spec.extra_args.extend(signal.args);
+            signal_env = signal.env;
+        }
+        let req =
+            orchestrator_request(&subject, &agents, cfg, goal, None, model, context, messages);
+        let cmd = adapter_for(spec).interactive_command(&req);
         let mut env = cmd.env;
+        env.extend(signal_env);
         if bridged {
             // Only this process (and what it starts) can reach the server through the bridge.
             env.push((orch_mcp::bridge::URL_ENV.into(), server.url()));
             env.push((orch_mcp::bridge::TOKEN_ENV.into(), server.token.clone()));
+        }
+        if let Some(session) = self.orchestrators.get_mut(&scope) {
+            session.signals = signals;
         }
         Ok(SpawnOptions {
             program: cmd.program,
@@ -2270,6 +2579,22 @@ impl AppModel {
         Ok(())
     }
 
+    /// The scope's "Tell the orchestrator when a task finishes" setting.
+    pub fn tell_orchestrator(&self, scope: impl Into<Scope>) -> bool {
+        self.rt.tell_orchestrator(scope)
+    }
+
+    pub fn set_tell_orchestrator(
+        &mut self,
+        scope: Scope,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.rt.set_tell_orchestrator(scope, on)?;
+        cx.notify();
+        Ok(())
+    }
+
     /// Answer a pending merge request from the orchestrator.
     pub fn answer_merge(&mut self, id: TaskId, approve: bool, cx: &mut Context<Self>) {
         if let Some(reply) = self.pending_merges.remove(&id) {
@@ -2368,7 +2693,7 @@ fn activity(tasks: impl Iterator<Item = (Lane, Option<Review>)>) -> Option<Strin
     let working = tasks.iter().filter(|(l, _)| *l == Lane::Working).count();
     let in_review = tasks
         .iter()
-        .filter(|(l, r)| *l == Lane::InReview && !waits(*l, *r))
+        .filter(|(l, r)| l.wants_someone() && !waits(*l, *r))
         .count();
     let parts: Vec<String> = [
         (working, "working"),
@@ -2388,9 +2713,12 @@ fn waiting(tasks: impl Iterator<Item = (Lane, Option<Review>)>) -> usize {
 }
 
 /// Whether the task waits for the user. One in review does not while its orchestrator sees to
-/// it.
+/// it, nor a failed one that the orchestrator is being told of (see [`AppModel::review`]).
 fn waits(lane: Lane, review: Option<Review>) -> bool {
-    lane.wants_someone() && (lane != Lane::InReview || review.is_none_or(Review::waits_for_user))
+    match lane {
+        Lane::InReview | Lane::NeedsYou => review.is_none_or(Review::waits_for_user),
+        lane => lane.wants_someone(),
+    }
 }
 
 /// Board lane for a task, derived from state (see docs/ui-design.md).
@@ -2702,6 +3030,15 @@ mod tests {
             text(&[Lane::Working, Lane::InReview]).as_deref(),
             Some("1 working \u{b7} 1 waiting")
         );
+    }
+
+    #[test]
+    fn a_failed_task_the_orchestrator_is_told_of_does_not_wait_for_the_user() {
+        let failed = |r| [(Lane::NeedsYou, r)].into_iter();
+        assert_eq!(waiting(failed(None)), 1);
+        assert_eq!(waiting(failed(Some(Review::Queued))), 0);
+        let merge = [(Lane::ReadyToMerge, Some(Review::Queued))];
+        assert_eq!(waiting(merge.into_iter()), 1, "only the user can approve");
     }
 
     #[test]

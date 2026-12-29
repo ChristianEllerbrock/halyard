@@ -13,8 +13,11 @@ mod graph_columns;
 mod layout;
 mod links;
 mod note_dialog;
+mod notify;
+mod nudge;
 mod panels;
 mod pdf;
+mod pinned_tab;
 mod projects_view;
 mod rail;
 mod rebase;
@@ -53,6 +56,13 @@ pub fn run(open: Option<std::path::PathBuf>) {
         .with_assets(AppAssets)
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
+            // The name notifications appear under; before any window or notification.
+            let id = if cfg!(target_os = "macos") {
+                "dev.halyard.app"
+            } else {
+                "halyard"
+            };
+            cx.set_app_identity(id, "Halyard");
             apply_theme(cx);
             panels::init_terminal(cx);
             workspace::init_menu(cx);
@@ -69,6 +79,7 @@ pub fn run(open: Option<std::path::PathBuf>) {
             updater::init(cx);
             avatars::init(cx);
             fetch::init(cx);
+            notify::init(cx);
             // Reopen where the window was left, if that place is still on a display.
             let displays: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
             let window_bounds = window_state::SavedWindow::from_json(
@@ -86,6 +97,7 @@ pub fn run(open: Option<std::path::PathBuf>) {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
+                notify::watch_window(window, cx);
                 let workspace = cx.new(|cx| Workspace::new(window, cx));
                 // `halyard <folder>`: added once the workspace listens, so a folder without
                 // a repository gets the question whether to initialize one.

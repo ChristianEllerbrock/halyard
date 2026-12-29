@@ -1074,13 +1074,19 @@ async fn reading_a_task_in_review_is_published_and_auto_merge_reported() {
 
     let mut events = rt.bus().subscribe();
     let mut looks = move || {
-        let mut seen = Vec::new();
+        let mut looked = Vec::new();
         while let Ok(event) = events.try_recv() {
             if let BusEvent::TaskLookedAt(id) = event {
-                seen.push(id.to_string());
+                looked.push(id.to_string());
             }
         }
-        seen
+        looked
+    };
+    let mut events = rt.bus().subscribe();
+    let mut knows = move || {
+        let events = std::iter::from_fn(|| events.try_recv().ok());
+        let seen = events.filter(|e| matches!(e, BusEvent::TaskSeen(_)));
+        seen.count()
     };
     let parsed = |r: CallToolResult| serde_json::from_str::<serde_json::Value>(&text(&r)).unwrap();
 
@@ -1097,6 +1103,7 @@ async fn reading_a_task_in_review_is_published_and_auto_merge_reported() {
             break v;
         }
     };
+    assert_eq!(knows(), 1, "waiting told it that the task is in review");
     call(&c, "list_tasks", serde_json::json!({})).await;
     assert_eq!(looks(), Vec::<String>::new(), "waiting and listing");
 
@@ -1107,6 +1114,7 @@ async fn reading_a_task_in_review_is_published_and_auto_merge_reported() {
         let answer = call(&c, tool, serde_json::json!({"id": id})).await;
         assert_ne!(answer.is_error, Some(true), "{}", text(&answer));
         assert_eq!(looks(), std::slice::from_ref(&id), "{tool}");
+        assert_eq!(knows(), 1, "{tool}");
         if tool == "get_task" {
             assert_eq!(parsed(answer)["auto_merge"], false);
         }
@@ -1164,5 +1172,53 @@ async fn a_task_created_without_start_runs_with_start_task() {
         .await,
     );
     assert_eq!(w["tasks"][0]["state"], "review", "{w}");
+    server.shutdown();
+}
+
+/// Report as a hook of the orchestrator's CLI does; returns the answer's status and length.
+async fn report(server: &McpServer, token: &str, path: &str, body: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    answer
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hooks_say_whether_the_cli_stands_at_its_prompt() {
+    let (_rt, _p, server) = start().await;
+    let session = server.prompt().new_session();
+    let idle = format!("/signal/{session}/idle");
+
+    let refused = report(&server, "wrong", &idle, "{}").await;
+    assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
+    assert!(server.prompt().ready().is_none());
+
+    for (path, body) in [
+        ("/signal/0/idle".to_string(), "{}"),
+        (format!("/signal/{session}/other"), "{}"),
+        ("/signal/idle".to_string(), "{}"),
+        (idle.clone(), "no json"),
+        (idle.clone(), r#"{"agent_id": "a1"}"#),
+    ] {
+        let answer = report(&server, &server.token, &path, body).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(server.prompt().ready().is_none(), "{path} {body}");
+    }
+
+    // What a hook answers can steer the CLI, so the answer is empty.
+    let answer = report(&server, &server.token, &idle, "{}").await;
+    assert!(answer.ends_with("\r\n\r\n"), "{answer}");
+    assert!(server.prompt().ready().is_some());
+
+    let submitted = format!("/signal/{session}/submitted");
+    report(&server, &server.token, &submitted, r#"{"prompt": "go"}"#).await;
+    assert!(server.prompt().ready().is_none());
     server.shutdown();
 }

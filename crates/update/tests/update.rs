@@ -223,3 +223,72 @@ fn replaces_the_mac_app_from_a_dmg() {
     let left = std::fs::read_dir(installed.parent().unwrap()).unwrap();
     assert_eq!(left.count(), 1, "no leftovers");
 }
+
+/// The step to the signing certificate and every one after it: a build signed with it installs
+/// over an ad-hoc one and over one signed with it, and those two count as the same app. Signs
+/// with scripts/sign-macos.sh, so it needs the certificate in a keychain:
+/// `SIGN_KEYCHAIN=/path cargo test -p orch-update -- --ignored`
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "needs a signing certificate"]
+fn installs_certificate_signed_builds() {
+    use std::process::Command;
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/sign-macos.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let run = |cmd: &mut Command| {
+        let out = cmd.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{cmd:?}: {text}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let make_app = |app: &Path, build: u32, identity: Option<&str>| {
+        let bin = app.join("Contents/MacOS");
+        std::fs::create_dir_all(&bin).unwrap();
+        let source = dir.path().join("main.c");
+        let code = format!(
+            "#include <stdio.h>\nint main(void) {{ puts(\"halyard build {build}\"); return 0; }}\n"
+        );
+        std::fs::write(&source, code).unwrap();
+        run(Command::new("cc")
+            .arg(&source)
+            .arg("-o")
+            .arg(bin.join("halyard")));
+        std::fs::write(
+            app.join("Contents/Info.plist"),
+            "<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>halyard</string>\
+             <key>CFBundleIdentifier</key><string>dev.halyard.test</string></dict></plist>",
+        )
+        .unwrap();
+        let mut sign = Command::new(&script);
+        sign.arg(app);
+        match identity {
+            Some(identity) => sign.env("SIGN_IDENTITY", identity),
+            None => sign.env_remove("SIGN_IDENTITY"),
+        };
+        run(&mut sign);
+    };
+    let requirement = |app: &Path| run(Command::new("codesign").args(["-d", "-r-"]).arg(app));
+
+    let installed = dir.path().join("Applications/Halyard.app");
+    make_app(&installed, 7, Some("-"));
+    assert!(requirement(&installed).contains("cdhash"));
+
+    let mut before = None;
+    for build in [8, 9] {
+        let staging = dir.path().join(format!("staging-{build}"));
+        make_app(&staging.join("Halyard.app"), build, None);
+        let dmg = dir.path().join(format!("Halyard-{build}.dmg"));
+        run(Command::new("hdiutil")
+            .args(["create", "-quiet", "-volname", "HalyardTest", "-srcfolder"])
+            .arg(&staging)
+            .arg(&dmg));
+        Install::MacApp(installed.clone())
+            .install(&dmg, build)
+            .unwrap();
+        let now = requirement(&installed);
+        assert!(now.contains("certificate"), "not signed: {now}");
+        if let Some(before) = before.replace(now.clone()) {
+            assert_eq!(before, now);
+        }
+    }
+}

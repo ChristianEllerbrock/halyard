@@ -3,7 +3,8 @@
 
 use crate::format::selection_bg;
 use crate::panels::{
-    AboutPanel, AppearancePanel, ChangelogPanel, GitPanel, SettingsPanel, ToolsPanel,
+    AboutPanel, AppearancePanel, ChangelogPanel, GitPanel, NotificationsPanel, SettingsPanel,
+    ToolsPanel,
 };
 use crate::zoom::zpx;
 use gpui_kit::component::ActiveTheme as _;
@@ -20,6 +21,7 @@ use gpui_kit::gpui::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     Appearance,
+    Notifications,
     Agents,
     Git,
     Tools,
@@ -28,8 +30,9 @@ pub enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 6] = [
+    const ALL: [Section; 7] = [
         Section::Appearance,
+        Section::Notifications,
         Section::Agents,
         Section::Git,
         Section::Tools,
@@ -40,6 +43,7 @@ impl Section {
     fn label(self) -> &'static str {
         match self {
             Section::Appearance => "Appearance",
+            Section::Notifications => "Notifications",
             Section::Agents => "AIs",
             Section::Git => "Git",
             Section::Tools => "Tools",
@@ -109,6 +113,7 @@ fn forget(cx: &mut App) {
 pub struct SettingsView {
     section: Section,
     appearance: Entity<AppearancePanel>,
+    notifications: Entity<NotificationsPanel>,
     agents: Entity<SettingsPanel>,
     git: Entity<GitPanel>,
     tools: Entity<ToolsPanel>,
@@ -121,6 +126,7 @@ impl SettingsView {
         Self {
             section,
             appearance: cx.new(|_| AppearancePanel::default()),
+            notifications: cx.new(|_| NotificationsPanel::default()),
             agents: cx.new(|cx| SettingsPanel::new(window, cx)),
             git: cx.new(|_| GitPanel::default()),
             tools: cx.new(|_| ToolsPanel::new()),
@@ -178,6 +184,7 @@ impl Render for SettingsView {
         let theme = cx.theme().clone();
         let content = match self.section {
             Section::Appearance => self.appearance.clone().into_any_element(),
+            Section::Notifications => self.notifications.clone().into_any_element(),
             Section::Agents => self.agents.clone().into_any_element(),
             Section::Git => self.git.clone().into_any_element(),
             Section::Tools => self.tools.clone().into_any_element(),

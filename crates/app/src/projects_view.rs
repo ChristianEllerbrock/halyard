@@ -1,7 +1,7 @@
 //! The Projects view, a column beside the rail that the rail's "Projects" opens and closes:
-//! a card for each project, those with something going on first. The selected
-//! card holds its repositories, research results and tasks. It is part of the
-//! window, not a dock panel: `Workspace` draws it and it is not in the saved layout.
+//! a card for each project. The selected card holds its repositories, research
+//! results and tasks. It is part of the window, not a dock panel: `Workspace`
+//! draws it and it is not in the saved layout.
 
 use crate::format::selection_bg;
 use crate::panels::activity_line;
@@ -40,21 +40,6 @@ const CARD_HOVER_FILL: f32 = 0.10;
 const CARD_HOVER_BORDER: f32 = 0.30;
 /// A row under the pointer in the selected card, on top of its fill.
 const ROW_HOVER: f32 = 0.06;
-
-/// Whether a card belongs under "Active": it is the selected one, its orchestrator runs, or
-/// one of its tasks is worked on or waits for the user.
-fn is_active(selected: bool, orchestrator: bool, lanes: &[Lane]) -> bool {
-    selected
-        || orchestrator
-        || lanes
-            .iter()
-            .any(|l| *l == Lane::Working || l.wants_someone())
-}
-
-/// The groups "Active" and "Other", each in the order given.
-fn split_active(cards: Vec<Scope>, active: impl Fn(Scope) -> bool) -> (Vec<Scope>, Vec<Scope>) {
-    cards.into_iter().partition(|s| active(*s))
-}
 
 /// The tasks of a lane, as a card lists them.
 #[derive(Debug, PartialEq)]
@@ -753,17 +738,13 @@ impl ProjectsView {
                 )
                 .into_any_element();
         }
-        let (active, other) = split_active(m.scopes(), |s| {
-            let owned = m.scope_projects(s);
-            let lanes: Vec<Lane> = owned
-                .iter()
-                .flat_map(|p| m.tasks_of(*p))
-                .map(|t| Lane::of(t, m))
-                .collect();
-            is_active(m.scope() == Some(s), m.orchestrator_alive(s, cx), &lanes)
-        });
+        let scopes = m.scopes();
+        let cards: Vec<_> = scopes
+            .into_iter()
+            .filter_map(|s| self.card(s, cx))
+            .collect();
 
-        let mut body = div()
+        div()
             .id("projects-list")
             .flex_1()
             .min_h_0()
@@ -772,28 +753,9 @@ impl ProjectsView {
             .gap_2()
             .px_2()
             .pb_3()
-            .overflow_y_scroll();
-        for (title, cards) in [("Active", active), ("Other", other)] {
-            if cards.is_empty() {
-                continue;
-            }
-            body = body.child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_row()
-                    .justify_between()
-                    .px_1()
-                    .pt_1()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(title)
-                    .child(cards.len().to_string()),
-            );
-            let cards: Vec<_> = cards.into_iter().filter_map(|s| self.card(s, cx)).collect();
-            body = body.children(cards);
-        }
-        body.into_any_element()
+            .overflow_y_scroll()
+            .children(cards)
+            .into_any_element()
     }
 }
 
@@ -862,30 +824,6 @@ impl Render for ProjectsView {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_card_is_active_when_selected_running_or_busy() {
-        assert!(is_active(true, false, &[]));
-        assert!(is_active(false, true, &[]));
-        for lane in [
-            Lane::Working,
-            Lane::NeedsYou,
-            Lane::InReview,
-            Lane::ReadyToMerge,
-        ] {
-            assert!(is_active(false, false, &[Lane::Done, lane]), "{lane:?}");
-        }
-        assert!(!is_active(false, false, &[Lane::Queued, Lane::Done]));
-        assert!(!is_active(false, false, &[]));
-    }
-
-    #[test]
-    fn both_groups_keep_the_order_of_the_cards() {
-        let cards: Vec<Scope> = (0..4).map(|_| ProjectId::new().into()).collect();
-        let (active, other) = split_active(cards.clone(), |s| s == cards[2] || s == cards[0]);
-        assert_eq!(active, [cards[0], cards[2]]);
-        assert_eq!(other, [cards[1], cards[3]]);
-    }
 
     #[test]
     fn a_card_lists_working_tasks_and_those_that_need_you_newest_first() {
