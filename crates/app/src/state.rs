@@ -16,7 +16,9 @@ use crate::subagents::Subagents;
 use crate::tab_menu::CloseTabs;
 use anyhow::{Context as _, Result, anyhow};
 use gpui_kit::base::dock::PanelId;
-use gpui_kit::gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global, WeakEntity};
+use gpui_kit::gpui::{
+    App, AppContext as _, Context, Entity, EventEmitter, Global, Task as Job, WeakEntity,
+};
 use orch_agents::adapter_for;
 use orch_agents::mcp_link::{self, McpLink};
 use orch_agents::models::{CLAUDE_ALIASES, claude_name};
@@ -30,9 +32,9 @@ use orch_git::ResetUndo;
 use orch_mcp::launcher::{
     Subject, orchestrator_request, orchestrator_spec, signal_setup, write_claude_mcp_config,
 };
-use orch_mcp::prompt::Prompt;
+use orch_mcp::prompt::{Blocked, Prompt};
 use orch_mcp::{McpServer, MergeApprover};
-use orch_pty::SpawnOptions;
+use orch_pty::{ScrollTo, SpawnOptions};
 use orch_runtime::{Runtime, default_db_path, migrate_legacy_data};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -240,6 +242,8 @@ pub struct OrchestratorSession {
     pub server: McpServer,
     /// When the server was started (the first orchestrator start in this run of Halyard).
     pub started: chrono::DateTime<chrono::Utc>,
+    /// Whether the CLI started last reports how its prompt stands.
+    signals: bool,
 }
 
 pub struct AppModel {
@@ -1212,6 +1216,7 @@ impl AppModel {
         Some(Orchestrator {
             wanted: self.rt.tell_orchestrator(scope),
             at_prompt,
+            may_go_on: server.prompt().may_go_on(),
             // Only looked at if it matters.
             on_screen: at_prompt.is_some() && terminal.prompt_box().is_some_and(|p| p.is_empty()),
             in_tool_call: server.idle_for() == Some(Duration::ZERO),
@@ -1247,7 +1252,8 @@ impl AppModel {
             }
         }
         for (scope, text, ids) in messages {
-            if self.type_message(scope, text, cx) {
+            if let Ok(sending) = self.type_message(scope, text, false, cx) {
+                sending.detach();
                 // Also if it is not sent in the end: it is not said twice.
                 ids.into_iter().for_each(|id| self.settled.told(id));
                 cx.emit(ModelEvent::ReviewChanged);
@@ -1256,47 +1262,93 @@ impl AppModel {
         }
     }
 
+    /// Type a line that the user asked for with a button into the scope's running orchestrator
+    /// and send it. Refused at once if it must not be typed now; the job ends with whether it
+    /// was sent. A CLI that reports nothing about its prompt gets it in any case.
+    pub fn send_line(
+        &self,
+        scope: Scope,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<Job<Result<(), Blocked>>, Blocked> {
+        // A TUI would send at the first line break.
+        let line = nudge::one_line(text);
+        if self.orchestrators.get(&scope).is_some_and(|o| o.signals) {
+            return self.type_message(scope, line, true, cx);
+        }
+        let terminal = self.terminals.get(&scope).and_then(WeakEntity::upgrade);
+        let terminal = terminal.ok_or(Blocked::NoPrompt)?;
+        terminal.read(cx).type_bytes(line.as_bytes());
+        Ok(cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(BEFORE_RETURN).await;
+            terminal.update(cx, |terminal, _| terminal.type_bytes(b"\r"));
+            Ok(())
+        }))
+    }
+
     /// Type `text` into the scope's orchestrator and, if nothing came between and it stands
-    /// there alone, press Return. False if it must not be typed now.
-    fn type_message(&self, scope: Scope, text: String, cx: &mut Context<Self>) -> bool {
+    /// there alone, press Return. `asked`: the user wants it now, also during a turn; else it
+    /// is a message of Halyard's own, which needs an idle orchestrator. Refused if it must not
+    /// be typed now; the job ends with whether it was sent.
+    fn type_message(
+        &self,
+        scope: Scope,
+        text: String,
+        asked: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<Job<Result<(), Blocked>>, Blocked> {
         let terminal = self.terminals.get(&scope).and_then(WeakEntity::upgrade);
         let session = terminal
             .as_ref()
             .and_then(|t| t.read(cx).session().cloned());
         let prompt = self.orchestrator_prompt(scope);
         let (Some(terminal), Some(session), Some(prompt)) = (terminal, session, prompt) else {
-            return false;
+            return Err(Blocked::NoPrompt);
         };
-        if !prompt.begin() {
-            return false;
+        if asked {
+            // As a key does: what is looked at is the end.
+            session.scroll(ScrollTo::Bottom);
+            prompt.begin_asked(nudge::shown(terminal.read(cx).prompt_box().as_ref()))?;
+        } else if !prompt.begin() {
+            return Err(Blocked::Busy);
         }
         // Not through the panel, which would take it for the user's.
         session.write(text.as_bytes().to_vec());
-        cx.spawn(async move |_, cx| {
+        Ok(cx.spawn(async move |_, cx| {
             cx.background_executor().timer(BEFORE_RETURN).await;
+            let mut before = None;
             for _ in 0..RETURN_LOOKS {
                 // One step on this thread, where the user's keys arrive, too.
                 let over = terminal.update(cx, |terminal, _| {
-                    if !prompt.may_send() || session.exit_status().is_some() {
-                        return true;
+                    if session.exit_status().is_some() {
+                        return Some(Err(Blocked::NoPrompt));
                     }
-                    let shown = terminal.prompt_box().is_some_and(|p| p.holds(&text));
-                    if shown {
+                    if let Err(blocked) = prompt.may_send() {
+                        return Some(Err(blocked));
+                    }
+                    let shown = terminal.prompt_box();
+                    let stands = shown.as_ref().is_some_and(|p| match asked {
+                        false => p.holds(&text),
+                        // It may show in part only: all of it has arrived when it stays so.
+                        true => p.shows(&text) && before == shown,
+                    });
+                    before = shown;
+                    stands.then(|| {
                         prompt.end(true);
                         session.write(b"\r".to_vec());
-                    }
-                    shown
+                        Ok(())
+                    })
                 });
-                if over {
-                    break;
+                if let Some(over) = over {
+                    // Does nothing if it was sent.
+                    prompt.end(false);
+                    return over;
                 }
                 cx.background_executor().timer(RETURN_LOOK).await;
             }
-            // Does nothing if it was sent.
             prompt.end(false);
-        })
-        .detach();
-        true
+            Err(Blocked::NoPrompt)
+        }))
     }
 
     /// The name of another scope whose running orchestrator works on one of `projects`. Two
@@ -1823,6 +1875,7 @@ impl AppModel {
                 OrchestratorSession {
                     server,
                     started: chrono::Utc::now(),
+                    signals: false,
                 },
             );
         }
@@ -1837,7 +1890,8 @@ impl AppModel {
         let context = self.rt.session_context(scope);
         let session = server.prompt().new_session();
         let signal = signal_setup(server, &agent, session, &run_dir)?;
-        let messages = signal.is_some() && self.rt.tell_orchestrator(scope);
+        let signals = signal.is_some();
+        let messages = signals && self.rt.tell_orchestrator(scope);
         let mut spec = orchestrator_spec(&agent);
         let mut signal_env = Vec::new();
         if let Some(signal) = signal {
@@ -1853,6 +1907,9 @@ impl AppModel {
             // Only this process (and what it starts) can reach the server through the bridge.
             env.push((orch_mcp::bridge::URL_ENV.into(), server.url()));
             env.push((orch_mcp::bridge::TOKEN_ENV.into(), server.token.clone()));
+        }
+        if let Some(session) = self.orchestrators.get_mut(&scope) {
+            session.signals = signals;
         }
         Ok(SpawnOptions {
             program: cmd.program,

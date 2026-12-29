@@ -31,8 +31,8 @@ mod wrap_up;
 
 pub use about::{AboutPanel, build_number, version};
 pub use appearance::AppearancePanel;
-pub use board::BoardPanel;
 pub(crate) use board::activity_line;
+pub use board::{BoardPanel, full_text};
 pub use changelog::ChangelogPanel;
 pub use code::CodePanel;
 pub use diff::DiffPanel;

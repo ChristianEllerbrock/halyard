@@ -119,7 +119,7 @@ fn narrow_width(lane: Lane, cards: usize, any_cards: bool) -> Option<f32> {
 }
 
 /// A tooltip with all of a text that a card may cut.
-fn full_text(text: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+pub fn full_text(text: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |window, cx| {
         gpui_kit::component::tooltip::Tooltip::new(text.clone())
             .max_w(zpx(420.))
