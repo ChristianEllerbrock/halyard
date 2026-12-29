@@ -3,7 +3,7 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
-## Next build
+## Build 26 (2026-12-29)
 
 - **The orchestrator notices finished tasks:** when a task is ready for review or failed while the orchestrator is idle, Halyard types a short message into its terminal, so it carries on without you. Never while it works, asks you something or has text of yours that is not sent. Works with claude and copilot; turn it off in Project settings > Merging.
 - **The Board tab stays in view.** With many tabs open, the others now scroll under it, so the Board is always one click away.
