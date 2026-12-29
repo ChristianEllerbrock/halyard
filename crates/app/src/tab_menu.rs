@@ -1,14 +1,19 @@
 //! The right-click menu of center tabs: Close, Close others, Close to the left/right,
 //! Close all. The dock's tab bar has no menu hook, so a panel draws its tab title with
 //! [`tab_title`]; the workspace carries out the command it sends.
+//!
+//! The title also takes the clicks on its tab, which the dock keeps to itself when the tab is
+//! already in front (see [`front_in_center`]).
 
-use crate::state::AppModel;
-use gpui_kit::base::dock::PanelId;
+use crate::pinned_tab;
+use crate::state::GlobalModel;
+use gpui_kit::base::dock::{DockArea, DockPlacement, PaneRef, PanelId, PanelView};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::gpui::{
-    ElementId, EntityId, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    div,
+    App, ElementId, EntityId, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
+use std::sync::Arc;
 
 /// Which tabs of the clicked tab's group to close.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,16 +42,57 @@ impl CloseTabs {
     }
 }
 
+/// The center panel `panel`, if it is the tab in front of its pane: then a click on it changes
+/// nothing in the dock, and the workspace has it report its view again. `None` for a tab
+/// behind another (selecting it reports it anyway) and for one in a side or bottom dock.
+pub fn front_in_center(area: &DockArea, panel: PanelId) -> Option<Arc<dyn PanelView>> {
+    let mut front = false;
+    area.layout(DockPlacement::Center)?
+        .root()
+        .walk(&mut |node| {
+            if let PaneRef::Tabs { panels, active_ix } = node.kind() {
+                front |= panels.get(active_ix) == Some(&panel);
+            }
+        });
+    front.then(|| area.panel(panel).cloned()).flatten()
+}
+
 /// A center tab's title, with the close menu on right-click. `panel` is the panel entity.
 pub fn tab_title(name: SharedString, panel: EntityId, closable: bool) -> impl IntoElement {
+    title(name, panel, closable, false)
+}
+
+/// The title on the pinned copy of the Board tab (see `pinned_tab`).
+pub fn pinned_title(name: SharedString, panel: EntityId) -> impl IntoElement {
+    title(name, panel, false, true)
+}
+
+fn title(name: SharedString, panel: EntityId, closable: bool, copy: bool) -> impl IntoElement {
     let panel = PanelId::from(panel);
+    // Reaches past the letters over the tab's padding: the tab's label box clips it, so it
+    // takes the clicks on exactly that box.
+    let reach = px(-400.);
+    let click_area = div()
+        .id(ElementId::Name(format!("tab-click-{panel:?}").into()))
+        .debug_selector(move || format!("tab-click-{}", panel.as_u64()))
+        .absolute()
+        .top(reach)
+        .bottom(reach)
+        .left(reach)
+        .right(reach)
+        // The event goes on to the tab, which selects it.
+        .on_click(move |_, _, cx| clicked(panel, cx));
     div()
         .id(ElementId::Name(format!("tab-title-{panel:?}").into()))
+        .child(pinned_tab::record_title(panel, copy))
         .child(name)
+        .child(click_area)
         .context_menu(move |menu, _, _| {
             let item = |label: &'static str, which: CloseTabs| {
                 PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                    AppModel::global(cx).update(cx, |m, cx| m.close_tabs(panel, which, cx));
+                    if let Some(model) = model(cx) {
+                        model.update(cx, |m, cx| m.close_tabs(panel, which, cx));
+                    }
                 })
             };
             menu.item(item("Close", CloseTabs::This).disabled(!closable))
@@ -57,6 +103,17 @@ pub fn tab_title(name: SharedString, panel: EntityId, closable: bool) -> impl In
                 .separator()
                 .item(item("Close all", CloseTabs::All))
         })
+}
+
+fn model(cx: &App) -> Option<gpui_kit::gpui::Entity<crate::state::AppModel>> {
+    cx.try_global::<GlobalModel>().map(|model| model.0.clone())
+}
+
+fn clicked(panel: PanelId, cx: &mut App) {
+    pinned_tab::clicked(panel, cx);
+    if let Some(model) = model(cx) {
+        model.update(cx, |m, cx| m.click_tab(panel, cx));
+    }
 }
 
 #[cfg(test)]

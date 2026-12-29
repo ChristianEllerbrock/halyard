@@ -3,6 +3,11 @@
 What changed for the people who use Halyard, newest build first. New entries go under
 "Next build"; see `docs/packaging.md` for what happens at a release.
 
+## Next build
+
+- **The Board tab stays in view.** With many tabs open, the others now scroll under it, so the Board is always one click away.
+- **Clicking a tab that is already in front selects its task.** With tabs side by side, the Inspector, the Board and the Projects view now follow the tab you click.
+
 ## Build 25 (2026-12-28)
 
 - **A clearer Board:** empty lanes are narrow, so the others have more room; card titles take up to three lines, and a failed card shows why. Hover a title or an error to read all of it.
